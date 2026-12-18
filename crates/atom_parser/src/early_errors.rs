@@ -29,7 +29,10 @@ pub(crate) fn check_early_errors(source_text: &str, program: &Program<'_>) -> Op
     import_binding_conflict(source_text, &returned.semantic)
 }
 
-fn import_binding_conflict(source_text: &str, semantic: &Semantic<'_>) -> Option<SyntaxError> {
+pub(crate) fn import_binding_conflict(
+    source_text: &str,
+    semantic: &Semantic<'_>,
+) -> Option<SyntaxError> {
     let scoping = semantic.scoping();
     let nodes = semantic.nodes();
     let root_scope = scoping.root_scope_id();

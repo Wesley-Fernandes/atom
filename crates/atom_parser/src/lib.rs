@@ -3,8 +3,10 @@
 //! A FE-01 expõe o parse de script clássico e de módulo ECMAScript. Erros do
 //! `oxc` são convertidos para [`SyntaxError`] com linha e coluna 1-based (coluna
 //! em unidades UTF-16, como no Node/V8) e offset em bytes UTF-8. A FE-02 expõe
-//! a análise de escopo própria (`analyze_scopes`) e a FE-03 rejeita os early
-//! errors semânticos no próprio [`parse`], via `oxc_semantic`.
+//! a análise de escopo própria (`analyze_scopes`), a FE-03 rejeita os early
+//! errors semânticos no próprio [`parse`], via `oxc_semantic`, e a FE-04 expõe
+//! [`transpile`] para remover tipos TypeScript/TSX e transformar `enum`,
+//! `namespace` e JSX com source map.
 
 use std::fmt;
 
@@ -23,6 +25,8 @@ pub use scope::{
     Binding, BindingId, BindingKind, Reference, Scope, ScopeAnalysis, ScopeId, ScopeKind,
     analyze_scopes,
 };
+mod transpile;
+pub use transpile::{Language, Transpiled, transpile};
 
 /// Tipo de código-fonte aceito pelo parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -214,3 +218,7 @@ mod early_error_tests;
 mod scope_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod typescript_error_tests;
+#[cfg(test)]
+mod typescript_tests;

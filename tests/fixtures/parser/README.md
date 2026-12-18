@@ -12,3 +12,8 @@ Fixtures do front-end (`atom_parser`), mapeadas em `tests/map.toml`:
   exports, parâmetro default e arrow capturando bindings do módulo.
 - `scope-tdz.js` e `scope-tdz.js.snap`: TDZ de `let`/`const`/`class`,
   parâmetro simples vs. não simples e catch simples vs. destructuring.
+- `typescript.ts`, `typescript.js` e `typescript.js.map`: módulo TypeScript com
+  `import type`, interface, type alias, enum, namespace, função e classe; saída
+  esperada e source map v3 com `sourcesContent`.
+- `tsx.tsx`, `tsx.js` e `tsx.js.map`: módulo TSX com interface, componente,
+  fragmento e JSX; saída com `React.createElement`/`React.Fragment` e source map.

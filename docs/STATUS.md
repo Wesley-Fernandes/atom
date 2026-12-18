@@ -4,20 +4,20 @@ Atualizado em: 2026-12-18.
 
 ## Resumo
 
-- **Versão do workspace: `0.1.3`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.4`).
+- **Versão do workspace: `0.1.4`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.5`).
 - **Fase 0 (Fundação) concluída: 10 de 10 tarefas.**
-- **Fase 1 (Front-end) em andamento: 3 de 4 tarefas (FE-01, FE-02 e FE-03 concluídas).**
-- Total: 13 de 95 tarefas concluídas; faltam 82. Fases 2 a 9 ainda não iniciadas.
-- Próxima tarefa recomendada: **FE-04** (TypeScript e TSX).
-- Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (último run verificado `50309414011`, Windows e Linux).
-- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (13 `Done`, 82 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
+- **Fase 1 (Front-end) concluída: 4 de 4 tarefas (FE-01, FE-02, FE-03 e FE-04).**
+- Total: 14 de 95 tarefas concluídas; faltam 81. Fases 2 a 9 ainda não iniciadas.
+- Próxima tarefa recomendada: **MEM-01** (`Value` de 64 bits com NaN-boxing).
+- Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (último run verificado `50313510431`, Windows e Linux).
+- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (14 `Done`, 81 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
 
 ## Progresso por fase
 
 | Fase | Arquivo de tarefas | Concluídas | Total |
 |---|---|---|---|
 | 0 — Fundação | [tasks/fase-0-fundacao.md](tasks/fase-0-fundacao.md) | 10 | 10 |
-| 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 3 | 4 |
+| 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 4 | 4 |
 | 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 0 | 7 |
 | 3 — Bytecode e interpretador | [tasks/fase-3-bytecode-e-interpretador.md](tasks/fase-3-bytecode-e-interpretador.md) | 0 | 12 |
 | 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 0 | 12 |
@@ -62,6 +62,11 @@ Atualizado em: 2026-12-18.
   - `parse` aplica `SemanticBuilder::with_check_syntax_error(true)` após o parser sem diagnósticos e converte o primeiro erro em `SyntaxError` com a mesma conversão de linha/coluna UTF-16 e offset; `analyze_scopes` segue sem checker. `crates/atom_parser/src/early_errors.rs` complementa as colisões de binding `import` no topo do módulo que o `oxc_semantic` 0.75 não reporta.
   - Cobre `import`/`export` fora de módulo ou fora do topo, export não definido, redeclarações léxicas/`var`/catch/`switch`/parâmetros duplicados e `"use strict"` com parâmetros não simples, `with`/`delete`/octal/variáveis restritas em strict mode, `break`/`continue`/labels, construtor duplicado, `super`, `arguments` em campo/bloco estático, nomes privados, `for..in`/`for..of` com inicializador/múltiplos declaradores, `new.target`/`import.meta` fora do contexto e declarações de função em posições inválidas.
   - 13 testes unitários em `crates/atom_parser/src/early_error_tests.rs` (total de 43 no crate), incluindo 12 casos negativos de parse lidos do test262 (`phase: parse`, `type: SyntaxError`; módulo e `onlyStrict`) e verificação de linha/coluna/offset UTF-8/UTF-16 em erro semântico multilinha.
+- **FE-04 — TypeScript e TSX (`atom_parser`)**:
+  - Dependências `oxc_transformer = "0.75.0"`, `oxc_codegen = "0.75.0"` e `oxc_sourcemap 3.x` (transitivas no `Cargo.lock`); `oxc-browserslist` fixado em `2.0.13` (`2.0.14+` mudou o tipo `Version` e `0.75.1` exige Rust 1.86), registrado na [ADR 0006](adr/0006-front-end-oxc.md).
+  - API pública `Language::{TypeScript, Tsx}`, `Transpiled { code, source_map }` e `transpile(source, kind, language, source_path)`; pipeline `Parser` TS/TSX → early errors (`SemanticBuilder`) → `Transformer` com `Scoping` → `Codegen` com source map v3 (`sources`, `sourcesContent`, `mappings`). Nenhum tipo `oxc` vaza da API e não há checagem de tipos.
+  - Remove tipos/interfaces/`declare`/membros `abstract`/`import type`/`as`/`satisfies`, transforma `enum` (IIFE com reverse mapping) e `namespace` (IIFE aninhada), e compila JSX no runtime clássico `React.createElement`/`React.Fragment` sem imports automáticos e sem `displayName`. `Module` usa alvo ESM (rejeita `export =` e `import = require`); `Script` preserva os transforms CJS clássicos. Todo diagnóstico do parser, semântico ou do transformer (mesmo warnings) vira `SyntaxError` com linha/coluna UTF-16 e offset UTF-8.
+  - 20 testes unitários em `crates/atom_parser/src/typescript_tests.rs` e `typescript_error_tests.rs` (total de 63 no crate) e fixtures com saída e source map em `tests/fixtures/parser/` (`typescript.ts`, `typescript.js`, `typescript.js.map`, `tsx.tsx`, `tsx.js`, `tsx.js.map`).
 
 ## ADRs
 
@@ -76,19 +81,21 @@ Atualizado em: 2026-12-18.
 
 - `cargo xtask check` — ok.
 - `cargo xtask lint` — `cargo fmt --check` e `cargo clippy --workspace --all-targets -- -D warnings` ok.
-- `cargo xtask test atom_parser` — 43 testes passando (17 da FE-01 + 13 da FE-02 + 13 da FE-03), 0 falhas.
+- `cargo xtask test atom_parser` — 63 testes passando (17 da FE-01 + 13 da FE-02 + 13 da FE-03 + 20 da FE-04), 0 falhas.
 - `cargo xtask test xtask` — 23 testes passando.
-- `cargo xtask project sync --dry-run` — 95 cards conferidos com as checkboxes das 10 fases (13 `Done`, 82 `Todo`, 0 alterações pendentes).
-- `cargo xtask test --changed` — 15 crates do workspace (66 testes: 23 do `xtask` + 43 do `atom_parser`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
-- CI remoto (GitHub Actions, runs `50193856276` na Fase 0, `50199515513`/`50199611744` após a FE-01 e `50309414011` após a FE-02) — `verify (windows-latest)` e `verify (ubuntu-latest)` verdes com `check`, `lint` e `test --all` (incluindo o test262 mapeado).
+- `cargo xtask project sync --dry-run` — 95 cards conferidos com as checkboxes das 10 fases (14 `Done`, 81 `Todo`, 0 alterações pendentes).
+- `cargo xtask test --changed` — 15 crates do workspace (86 testes: 23 do `xtask` + 63 do `atom_parser`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
+- CI remoto (GitHub Actions, runs `50193856276` na Fase 0, `50199515513`/`50199611744` após a FE-01, `50309414011` após a FE-02 e `50313510431` após a FE-03) — `verify (windows-latest)` e `verify (ubuntu-latest)` verdes com `check`, `lint` e `test --all` (incluindo o test262 mapeado).
 - `cargo xtask test --all` (última execução, ainda na Fase 0) — 23 testes de workspace + 242 do test262 mapeado (237 passam, 5 pulados, 0 falhas).
 - `cargo xtask bench all --update-baseline` — baseline gravado em `bench/baseline.json` (Fase 0).
 - `cargo xtask t262 <pasta>` — validado em pastas com scripts sloppy/strict, módulos ES, `raw+module`, `async`, `includes` e erros negativos de parse/resolution/runtime (Fase 0).
-- `index.html` — JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (13/95 = 14% após FE-03); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
+- `index.html` — JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (14/95 = 15% após a FE-04); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
 
 ## Pendências e observações
 
 - O CI passou em Windows e Linux, mas o GitHub emite um aviso de depreciação: `actions/cache@v4`, `actions/checkout@v4` e `actions/setup-node@v4` usam Node.js 20 e estão sendo forçados a rodar em Node.js 24. Atualizar as versões das actions é uma pendência de manutenção (sem impacto no resultado atual).
 - FE-03: `oxc_semantic` 0.75 não reporta colisões de binding `import` com declaração de topo do módulo; `early_errors.rs` cobre o caso. Regras de propostas mais novas fora da linha 0.75 (ex.: `import defer`/`source`, `using`/`await using` em certos contextos, `obj-rest-before-comma`) ainda escapam do parse e ficam para atualização futura do `oxc` ou tarefa própria.
+- FE-04: `oxc-browserslist` fica fixado em `2.0.13` no `Cargo.lock`; versões `2.0.14+` mudaram o tipo `Version` e quebram `oxc_transformer 0.75.0`, enquanto `0.75.1` exige Rust 1.86 (MSRV atual 1.85). Reavaliar ao subir a MSRV ou a linha do `oxc`.
+- FE-04: `transpile` não faz checagem de tipos (apenas remove a sintaxe TS e converte diagnósticos sintáticos, semânticos e estruturais do `oxc` em `SyntaxError`); diagnósticos do transformer, inclusive warnings, são tratados como erro. O source map preserva nomes originais com anotações de tipo (ex.: `value: number`) e `sources` usa exatamente o `source_path` recebido.
 - O submódulo `tests/node` ainda não foi adicionado (previsto para a Fase 7/ND).
 - O teste `annexB/language/statements/labeled/function-declaration.js` está na allowlist por ter passado na validação inicial, embora não esteja ligado a nenhuma pasta do `tests/map.toml`; a allowlist não é reduzida.

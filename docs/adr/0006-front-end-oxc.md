@@ -1,7 +1,7 @@
 # ADR 0006 — Front-end JavaScript/TypeScript sobre a família `oxc`
 
 - Status: aceita
-- Data: 2026-12-17 (revisada na FE-03 em 2026-12-18)
+- Data: 2026-12-17 (revisada na FE-03 e FE-04 em 2026-12-18)
 - Tarefas relacionadas: FE-01, FE-02, FE-03, FE-04, RT-04
 
 ## Contexto
@@ -17,12 +17,15 @@ com linha e coluna.
 ## Decisão
 
 1. **Família `oxc` na linha 0.75 (compatível com Rust 1.85).** Os crates
-   `oxc_parser`, `oxc_allocator`, `oxc_ast`, `oxc_span`, `oxc_syntax` e
-   `oxc_diagnostics` entram em `atom_parser` com versão fixada na linha
-   `0.75.x` (a última que declara `rust-version = "1.85"`). `oxc_semantic`
-   entrou na FE-02 na linha `0.75.0`; `oxc_transformer` e `oxc_resolver`
-   entram nas tarefas que os usarem, preferencialmente na mesma linha para
-   evitar duplicação de tipos.
+   `oxc_parser`, `oxc_allocator`, `oxc_ast`, `oxc_span`, `oxc_syntax`,
+   `oxc_diagnostics`, `oxc_semantic` e, desde a FE-04, `oxc_transformer` e
+   `oxc_codegen` entram em `atom_parser` com versão fixada na linha `0.75.x`
+   (a última que declara `rust-version = "1.85"`). `oxc_codegen` traz
+   `oxc_sourcemap 3.x` para gerar source maps v3. O `Cargo.lock` fixa
+   `oxc-browserslist` em `2.0.13`: a partir da `2.0.14` o tipo `Version` mudou
+   e quebra a compilação do `oxc_transformer 0.75.0`; a `0.75.1` também usa
+   `u32`, mas exige Rust 1.86, acima da MSRV do workspace. `oxc_resolver` entra
+   na Fase 5 (RT-04).
 2. **Fronteira do crate.** `atom_parser` é o único crate que conhece os tipos
    do `oxc`. A API pública expõe nossos próprios tipos de entrada/saída
    (`SourceKind`, `Parsed`, `SyntaxError`) e reexporta apenas o necessário
@@ -56,10 +59,27 @@ com linha e coluna.
    essa checagem em `early_errors.rs`. `analyze_scopes` continua construindo só
    o escopo. `SyntaxError` é o único formato de erro de front-end exposto ao
    compilador.
-7. **TypeScript e TSX.** FE-04 usa `oxc_transformer` sobre a mesma AST e
-   arena, com source maps gerados pelo `oxc_codegen`/`oxc_sourcemap`
-   correspondentes à linha 0.75. Nenhum tipo do `oxc` vaza para `atom_value`
-   ou para o bytecode.
+7. **TypeScript e TSX (FE-04).** `transpile(source_text, kind, language,
+   source_path) -> Result<Transpiled, SyntaxError>` usa `oxc_transformer` e
+   `oxc_codegen` sobre a mesma AST e arena. O fluxo é `Parser` com
+   `SourceType::ts()`/`tsx()` e `with_module` conforme `SourceKind`,
+   `SemanticBuilder::with_check_syntax_error(true)` (mais o complemento de
+   conflito de `import` da FE-03) para manter os early errors, `Transformer`
+   com o `Scoping` obtido dessa análise e `Codegen` com `source_map_path`
+   gerando o source map v3 (`sources` com o caminho recebido, `sourcesContent`
+   e `mappings`). `SourceKind::Module` configura `Module::Esm` no transformer
+   (rejeita `export =` e `import = require`); `SourceKind::Script` preserva os
+   transforms clássicos CJS (`module.exports`/`require`). JSX usa o runtime
+   clássico (`React.createElement`/`React.Fragment`), sem imports automáticos,
+   com `display_name_plugin` desligado e `throw_if_namespace` ligado. Tipos,
+   interfaces, `declare`, membros `abstract` e `as`/`satisfies` são removidos;
+   `enum` e `namespace` viram IIFEs; não há checagem de tipos. Nenhum tipo do
+   `oxc` vaza para `atom_value` ou para o bytecode.
+8. **Diagnósticos de transformação.** O primeiro diagnóstico do
+   `oxc_transformer` (mesmo os criados como `OxcDiagnostic::warn`, ex.:
+   namespace exportando `let`, `export =` em ESM, tag JSX com namespace ou
+   `key` sem valor) vira `SyntaxError` com a mesma conversão de linha/coluna
+   UTF-16 e offset UTF-8 usada pelo parser. Entrada do usuário nunca vira panic.
 
 ## Invariantes
 
@@ -80,6 +100,8 @@ com linha e coluna.
   mas atende à MSRV 1.85 sem elevar o toolchain do projeto.
 - A AST usa spans em bytes UTF-8 e arena bump; conversões de coluna para
   UTF-16 acontecem apenas na borda de diagnóstico.
+- O pin de `oxc-browserslist 2.0.13` evita o tipo incompatível das versões mais
+  novas; deve ser reavaliado ao subir a MSRV ou atualizar a linha do `oxc`.
 - O `oxc_resolver` só entra na Fase 5 (RT-04); se precisar de versão mais nova
   que a linha 0.75, uma ADR de atualização deverá ser escrita.
 

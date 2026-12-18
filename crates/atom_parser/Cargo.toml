@@ -8,11 +8,13 @@ publish.workspace = true
 [dependencies]
 oxc_allocator = "0.75.0"
 oxc_ast = "0.75.0"
+oxc_codegen = "0.75.0"
 oxc_diagnostics = "0.75.0"
 oxc_parser = "0.75.0"
 oxc_semantic = "0.75.0"
 oxc_span = "0.75.0"
 oxc_syntax = "0.75.0"
+oxc_transformer = "0.75.0"
 
 [lints]
 workspace = true

@@ -8,5 +8,5 @@ Voltar ao índice: [ATOM_ROADMAP.MD](../ATOM_ROADMAP.MD).
   - Dep: FE-01 · Pronto: testes de snapshot
 - [x] **FE-03** Early errors
   - Dep: FE-02, F-06 · Pronto: testes negativos de parse do test262
-- [ ] **FE-04** TypeScript e TSX: remover tipos, transformar enum, namespace e JSX
+- [x] **FE-04** TypeScript e TSX: remover tipos, transformar enum, namespace e JSX
   - Dep: FE-01 · Pronto: fixtures com source map
