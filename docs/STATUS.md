@@ -4,14 +4,14 @@ Atualizado em: 2026-12-18.
 
 ## Resumo
 
-- **Versão do workspace: `0.1.5`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.6`).
+- **Versão do workspace: `0.1.11`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.12`).
 - **Fase 0 (Fundação) concluída: 10 de 10 tarefas.**
 - **Fase 1 (Front-end) concluída: 4 de 4 tarefas (FE-01, FE-02, FE-03 e FE-04).**
-- **Fase 2 (Valores e memória) em andamento: 1 de 7 tarefas (MEM-01).**
-- Total: 15 de 95 tarefas concluídas; faltam 80. Fases 3 a 9 ainda não iniciadas.
-- Próxima tarefa recomendada: **MEM-02** (Heap e alocação de células).
+- **Fase 2 (Valores e memória) concluída: 7 de 7 tarefas (MEM-01 a MEM-07).**
+- Total: 21 de 95 tarefas concluídas; faltam 74. Fases 3 a 9 ainda não iniciadas.
+- Próxima tarefa recomendada: **BC-01** (Instruções com registradores e acumulador, com slots de feedback; disassembler).
 - Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (último run verificado `50324920322`, Windows e Linux).
-- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (15 `Done`, 80 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
+- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (21 `Done`, 74 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
 
 ## Progresso por fase
 
@@ -19,7 +19,7 @@ Atualizado em: 2026-12-18.
 |---|---|---|---|
 | 0 — Fundação | [tasks/fase-0-fundacao.md](tasks/fase-0-fundacao.md) | 10 | 10 |
 | 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 4 | 4 |
-| 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 1 | 7 |
+| 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 7 | 7 |
 | 3 — Bytecode e interpretador | [tasks/fase-3-bytecode-e-interpretador.md](tasks/fase-3-bytecode-e-interpretador.md) | 0 | 12 |
 | 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 0 | 12 |
 | 5 — Runtime | [tasks/fase-5-runtime.md](tasks/fase-5-runtime.md) | 0 | 10 |
@@ -78,6 +78,30 @@ Atualizado em: 2026-12-18.
   - `CellId` é um `NonZeroU32` em `#[repr(transparent)]`; zero é reservado para "sem célula" (`CellId::new(0) == None`).
   - 17 testes: 10 unitários em `crates/atom_value/src/tests.rs` e 7 de propriedade em `crates/atom_value/tests/properties.rs`, com SplitMix64 determinístico (sem dependência externa) e iterações reduzidas sob Miri. Implementação sem `unsafe`.
   - [ADR 0001](adr/0001-valores.md) atualizada com o layout concreto e as regras de canonicalização.
+- **MEM-02 — heap e alocação de células (`atom_gc`)**:
+  - `Heap<P: CellData>` com tabela `Vec<Option<Cell<P>>>` (índice 0 reservado), free list de índices e `CellId` estável; `Cell<P>` tem cabeçalho `kind()`, `flags()`, `marked()` e payload `data()`/`data_mut()`.
+  - `CellData` informa `CellKind` e visita referências com `Tracer`; `write_ref` centraliza escritas de referência (barreira futura); `GcError::OutOfMemory` e limite opcional de células vivas (`set_limit`).
+  - Teste aloca 1.000.000 de células (1.000 sob Miri) e valida identidade e contagem.
+- **MEM-03 — handles e `HandleScope` (`atom_gc`)**:
+  - `RootSet` compartilhado (`Rc<RefCell<...>>`) com `pin(Value) -> RootGuard` e `handle_scope() -> HandleScope`; `HandleScope::handle` devolve `Handle<'scope>` que empresta o escopo e não escapa.
+  - `HandleScope` e `RootGuard` registram e removem raízes; `Handle` é `Copy` e lê o `Value` com `get()`; o empréstimo de payload impede manter `&mut Cell` durante `alloc`.
+- **MEM-04 — GC mark-sweep com stress (`atom_gc`)**:
+  - Marcação iterativa com worklist explícita a partir de raízes (sem recursão nativa); a varredura libera não marcadas para a free list e zera a marca das sobreviventes. `collect()` devolve `CollectionStats { live, freed }`.
+  - `ATOM_GC_STRESS=1` (lido por `Heap::new()`) faz coleta completa antes de cada `alloc`; o valor recém-alocado precisa ser enraizado antes da próxima alocação. Testes de `atom_gc` e `atom_objects` passam com e sem stress.
+  - 11 testes unitários em `crates/atom_gc/src/tests.rs`, incluindo grafo alcançável, ciclo inalcançável, escopos aninhados, limite/OOM e reutilização de índices. Implementação sem `unsafe`.
+- **MEM-05 — strings Latin-1/UTF-16, ropes e internamento (`atom_objects`)**:
+  - `StringData::{Linear, Rope}` e `LinearStorage::{Latin1, Utf16}`; strings com todas as unidades `<= 0xFF` ficam em Latin-1, as demais em UTF-16; surrogates isolados são preservados.
+  - `concat_strings` cria rope com `CellId` dos filhos e comprimento cacheado; `string_units` achata com pilha explícita (teste com 5.000 elos sem estourar a pilha nativa).
+  - `StringInterner` deduplica por conteúdo e prende cada string com `RootGuard` no `RootSet`.
+- **MEM-06 — objetos com shapes (`atom_objects`)**:
+  - `PropertyKey` em UTF-16 com `array_index` conforme a regra ECMAScript (sem zero à esquerda, máximo `2^32 - 2`); `ShapeTable` com transições de adição e remoção compartilhadas e cache de shapes; `ObjectData` guarda `ShapeId` e slots.
+  - `object_set`/`object_delete` atualizam shape e slots (escrita por `write_ref`); `object_own_keys` aplica `[[OwnPropertyKeys]]`: índices de array crescentes, depois chaves nomeadas por ordem de inserção.
+  - 5 testes de objetos (ordem, shapes compartilhadas, surrogates em chave, referências sob GC).
+- **MEM-07 — arrays por tipo de elemento (`atom_objects`)**:
+  - `ArrayData` com `ElementsKind::{Int32, Double, Generic}`, flag `holey`, comprimento `u32` e armazenamento denso até o maior índice escrito; transições irreversíveis `Int32 -> Double -> Generic` preservam os elementos existentes.
+  - `array_set` cria buracos em lacunas/índices além do comprimento, `array_delete` marca buraco sem mudar `length`, `array_set_length` ajusta o comprimento e `array_get` devolve `None` para buraco/fora do comprimento; erros de tipo, tamanho ou memória retornam `ObjectError`.
+  - 4 testes de arrays (transições, buracos, referências sob GC, rejeição de não arrays). Total do `atom_objects`: 14 testes em `string_tests.rs`, `object_tests.rs` e `array_tests.rs`.
+  - [ADR 0007](adr/0007-memoria-objetos-e-arrays.md) registra as decisões de strings, shapes e arrays.
 
 ## ADRs
 
@@ -87,6 +111,7 @@ Atualizado em: 2026-12-18.
 - [0004 — Frames de execução unificados, prontos para JIT e desotimização](adr/0004-frames.md)
 - [0005 — JIT com Cranelift, memória W^X, stack maps e desotimização](adr/0005-jit.md)
 - [0006 — Front-end JavaScript/TypeScript sobre a família `oxc`](adr/0006-front-end-oxc.md)
+- [0007 — Strings, shapes e arrays sobre células do heap](adr/0007-memoria-objetos-e-arrays.md)
 
 ## Verificação local (Windows 10 x64, PowerShell)
 
@@ -95,18 +120,22 @@ Atualizado em: 2026-12-18.
 - `cargo xtask test atom_parser` — 63 testes passando (17 da FE-01 + 13 da FE-02 + 13 da FE-03 + 20 da FE-04), 0 falhas.
 - `cargo xtask test atom_value` — 17 testes passando (10 unitários + 7 de propriedade), 0 falhas.
 - `cargo +nightly miri test -p atom_value` — 17 testes passando sob Miri (10 unitários + 7 de propriedade), 0 falhas (nightly `1.102.0-nightly (781473635 2026-12-17)`, componente `miri`).
+- `cargo xtask test atom_gc` — 11 testes passando; `ATOM_GC_STRESS=1 cargo xtask test atom_gc` — 11 passando, 0 falhas.
+- `cargo xtask test atom_objects` — 14 testes passando; `ATOM_GC_STRESS=1 cargo xtask test atom_objects` — 14 passando, 0 falhas.
 - `cargo xtask test xtask` — 23 testes passando.
-- `cargo xtask project sync --dry-run` — 95 cards conferidos com as checkboxes das 10 fases (15 `Done`, 80 `Todo`, 0 alterações pendentes).
-- `cargo xtask test --changed` — 15 crates do workspace (103 testes: 23 do `xtask` + 63 do `atom_parser` + 17 do `atom_value`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
+- `cargo xtask project sync --dry-run` — 95 cards conferidos com as checkboxes das 10 fases (21 `Done`, 74 `Todo`, 0 alterações pendentes).
+- `cargo xtask test --changed` — 15 crates do workspace (128 testes: 23 do `xtask` + 63 do `atom_parser` + 17 do `atom_value` + 11 do `atom_gc` + 14 do `atom_objects`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
 - CI remoto (GitHub Actions, runs `50193856276` na Fase 0, `50199515513`/`50199611744` após a FE-01, `50309414011` após a FE-02, `50313510431` após a FE-03 e `50324920322` após a FE-04) — `verify (windows-latest)` e `verify (ubuntu-latest)` verdes com `check`, `lint` e `test --all` (incluindo o test262 mapeado).
 - `cargo xtask test --all` (última execução, ainda na Fase 0) — 23 testes de workspace + 242 do test262 mapeado (237 passam, 5 pulados, 0 falhas).
 - `cargo xtask bench all --update-baseline` — baseline gravado em `bench/baseline.json` (Fase 0).
 - `cargo xtask t262 <pasta>` — validado em pastas com scripts sloppy/strict, módulos ES, `raw+module`, `async`, `includes` e erros negativos de parse/resolution/runtime (Fase 0).
-- `index.html` — JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (15/95 = 16% após a MEM-01); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
+- `index.html` — JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (21/95 = 22% após a MEM-07); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
 
 ## Pendências e observações
 
 - MEM-01: Miri não está no CI ainda (previsto em REL-02, após MEM-04); a validação local usa `cargo +nightly miri test -p atom_value` (nightly + componente `miri`). `Value::PartialEq` é igualdade de bits canônicos, não `===`/`SameValueZero`; a semântica JavaScript fica para as tarefas que a consomem.
+- MEM-04: o GC é mark-sweep stop-the-world; `write_ref` é o ponto central da barreira, ainda sem custo incremental, e o stress coleta antes de cada alocação. Miri/GC stress no CI continuam previstos em REL-02.
+- MEM-05 a MEM-07: ainda não há símbolos, descritores/atributos de propriedade, modo dicionário/esparso de arrays nem coleta das chaves da tabela de shapes; `ArrayData` materializa slots até o maior índice escrito e limita `length` a `u32`.
 - O CI passou em Windows e Linux, mas o GitHub emite um aviso de depreciação: `actions/cache@v4`, `actions/checkout@v4` e `actions/setup-node@v4` usam Node.js 20 e estão sendo forçados a rodar em Node.js 24. Atualizar as versões das actions é uma pendência de manutenção (sem impacto no resultado atual).
 - FE-03: `oxc_semantic` 0.75 não reporta colisões de binding `import` com declaração de topo do módulo; `early_errors.rs` cobre o caso. Regras de propostas mais novas fora da linha 0.75 (ex.: `import defer`/`source`, `using`/`await using` em certos contextos, `obj-rest-before-comma`) ainda escapam do parse e ficam para atualização futura do `oxc` ou tarefa própria.
 - FE-04: `oxc-browserslist` fica fixado em `2.0.13` no `Cargo.lock`; versões `2.0.14+` mudaram o tipo `Version` e quebram `oxc_transformer 0.75.0`, enquanto `0.75.1` exige Rust 1.86 (MSRV atual 1.85). Reavaliar ao subir a MSRV ou a linha do `oxc`.

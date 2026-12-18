@@ -1,0 +1,289 @@
+//! Testes de heap, handles e GC mark-sweep.
+
+use atom_value::Value;
+
+use crate::{CellData, CellKind, GcError, Heap, Tracer, write_ref};
+
+#[derive(Debug)]
+enum TestCell {
+    Leaf,
+    Refs(Vec<u32>),
+    ValueRef(Value),
+}
+
+impl CellData for TestCell {
+    fn kind(&self) -> CellKind {
+        CellKind::Host
+    }
+
+    fn trace(&self, tracer: &mut Tracer) {
+        match self {
+            Self::Leaf => {}
+            Self::Refs(ids) => {
+                for &id in ids {
+                    if let Some(cell) = atom_value::CellId::new(id) {
+                        tracer.mark(cell);
+                    }
+                }
+            }
+            Self::ValueRef(value) => tracer.mark_value(*value),
+        }
+    }
+}
+
+fn cell_of(value: Value) -> atom_value::CellId {
+    value.as_cell().expect("Value de célula")
+}
+
+#[test]
+fn allocates_reads_and_exposes_cell_header() {
+    let mut heap: Heap<TestCell> = Heap::new();
+    let value = heap.alloc(TestCell::Leaf).expect("alocar");
+    let id = cell_of(value);
+    assert_ne!(id.get(), 0);
+    assert!(heap.is_alive(id));
+    assert_eq!(heap.live_count(), 1);
+    assert_eq!(heap.allocations(), 1);
+    let cell = heap.get(id).expect("célula viva");
+    assert_eq!(cell.kind(), CellKind::Host);
+    assert_eq!(cell.flags(), 0);
+    assert!(!cell.marked());
+    assert!(matches!(cell.data(), TestCell::Leaf));
+    assert_eq!(format!("{value:?}"), "cell(1)");
+    assert!(heap.get(id).is_some());
+}
+
+#[test]
+fn heap_reads_stress_flag_from_environment() {
+    let expected = std::env::var("ATOM_GC_STRESS")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    let heap: Heap<TestCell> = Heap::new();
+    assert_eq!(heap.stress(), expected);
+}
+
+#[test]
+fn allocates_millions_of_cells() {
+    let target = if cfg!(miri) { 1_000 } else { 1_000_000 };
+    // Sem coleta automática, para medir a tabela cheia de células vivas.
+    let mut heap: Heap<TestCell> = Heap::with_stress(false);
+    let mut first = None;
+    let mut last = None;
+    for index in 0..target {
+        let value = heap.alloc(TestCell::Leaf).expect("alocar célula");
+        let id = cell_of(value);
+        assert_eq!(id.get() as usize, index + 1);
+        if first.is_none() {
+            first = Some(id);
+        }
+        last = Some(id);
+    }
+    assert_eq!(heap.live_count(), target);
+    assert_eq!(heap.allocations() as usize, target);
+    assert_eq!(first.expect("primeira").get(), 1);
+    assert_eq!(last.expect("última").get() as usize, target);
+    assert_eq!(heap.slot_count(), target);
+}
+
+#[test]
+fn handles_keep_values_alive_and_scope_drop_releases_roots() {
+    let mut heap: Heap<TestCell> = Heap::new();
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+    let kept = heap.alloc(TestCell::Leaf).expect("alocar");
+    let handle = scope.handle(kept);
+    assert_eq!(scope.len(), 1);
+    assert!(!scope.is_empty());
+    let dropped = heap.alloc(TestCell::Leaf).expect("alocar");
+    let dropped_id = cell_of(dropped);
+    assert_eq!(heap.live_count(), 2);
+
+    let stats = heap.collect();
+    assert_eq!(stats.live, 1);
+    assert_eq!(stats.freed, 1);
+    assert!(!heap.is_alive(dropped_id));
+    assert!(heap.is_alive(cell_of(handle.get())));
+    assert_eq!(handle.get(), kept);
+
+    drop(scope);
+    let stats = heap.collect();
+    assert_eq!(stats.live, 0);
+    assert_eq!(stats.freed, 1);
+    assert!(!heap.is_alive(cell_of(kept)));
+    assert!(heap.collections() >= 2);
+}
+
+#[test]
+fn root_guard_pins_and_releases_values() {
+    let mut heap: Heap<TestCell> = Heap::new();
+    let value = heap.alloc(TestCell::Leaf).expect("alocar");
+    let id = cell_of(value);
+    let roots = heap.roots();
+    let guard = roots.pin(value);
+    assert_eq!(roots.pinned_count(), 1);
+    assert_eq!(guard.value(), value);
+    assert_eq!(heap.collect().live, 1);
+    assert!(heap.is_alive(id));
+    drop(guard);
+    assert_eq!(roots.pinned_count(), 0);
+    assert_eq!(heap.collect().freed, 1);
+    assert!(!heap.is_alive(id));
+}
+
+#[test]
+fn gc_marks_graph_from_root_and_frees_unreachable_cycle() {
+    let mut heap: Heap<TestCell> = Heap::new();
+    let roots = heap.roots();
+    let graph_scope = roots.handle_scope();
+
+    let b = cell_of(heap.alloc(TestCell::Leaf).expect("alocar B"));
+    let _b_handle = graph_scope.handle(Value::from_cell(b));
+    let a = cell_of(heap.alloc(TestCell::Refs(vec![b.get()])).expect("alocar A"));
+    let _a_handle = graph_scope.handle(Value::from_cell(a));
+
+    let cycle_scope = roots.handle_scope();
+    let c = cell_of(heap.alloc(TestCell::Leaf).expect("alocar C"));
+    let _c_handle = cycle_scope.handle(Value::from_cell(c));
+    let d = cell_of(heap.alloc(TestCell::Leaf).expect("alocar D"));
+    let _d_handle = cycle_scope.handle(Value::from_cell(d));
+    let c_cycle = cell_of(
+        heap.alloc(TestCell::Refs(vec![d.get()]))
+            .expect("alocar C'"),
+    );
+    let _c_cycle_handle = cycle_scope.handle(Value::from_cell(c_cycle));
+    let d_cycle = cell_of(
+        heap.alloc(TestCell::Refs(vec![c_cycle.get()]))
+            .expect("alocar D'"),
+    );
+    let _d_cycle_handle = cycle_scope.handle(Value::from_cell(d_cycle));
+
+    drop(cycle_scope);
+    let stats = heap.collect();
+    assert_eq!(stats.live, 2);
+    assert_eq!(stats.freed, 4);
+    assert!(heap.is_alive(a));
+    assert!(heap.is_alive(b));
+    assert!(!heap.is_alive(c));
+    assert!(!heap.is_alive(d));
+    assert!(!heap.is_alive(c_cycle));
+    assert!(!heap.is_alive(d_cycle));
+    assert_eq!(heap.free_count(), 4);
+
+    let reused = cell_of(heap.alloc(TestCell::Leaf).expect("reutilizar"));
+    assert_eq!(reused, d_cycle);
+    assert_eq!(heap.live_count(), 3);
+}
+
+#[test]
+fn stress_collects_before_each_allocation() {
+    let mut heap: Heap<TestCell> = Heap::with_stress(true);
+    assert!(heap.stress());
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+
+    let kept = heap.alloc(TestCell::Leaf).expect("alocar enraizado");
+    let _handle = scope.handle(kept);
+    let unrooted = heap.alloc(TestCell::Leaf).expect("alocar solto");
+    let unrooted_id = cell_of(unrooted);
+    // A próxima alocação coleta antes de alocar, libera o valor solto e
+    // reutiliza o índice dele na terceira alocação.
+    let third = heap.alloc(TestCell::Leaf).expect("terceira alocação");
+    assert_eq!(heap.collections(), 3);
+    assert_eq!(cell_of(third), unrooted_id);
+    assert!(heap.is_alive(cell_of(kept)));
+    assert_eq!(heap.live_count(), 2);
+
+    let len = scope.handle(third);
+    assert_eq!(len.get(), third);
+    let mut heap_without_stress: Heap<TestCell> = Heap::with_stress(false);
+    heap_without_stress.set_stress(true);
+    assert!(heap_without_stress.stress());
+    heap_without_stress.set_stress(false);
+    assert!(!heap_without_stress.stress());
+}
+
+#[test]
+fn nested_scopes_release_only_their_own_handles() {
+    let mut heap: Heap<TestCell> = Heap::new();
+    let roots = heap.roots();
+    let outer = roots.handle_scope();
+    let outer_value = heap.alloc(TestCell::Leaf).expect("alocar externo");
+    let _outer_handle = outer.handle(outer_value);
+
+    let inner = roots.handle_scope();
+    let inner_value = heap.alloc(TestCell::Leaf).expect("alocar interno");
+    let inner_handle = inner.handle(inner_value);
+    let inner_id = cell_of(inner_handle.get());
+    assert_eq!(heap.live_count(), 2);
+
+    drop(inner);
+    let stats = heap.collect();
+    assert_eq!(stats.live, 1);
+    assert_eq!(stats.freed, 1);
+    assert!(!heap.is_alive(inner_id));
+    assert!(heap.is_alive(cell_of(outer_value)));
+    drop(outer);
+}
+
+#[test]
+fn limit_returns_oom_and_collection_frees_capacity() {
+    let mut heap: Heap<TestCell> = Heap::with_stress(false);
+    heap.set_limit(Some(2));
+    assert_eq!(heap.limit(), Some(2));
+    let first = heap.alloc(TestCell::Leaf).expect("primeira");
+    let second = heap.alloc(TestCell::Leaf).expect("segunda");
+    assert_eq!(heap.alloc(TestCell::Leaf), Err(GcError::OutOfMemory));
+    assert_eq!(GcError::OutOfMemory.to_string(), "memória do heap esgotada");
+    assert_eq!(heap.live_count(), 2);
+
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+    let _handle = scope.handle(first);
+    // `second` não está enraizado; a coleta libera um slot.
+    let stats = heap.collect();
+    assert_eq!(stats.live, 1);
+    assert_eq!(stats.freed, 1);
+    let third = heap.alloc(TestCell::Leaf).expect("após coleta");
+    assert_eq!(cell_of(third), cell_of(second));
+    assert!(heap.is_alive(cell_of(first)));
+}
+
+#[test]
+fn write_ref_updates_value_fields() {
+    let mut heap: Heap<TestCell> = Heap::new();
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+    let value = heap
+        .alloc(TestCell::ValueRef(Value::UNDEFINED))
+        .expect("alocar");
+    let _value_handle = scope.handle(value);
+    let id = cell_of(value);
+    let target = heap.alloc(TestCell::Leaf).expect("alocar alvo");
+    let _target_handle = scope.handle(target);
+
+    let cell = heap.get_mut(id).expect("célula viva");
+    if let TestCell::ValueRef(slot) = cell.data_mut() {
+        write_ref(slot, target);
+        assert_eq!(*slot, target);
+    } else {
+        panic!("payload esperado ValueRef");
+    }
+    let stats = heap.collect();
+    assert_eq!(stats.live, 2);
+    assert!(!heap.get(id).expect("célula").marked());
+}
+
+#[test]
+fn trace_follows_value_references() {
+    let mut heap: Heap<TestCell> = Heap::new();
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+    let target = heap.alloc(TestCell::Leaf).expect("alvo");
+    let _target_handle = scope.handle(target);
+    let holder = heap.alloc(TestCell::ValueRef(target)).expect("portador");
+    let _holder_handle = scope.handle(holder);
+    let stats = heap.collect();
+    assert_eq!(stats.live, 2);
+    assert!(heap.is_alive(cell_of(target)));
+    assert!(heap.is_alive(cell_of(holder)));
+}
