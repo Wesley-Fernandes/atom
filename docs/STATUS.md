@@ -9,7 +9,7 @@ Atualizado em: 2026-12-17.
 - **Fase 1 (Front-end) em andamento: 1 de 4 tarefas (FE-01 concluída).**
 - Total: 11 de 95 tarefas concluídas; faltam 84. Fases 2 a 9 ainda não iniciadas.
 - Próxima tarefa recomendada: **FE-02** (análise de escopo: locais, capturadas, TDZ).
-- O remoto `origin` aponta para `https://github.com/Wesley-Fernandes/atom.git`; ainda não há commits locais nem push.
+- Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (run `50193856276`, Windows e Linux).
 
 ## Progresso por fase
 
@@ -40,7 +40,7 @@ Atualizado em: 2026-12-17.
   - Allowlist por motor em `tests/t262/allow-node.txt` (238 entradas). Ela **só cresce**: `--update-allowlist` adiciona testes que passaram e se recusa a alterar a lista se algum teste aprovado regredir; sem a flag, regressões falham e testes ainda não aprovados são apenas reportados.
   - Execução mapeada atual: 242 testes selecionados → 237 passam, 5 são pulados (4 com feature `tail-call-optimization`, que o Node/V8 não implementa, e 1 com `source-phase-imports`, não suportada pelo linker do runner Node) e 0 falham.
 - **Benchmarks** (`bench/`): scripts autocontidos para `startup`, `richards`, `deltablue`, `raytrace`, `splay` e `navier-stokes`; baseline em `bench/baseline.json` para `node` v26.15.0, `node --jitless` e Bun 1.4.5. Resultados por execução ficam em `bench/results/` (ignorado pelo git).
-- **CI** (`.github/workflows/ci.yml`): matrix `windows-latest` e `ubuntu-latest`, checkout raso do test262, Node 26, Rust stable com rustfmt/clippy, cache do Cargo e passos `cargo xtask check`, `lint` e `test --all`.
+- **CI** (`.github/workflows/ci.yml`): matrix `windows-latest` e `ubuntu-latest`, checkout raso do test262, Node 26, Rust stable com rustfmt/clippy, cache do Cargo e passos `cargo xtask check`, `lint` e `test --all`. Validado no GitHub real no run `50193856276`: `verify (windows-latest)` e `verify (ubuntu-latest)` passaram.
 - **Documentação**: roadmap dividido em `docs/tasks/` (uma fase por arquivo); visão geral em `docs/ATOM_ROADMAP.MD`; 5 ADRs iniciais em `docs/adr/` (valores, GC, bytecode, frames com JIT/deopt, JIT Cranelift); este `STATUS.md`.
 - **Visualizador de docs** (`index.html`): leitura em tempo real dos `.md` com Tailwind/marked/Lucide em dark mode; barra de progresso no topo de `STATUS.md` calculada pelas checkboxes das fases (percentual, tarefas restantes, fase atual e pips por fase); descoberta automática de novos `.md` em `docs/adr`, `docs/adrs`, `docs/tasks`, `docs`, `tests/t262`, `bench` e `xtask` (ao carregar, ao voltar o foco da janela ou pelo botão Recarregar).
 
@@ -69,6 +69,7 @@ Atualizado em: 2026-12-17.
 - `cargo xtask test atom_parser` — 17 testes passando, 0 falhas.
 - `cargo xtask test xtask` — 23 testes passando.
 - `cargo xtask test --changed` — 15 crates do workspace (40 testes: 23 do `xtask` + 17 do `atom_parser`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
+- CI remoto (GitHub Actions, run `50193856276`) — `verify (windows-latest)` e `verify (ubuntu-latest)` verdes com `check`, `lint` e `test --all` (incluindo o test262 mapeado).
 - `cargo xtask test --all` (última execução, ainda na Fase 0) — 23 testes de workspace + 242 do test262 mapeado (237 passam, 5 pulados, 0 falhas).
 - `cargo xtask bench all --update-baseline` — baseline gravado em `bench/baseline.json` (Fase 0).
 - `cargo xtask t262 <pasta>` — validado em pastas com scripts sloppy/strict, módulos ES, `raw+module`, `async`, `includes` e erros negativos de parse/resolution/runtime (Fase 0).
@@ -76,7 +77,7 @@ Atualizado em: 2026-12-17.
 
 ## Pendências e observações
 
-- O workflow de CI foi criado e revisado, mas ainda não rodou em um remoto GitHub. O remoto `origin` já está configurado (`https://github.com/Wesley-Fernandes/atom.git`, vazio); falta criar o primeiro commit e fazer `git push -u origin main` para validar o CI.
+- O CI passou em Windows e Linux, mas o GitHub emite um aviso de depreciação: `actions/cache@v4`, `actions/checkout@v4` e `actions/setup-node@v4` usam Node.js 20 e estão sendo forçados a rodar em Node.js 24. Atualizar as versões das actions é uma pendência de manutenção (sem impacto no resultado atual).
 - FE-01: o `oxc_parser` aceita `import`/`export` fora de módulo sem reportar erro (apenas registra em `ModuleRecord`); a rejeição no modo `Script` será ligada na FE-03 pelo `oxc_semantic` (`check_module_declaration`), junto com os demais early errors.
 - O submódulo `tests/node` ainda não foi adicionado (previsto para a Fase 7/ND).
 - O teste `annexB/language/statements/labeled/function-declaration.js` está na allowlist por ter passado na validação inicial, embora não esteja ligado a nenhuma pasta do `tests/map.toml`; a allowlist não é reduzida.
