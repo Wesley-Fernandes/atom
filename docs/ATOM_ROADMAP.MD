@@ -107,7 +107,7 @@ Cada fase tem seu próprio arquivo em `docs/tasks/`, com as tarefas, dependênci
 |---|---|---|---|---|
 | 0 — Fundação | [tasks/fase-0-fundacao.md](tasks/fase-0-fundacao.md) | 10 | 10 | workspace, xtask, CI, test262, benchmarks, ADRs |
 | 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 4 | 4 | parser, escopos, early errors, TypeScript/TSX |
-| 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 7 | 0 | `Value`, handles, GC, shapes, arrays |
+| 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 7 | 1 | `Value`, handles, GC, shapes, arrays |
 | 3 — Bytecode e interpretador | [tasks/fase-3-bytecode-e-interpretador.md](tasks/fase-3-bytecode-e-interpretador.md) | 12 | 0 | bytecode, loop próprio, funções, módulos (**M1**) |
 | 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 12 | 0 | `Object` a `Intl` e test262 (**M2**) |
 | 5 — Runtime | [tasks/fase-5-runtime.md](tasks/fase-5-runtime.md) | 10 | 0 | event loop, loader, CLI, cache, `watch` (**M3**) |
@@ -116,7 +116,7 @@ Cada fase tem seu próprio arquivo em `docs/tasks/`, com as tarefas, dependênci
 | 8 — Performance | [tasks/fase-8-performance.md](tasks/fase-8-performance.md) | 11 | 0 | ICs, GC geracional, JIT Cranelift (**M6**) |
 | 9 — Robustez | [tasks/fase-9-robustez.md](tasks/fase-9-robustez.md) | 5 | 0 | fuzzing, Miri, debugger, releases (**M7**) |
 
-Total: 95 tarefas; 14 concluídas (Fase 0 e Fase 1 completas). Versão atual do workspace: 0.1.4.
+Total: 95 tarefas; 15 concluídas (Fases 0 e 1 completas; Fase 2 em andamento). Versão atual do workspace: 0.1.5.
 
 ---
 

@@ -2,7 +2,7 @@
 
 Voltar ao índice: [ATOM_ROADMAP.MD](../ATOM_ROADMAP.MD).
 
-- [ ] **MEM-01** `Value` de 64 bits com NaN-boxing
+- [x] **MEM-01** `Value` de 64 bits com NaN-boxing
   - Dep: F-09 · Pronto: testes de propriedade e Miri
 - [ ] **MEM-02** Heap e alocação de células
   - Dep: MEM-01 · Pronto: alocação de milhões de células

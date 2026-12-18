@@ -81,3 +81,19 @@ todo `Value` mantido durante uma alocação esteja em um handle.
 Revisado contra `docs/AGENTS.MD`: sem ponteiro cru fora dos crates permitidos,
 todo valor que cruza alocação tem handle, strings permanecem UTF-16 dentro do
 motor e a semântica numérica será conferida contra o Node em MEM-01/MEM-07.
+
+### Implementação na MEM-01
+
+- Layout concreto: a região de tags é `0xFFF8_0000_0000_0000` (bits 63..51 em
+  `1`); a tag de 3 bits ocupa os bits 50..48, os bits 47..32 são zero e o
+  payload ocupa os bits 31..0. Tags: `0` `undefined`, `1` `null`, `2` `false`,
+  `3` `true`, `4` `empty`, `5` `int32`, `6` `CellId`, `7` reservada.
+- `Value::from_f64` canonicaliza qualquer NaN para o NaN quieto positivo
+  `0x7FF8_0000_0000_0000`, preserva `-0.0` como double e normaliza inteiros
+  exatos em `[-2^31, 2^31-1]` para `int32`. `Value::from_bits` valida tags,
+  bits reservados e payloads; `as_f64` converte `int32` e doubles e retorna
+  erro para não números e padrões reservados, nunca um NaN silencioso.
+- `CellId` é um `NonZeroU32` em `#[repr(transparent)]`; o zero nunca é um
+  `CellId` válido.
+- O crate não usa `unsafe`; os testes de propriedade usam SplitMix64
+  determinístico (sem dependência externa) e reduzem iterações sob Miri.

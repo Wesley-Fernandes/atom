@@ -4,13 +4,14 @@ Atualizado em: 2026-12-18.
 
 ## Resumo
 
-- **Versão do workspace: `0.1.4`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.5`).
+- **Versão do workspace: `0.1.5`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.6`).
 - **Fase 0 (Fundação) concluída: 10 de 10 tarefas.**
 - **Fase 1 (Front-end) concluída: 4 de 4 tarefas (FE-01, FE-02, FE-03 e FE-04).**
-- Total: 14 de 95 tarefas concluídas; faltam 81. Fases 2 a 9 ainda não iniciadas.
-- Próxima tarefa recomendada: **MEM-01** (`Value` de 64 bits com NaN-boxing).
+- **Fase 2 (Valores e memória) em andamento: 1 de 7 tarefas (MEM-01).**
+- Total: 15 de 95 tarefas concluídas; faltam 80. Fases 3 a 9 ainda não iniciadas.
+- Próxima tarefa recomendada: **MEM-02** (Heap e alocação de células).
 - Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (último run verificado `50324920322`, Windows e Linux).
-- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (14 `Done`, 81 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
+- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (15 `Done`, 80 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
 
 ## Progresso por fase
 
@@ -18,7 +19,7 @@ Atualizado em: 2026-12-18.
 |---|---|---|---|
 | 0 — Fundação | [tasks/fase-0-fundacao.md](tasks/fase-0-fundacao.md) | 10 | 10 |
 | 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 4 | 4 |
-| 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 0 | 7 |
+| 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 1 | 7 |
 | 3 — Bytecode e interpretador | [tasks/fase-3-bytecode-e-interpretador.md](tasks/fase-3-bytecode-e-interpretador.md) | 0 | 12 |
 | 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 0 | 12 |
 | 5 — Runtime | [tasks/fase-5-runtime.md](tasks/fase-5-runtime.md) | 0 | 10 |
@@ -68,6 +69,16 @@ Atualizado em: 2026-12-18.
   - Remove tipos/interfaces/`declare`/membros `abstract`/`import type`/`as`/`satisfies`, transforma `enum` (IIFE com reverse mapping) e `namespace` (IIFE aninhada), e compila JSX no runtime clássico `React.createElement`/`React.Fragment` sem imports automáticos e sem `displayName`. `Module` usa alvo ESM (rejeita `export =` e `import = require`); `Script` preserva os transforms CJS clássicos. Todo diagnóstico do parser, semântico ou do transformer (mesmo warnings) vira `SyntaxError` com linha/coluna UTF-16 e offset UTF-8.
   - 20 testes unitários em `crates/atom_parser/src/typescript_tests.rs` e `typescript_error_tests.rs` (total de 63 no crate) e fixtures com saída e source map em `tests/fixtures/parser/` (`typescript.ts`, `typescript.js`, `typescript.js.map`, `tsx.tsx`, `tsx.js`, `tsx.js.map`).
 
+## O que a Fase 2 entregou até agora
+
+- **MEM-01 — `Value` de 64 bits com NaN-boxing (`atom_value`)**:
+  - `Value` com `#[repr(transparent)]` sobre `u64`, `Copy`, 8 bytes e alinhamento de `u64` (teste estático), sem ponteiro ou lifetime; `PartialEq`/`Eq`/`Hash` comparam bits canônicos (não a igualdade JavaScript).
+  - Layout: região de tags em NaN quieto negativo `0xFFF8_0000_0000_0000`; tag de 3 bits nos bits 50..48, zero nos bits 47..32 e payload de 32 bits nos bits 31..0. Tags `0` `undefined`, `1` `null`, `2` `false`, `3` `true`, `4` `empty`, `5` `int32`, `6` `CellId` e `7` reservada.
+  - `Value::from_f64` canonicaliza qualquer NaN para `0x7FF8_0000_0000_0000`, preserva `-0.0` como double e normaliza inteiros exatos em `[-2^31, 2^31-1]` para `int32`; `from_bits` valida tags, bits reservados e payloads; `as_f64` converte `int32`/doubles e retorna `ValueError` para não números e padrões reservados (nunca NaN silencioso). `as_bool`, `as_int32`, `as_cell`, `kind` e predicados `is_*` completam a leitura.
+  - `CellId` é um `NonZeroU32` em `#[repr(transparent)]`; zero é reservado para "sem célula" (`CellId::new(0) == None`).
+  - 17 testes: 10 unitários em `crates/atom_value/src/tests.rs` e 7 de propriedade em `crates/atom_value/tests/properties.rs`, com SplitMix64 determinístico (sem dependência externa) e iterações reduzidas sob Miri. Implementação sem `unsafe`.
+  - [ADR 0001](adr/0001-valores.md) atualizada com o layout concreto e as regras de canonicalização.
+
 ## ADRs
 
 - [0001 — Valores de 64 bits com NaN-boxing e referências por célula](adr/0001-valores.md)
@@ -82,17 +93,20 @@ Atualizado em: 2026-12-18.
 - `cargo xtask check` — ok.
 - `cargo xtask lint` — `cargo fmt --check` e `cargo clippy --workspace --all-targets -- -D warnings` ok.
 - `cargo xtask test atom_parser` — 63 testes passando (17 da FE-01 + 13 da FE-02 + 13 da FE-03 + 20 da FE-04), 0 falhas.
+- `cargo xtask test atom_value` — 17 testes passando (10 unitários + 7 de propriedade), 0 falhas.
+- `cargo +nightly miri test -p atom_value` — 17 testes passando sob Miri (10 unitários + 7 de propriedade), 0 falhas (nightly `1.102.0-nightly (781473635 2026-12-17)`, componente `miri`).
 - `cargo xtask test xtask` — 23 testes passando.
-- `cargo xtask project sync --dry-run` — 95 cards conferidos com as checkboxes das 10 fases (14 `Done`, 81 `Todo`, 0 alterações pendentes).
-- `cargo xtask test --changed` — 15 crates do workspace (86 testes: 23 do `xtask` + 63 do `atom_parser`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
+- `cargo xtask project sync --dry-run` — 95 cards conferidos com as checkboxes das 10 fases (15 `Done`, 80 `Todo`, 0 alterações pendentes).
+- `cargo xtask test --changed` — 15 crates do workspace (103 testes: 23 do `xtask` + 63 do `atom_parser` + 17 do `atom_value`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
 - CI remoto (GitHub Actions, runs `50193856276` na Fase 0, `50199515513`/`50199611744` após a FE-01, `50309414011` após a FE-02, `50313510431` após a FE-03 e `50324920322` após a FE-04) — `verify (windows-latest)` e `verify (ubuntu-latest)` verdes com `check`, `lint` e `test --all` (incluindo o test262 mapeado).
 - `cargo xtask test --all` (última execução, ainda na Fase 0) — 23 testes de workspace + 242 do test262 mapeado (237 passam, 5 pulados, 0 falhas).
 - `cargo xtask bench all --update-baseline` — baseline gravado em `bench/baseline.json` (Fase 0).
 - `cargo xtask t262 <pasta>` — validado em pastas com scripts sloppy/strict, módulos ES, `raw+module`, `async`, `includes` e erros negativos de parse/resolution/runtime (Fase 0).
-- `index.html` — JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (14/95 = 15% após a FE-04); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
+- `index.html` — JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (15/95 = 16% após a MEM-01); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
 
 ## Pendências e observações
 
+- MEM-01: Miri não está no CI ainda (previsto em REL-02, após MEM-04); a validação local usa `cargo +nightly miri test -p atom_value` (nightly + componente `miri`). `Value::PartialEq` é igualdade de bits canônicos, não `===`/`SameValueZero`; a semântica JavaScript fica para as tarefas que a consomem.
 - O CI passou em Windows e Linux, mas o GitHub emite um aviso de depreciação: `actions/cache@v4`, `actions/checkout@v4` e `actions/setup-node@v4` usam Node.js 20 e estão sendo forçados a rodar em Node.js 24. Atualizar as versões das actions é uma pendência de manutenção (sem impacto no resultado atual).
 - FE-03: `oxc_semantic` 0.75 não reporta colisões de binding `import` com declaração de topo do módulo; `early_errors.rs` cobre o caso. Regras de propostas mais novas fora da linha 0.75 (ex.: `import defer`/`source`, `using`/`await using` em certos contextos, `obj-rest-before-comma`) ainda escapam do parse e ficam para atualização futura do `oxc` ou tarefa própria.
 - FE-04: `oxc-browserslist` fica fixado em `2.0.13` no `Cargo.lock`; versões `2.0.14+` mudaram o tipo `Version` e quebram `oxc_transformer 0.75.0`, enquanto `0.75.1` exige Rust 1.86 (MSRV atual 1.85). Reavaliar ao subir a MSRV ou a linha do `oxc`.
