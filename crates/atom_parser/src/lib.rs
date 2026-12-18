@@ -15,10 +15,17 @@ pub use oxc_ast::ast::Program;
 pub use oxc_span::Span;
 pub use oxc_syntax::module_record::ModuleRecord;
 
+mod scope;
+pub use scope::{
+    Binding, BindingId, BindingKind, Reference, Scope, ScopeAnalysis, ScopeId, ScopeKind,
+    analyze_scopes,
+};
+
 /// Tipo de código-fonte aceito pelo parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceKind {
-    /// Script clássico: `import`/`export` no topo são erro de sintaxe.
+    /// Script clássico (sem strict mode implícito); `import`/`export` no topo
+    /// são registrados no `ModuleRecord` e rejeitados na camada semântica (FE-03).
     Script,
     /// Módulo ECMAScript (ESM), com strict mode implícito.
     Module,
@@ -193,5 +200,7 @@ fn line_column(source_text: &str, offset: usize) -> (u32, u32) {
     (line, column)
 }
 
+#[cfg(test)]
+mod scope_tests;
 #[cfg(test)]
 mod tests;

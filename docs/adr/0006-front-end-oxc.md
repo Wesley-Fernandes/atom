@@ -19,9 +19,10 @@ com linha e coluna.
 1. **Família `oxc` na linha 0.75 (compatível com Rust 1.85).** Os crates
    `oxc_parser`, `oxc_allocator`, `oxc_ast`, `oxc_span`, `oxc_syntax` e
    `oxc_diagnostics` entram em `atom_parser` com versão fixada na linha
-   `0.75.x` (a última que declara `rust-version = "1.85"`). `oxc_semantic`,
-   `oxc_transformer` e `oxc_resolver` entram nas tarefas que os usarem,
-   preferencialmente na mesma linha para evitar duplicação de tipos.
+   `0.75.x` (a última que declara `rust-version = "1.85"`). `oxc_semantic`
+   entrou na FE-02 na linha `0.75.0`; `oxc_transformer` e `oxc_resolver`
+   entram nas tarefas que os usarem, preferencialmente na mesma linha para
+   evitar duplicação de tipos.
 2. **Fronteira do crate.** `atom_parser` é o único crate que conhece os tipos
    do `oxc`. A API pública expõe nossos próprios tipos de entrada/saída
    (`SourceKind`, `Parsed`, `SyntaxError`) e reexporta apenas o necessário
@@ -64,8 +65,9 @@ com linha e coluna.
   para entrada do usuário.
 - A AST e o `ModuleRecord` só são válidos enquanto `Allocator` e o texto-fonte
   do chamador viverem.
-- Testes de parser, escopo, early errors e TypeScript/TSX ficam em `tests.rs`
-  e fixtures em `tests/fixtures/parser/`, registrados em `tests/map.toml`.
+- Testes de parser, escopo, early errors e TypeScript/TSX ficam em módulos de
+  teste em `src/` (`tests.rs`, `scope_tests.rs` etc.) e fixtures em
+  `tests/fixtures/parser/`, registrados em `tests/map.toml`.
 
 ## Consequências
 

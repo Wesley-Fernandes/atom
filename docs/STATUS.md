@@ -1,23 +1,23 @@
 # STATUS
 
-Atualizado em: 2026-12-17.
+Atualizado em: 2026-12-18.
 
 ## Resumo
 
-- **Versão do workspace: `0.1.1`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.2`).
+- **Versão do workspace: `0.1.2`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.3`).
 - **Fase 0 (Fundação) concluída: 10 de 10 tarefas.**
-- **Fase 1 (Front-end) em andamento: 1 de 4 tarefas (FE-01 concluída).**
-- Total: 11 de 95 tarefas concluídas; faltam 84. Fases 2 a 9 ainda não iniciadas.
-- Próxima tarefa recomendada: **FE-02** (análise de escopo: locais, capturadas, TDZ).
-- Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (run `50193856276`, Windows e Linux).
-- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (11 `Done`, 84 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
+- **Fase 1 (Front-end) em andamento: 2 de 4 tarefas (FE-01 e FE-02 concluídas).**
+- Total: 12 de 95 tarefas concluídas; faltam 83. Fases 2 a 9 ainda não iniciadas.
+- Próxima tarefa recomendada: **FE-03** (early errors).
+- Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (últimos runs `50199515513` e `50199611744`, Windows e Linux).
+- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (12 `Done`, 83 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
 
 ## Progresso por fase
 
 | Fase | Arquivo de tarefas | Concluídas | Total |
 |---|---|---|---|
 | 0 — Fundação | [tasks/fase-0-fundacao.md](tasks/fase-0-fundacao.md) | 10 | 10 |
-| 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 1 | 4 |
+| 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 2 | 4 |
 | 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 0 | 7 |
 | 3 — Bytecode e interpretador | [tasks/fase-3-bytecode-e-interpretador.md](tasks/fase-3-bytecode-e-interpretador.md) | 0 | 12 |
 | 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 0 | 12 |
@@ -53,6 +53,11 @@ Atualizado em: 2026-12-17.
   - `SyntaxError` usa o primeiro diagnóstico do `oxc`: linha e coluna 1-based (coluna em unidades UTF-16, reconhecendo LF, CR, CRLF, U+2028 e U+2029), `offset` em bytes UTF-8 e `Display` `mensagem (linha:coluna)`. Regex inválida é rejeitada no parse (`parse_regular_expression: true`).
   - Script usa `SourceType::cjs()` e módulo usa `SourceType::mjs()` (top-level await e contexto de módulo). Early errors semânticos (`import`/`export` fora de módulo, `with`/octal em strict mode) ficam para a FE-03 com `oxc_semantic::SemanticBuilder::with_check_syntax_error(true)`.
   - 17 testes unitários em `crates/atom_parser/src/tests.rs` e fixtures em `tests/fixtures/parser/` (`script.js`, `module.mjs`, `error-location.js` e `README.md`).
+- **FE-02 — análise de escopo (`atom_parser`)**:
+  - Dependência `oxc_semantic = "0.75.0"` (mesma linha do parser; transitivas `oxc_cfg`, `oxc_ast_visit`, `petgraph` etc. no `Cargo.lock`), registrada na [ADR 0006](adr/0006-front-end-oxc.md).
+  - API pública própria, sem empréstimos da AST ou de tipos `oxc`: `analyze_scopes(&Program<'_>) -> ScopeAnalysis`, `ScopeAnalysis { scopes, bindings, references }` com `binding(id)` e `scope(id)`, `Scope { id, parent, kind, span, strict, bindings }`, `Binding { id, name, kind, scope, span, captured, tdz }`, `Reference { span, name, scope, binding, read, write, type_only }`, `ScopeId`/`BindingId`, `ScopeKind` e `BindingKind`; `Display` determinístico usado nos snapshots.
+  - Escopos em ordem de criação (programa `#0` primeiro, pai antes dos filhos), `strict` de módulo/diretivas, classe com escopo strict próprio e bloco estático com dono de função. `captured` marca referências de valor (`!type_only`) a partir de outra função/arrow/bloco estático ou inicializador de campo de classe; `tdz` marca `let`/`const`/`using`/`await using`/`class`, parâmetros não simples e catch com destructuring. Símbolos Annex B de função em `if` (sloppy) são associados ao escopo `var` mais próximo.
+  - 13 testes unitários em `crates/atom_parser/src/scope_tests.rs` (total de 30 no crate) e 3 fixtures com snapshots em `tests/fixtures/parser/` (`scope-basic.js`, `scope-module.mjs`, `scope-tdz.js` e seus `.snap`). O código foi dividido em `crates/atom_parser/src/scope/{mod.rs, model.rs, analysis.rs}` para respeitar o limite de 500 linhas por arquivo.
 
 ## ADRs
 
@@ -67,15 +72,15 @@ Atualizado em: 2026-12-17.
 
 - `cargo xtask check` — ok.
 - `cargo xtask lint` — `cargo fmt --check` e `cargo clippy --workspace --all-targets -- -D warnings` ok.
-- `cargo xtask test atom_parser` — 17 testes passando, 0 falhas.
+- `cargo xtask test atom_parser` — 30 testes passando (17 da FE-01 + 13 da FE-02), 0 falhas.
 - `cargo xtask test xtask` — 23 testes passando.
-- `cargo xtask project sync --dry-run` — 95 cards conferidos com as checkboxes das 10 fases (11 `Done`, 84 `Todo`, 0 alterações pendentes).
-- `cargo xtask test --changed` — 15 crates do workspace (40 testes: 23 do `xtask` + 17 do `atom_parser`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
-- CI remoto (GitHub Actions, run `50193856276`) — `verify (windows-latest)` e `verify (ubuntu-latest)` verdes com `check`, `lint` e `test --all` (incluindo o test262 mapeado).
+- `cargo xtask project sync --dry-run` — 95 cards conferidos com as checkboxes das 10 fases (12 `Done`, 83 `Todo`, 0 alterações pendentes).
+- `cargo xtask test --changed` — 15 crates do workspace (53 testes: 23 do `xtask` + 30 do `atom_parser`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
+- CI remoto (GitHub Actions, run `50193856276` na Fase 0 e runs `50199515513`/`50199611744` após a FE-01) — `verify (windows-latest)` e `verify (ubuntu-latest)` verdes com `check`, `lint` e `test --all` (incluindo o test262 mapeado).
 - `cargo xtask test --all` (última execução, ainda na Fase 0) — 23 testes de workspace + 242 do test262 mapeado (237 passam, 5 pulados, 0 falhas).
 - `cargo xtask bench all --update-baseline` — baseline gravado em `bench/baseline.json` (Fase 0).
 - `cargo xtask t262 <pasta>` — validado em pastas com scripts sloppy/strict, módulos ES, `raw+module`, `async`, `includes` e erros negativos de parse/resolution/runtime (Fase 0).
-- `index.html` — JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (11/95 = 12% após FE-01); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
+- `index.html` — JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (12/95 = 13% após FE-02); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
 
 ## Pendências e observações
 

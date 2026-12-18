@@ -10,7 +10,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "atom_builtins"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_gc",
  "atom_objects",
@@ -19,14 +19,14 @@ dependencies = [
 
 [[package]]
 name = "atom_bytecode"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_value",
 ]
 
 [[package]]
 name = "atom_cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_runtime",
  "atom_vm",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "atom_compiler"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_bytecode",
  "atom_parser",
@@ -42,14 +42,14 @@ dependencies = [
 
 [[package]]
 name = "atom_gc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_value",
 ]
 
 [[package]]
 name = "atom_interp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_bytecode",
  "atom_gc",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "atom_jit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_bytecode",
  "atom_gc",
@@ -69,14 +69,14 @@ dependencies = [
 
 [[package]]
 name = "atom_napi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_vm",
 ]
 
 [[package]]
 name = "atom_node"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_runtime",
  "atom_vm",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "atom_objects"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_gc",
  "atom_value",
@@ -92,30 +92,31 @@ dependencies = [
 
 [[package]]
 name = "atom_parser"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
  "oxc_diagnostics",
  "oxc_parser",
+ "oxc_semantic",
  "oxc_span",
  "oxc_syntax",
 ]
 
 [[package]]
 name = "atom_runtime"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_vm",
 ]
 
 [[package]]
 name = "atom_value"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "atom_vm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atom_builtins",
  "atom_bytecode",
@@ -183,10 +184,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "417bef24afe1460300965a25ff4a24b8b45ad011948302ec221e8a0a81eb2c79"
 
 [[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fixedbitset"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
+
+[[package]]
+name = "foldhash"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "hashbrown"
@@ -195,6 +220,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
  "allocator-api2",
+ "foldhash",
+]
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "itertools"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+dependencies = [
+ "either",
 ]
 
 [[package]]
@@ -283,7 +334,7 @@ checksum = "c0ca46541ac8f29e31319b130e39a795b0bb72767c508d70e17843458b47c4f1"
 dependencies = [
  "allocator-api2",
  "bumpalo",
- "hashbrown",
+ "hashbrown 0.15.5",
  "oxc_data_structures",
  "rustc-hash",
 ]
@@ -314,6 +365,33 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "oxc_ast_visit"
+version = "0.75.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1b03354e570cc071bca9cd16cacaffb2c040ef5eb28a785c7b5f17713947101"
+dependencies = [
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_span",
+ "oxc_syntax",
+]
+
+[[package]]
+name = "oxc_cfg"
+version = "0.75.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d81491e60ed2308848475d5c1393df1d9870a42570d0c4c02e86dd25d1aa7b09"
+dependencies = [
+ "bitflags",
+ "itertools",
+ "nonmax",
+ "oxc_index",
+ "oxc_syntax",
+ "petgraph",
+ "rustc-hash",
 ]
 
 [[package]]
@@ -400,6 +478,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxc_semantic"
+version = "0.75.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b01414db4c8ca38f005c4b3f41910ceda600261c7ed7c45fda4f0738b64a8558"
+dependencies = [
+ "itertools",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_cfg",
+ "oxc_data_structures",
+ "oxc_diagnostics",
+ "oxc_ecmascript",
+ "oxc_index",
+ "oxc_span",
+ "oxc_syntax",
+ "phf",
+ "rustc-hash",
+ "self_cell",
+]
+
+[[package]]
 name = "oxc_span"
 version = "0.75.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -431,6 +531,18 @@ dependencies = [
  "rustc-hash",
  "ryu-js",
  "unicode-id-start",
+]
+
+[[package]]
+name = "petgraph"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
+dependencies = [
+ "fixedbitset",
+ "hashbrown 0.15.5",
+ "indexmap",
+ "serde",
 ]
 
 [[package]]
@@ -517,6 +629,12 @@ name = "ryu-js"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
+
+[[package]]
+name = "self_cell"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
 name = "seq-macro"
@@ -656,4 +774,4 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.1.2"

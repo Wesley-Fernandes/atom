@@ -1,0 +1,39 @@
+scopes:
+  #0 program parent=- span=[0..363] strict=false
+    bindings: #0 #1 #2 #3 #5
+  #1 class parent=#0 span=[113..139] strict=true
+  #2 function parent=#0 span=[140..175] strict=false
+    bindings: #4
+  #3 function parent=#0 span=[176..229] strict=false
+    bindings: #6 #7
+  #4 block parent=#0 span=[234..263] strict=false
+  #5 catch parent=#0 span=[264..288] strict=false
+  #6 block parent=#5 span=[277..288] strict=false
+    bindings: #8
+  #7 block parent=#0 span=[293..308] strict=false
+  #8 catch parent=#0 span=[309..362] strict=false
+  #9 block parent=#8 span=[350..362] strict=false
+    bindings: #9 #10
+bindings:
+  #0 antes let scope=#0 span=[79..84] captured=false tdz=true
+  #1 depois const scope=#0 span=[101..107] captured=false tdz=true
+  #2 Base class scope=#0 span=[119..123] captured=false tdz=true
+  #3 simples function scope=#0 span=[149..156] captured=false tdz=false
+  #4 x parameter scope=#2 span=[157..158] captured=false tdz=false
+  #5 naoSimples function scope=#0 span=[185..195] captured=false tdz=false
+  #6 x parameter scope=#3 span=[196..197] captured=false tdz=true
+  #7 y parameter scope=#3 span=[203..204] captured=false tdz=true
+  #8 erro catch-parameter scope=#6 span=[271..275] captured=false tdz=false
+  #9 causa catch-parameter scope=#9 span=[318..323] captured=false tdz=true
+  #10 motivo catch-parameter scope=#9 span=[334..340] captured=false tdz=true
+references:
+  [87..93] depois scope=#0 -> #1 (depois) read
+  [132..136] Base scope=#1 -> #2 (Base) read
+  [171..172] x scope=#2 -> #4 (x) read
+  [200..201] y scope=#3 -> #7 (y) read
+  [221..222] x scope=#3 -> #6 (x) read
+  [225..226] y scope=#3 -> #7 (y) read
+  [248..253] Error scope=#4 -> global read
+  [281..285] erro scope=#6 -> #8 (erro) read
+  [326..332] motivo scope=#8 -> #10 (motivo) read
+  [354..359] causa scope=#9 -> #9 (causa) read

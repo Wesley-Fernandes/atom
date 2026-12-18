@@ -6,3 +6,9 @@ Fixtures do front-end (`atom_parser`), mapeadas em `tests/map.toml`:
 - `module.mjs`: módulo ES válido com `import`, `export` nomeado e `export default`.
 - `error-location.js`: erro na linha 3, coluna 7 (o emoji na linha 2 garante
   contagem em bytes UTF-8 no offset e em unidades UTF-16 na coluna).
+- `scope-basic.js` e `scope-basic.js.snap`: escopos de função, bloco, classe,
+  bloco estático, método, arrow e catch; binding capturado e TDZ.
+- `scope-module.mjs` e `scope-module.mjs.snap`: módulo strict com imports,
+  exports, parâmetro default e arrow capturando bindings do módulo.
+- `scope-tdz.js` e `scope-tdz.js.snap`: TDZ de `let`/`const`/`class`,
+  parâmetro simples vs. não simples e catch simples vs. destructuring.

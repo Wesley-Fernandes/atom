@@ -1,0 +1,48 @@
+scopes:
+  #0 program parent=- span=[0..556] strict=false
+    bindings: #0
+  #1 function parent=#0 span=[75..543] strict=false
+    bindings: #1 #2 #3 #4 #5 #6 #8 #9
+  #2 block parent=#1 span=[182..232] strict=false
+    bindings: #7
+  #3 class parent=#1 span=[235..361] strict=true
+  #4 class-static-block parent=#3 span=[279..306] strict=true
+  #5 function parent=#3 span=[317..357] strict=true
+  #6 arrow parent=#1 span=[398..434] strict=false
+  #7 block parent=#1 span=[442..464] strict=false
+  #8 catch parent=#1 span=[465..526] strict=false
+  #9 block parent=#8 span=[495..526] strict=false
+    bindings: #10
+bindings:
+  #0 externo function scope=#0 span=[84..91] captured=false tdz=false
+  #1 a parameter scope=#1 span=[92..93] captured=false tdz=true
+  #2 b parameter scope=#1 span=[97..98] captured=false tdz=true
+  #3 resto parameter scope=#1 span=[110..115] captured=true tdz=true
+  #4 local const scope=#1 span=[127..132] captured=true tdz=true
+  #5 hoisted var scope=#1 span=[148..155] captured=true tdz=false
+  #6 mutavel let scope=#1 span=[167..174] captured=true tdz=true
+  #7 bloco let scope=#2 span=[192..197] captured=false tdz=true
+  #8 Caixa class scope=#1 span=[241..246] captured=false tdz=true
+  #9 seta const scope=#1 span=[391..395] captured=false tdz=true
+  #10 message catch-parameter scope=#9 span=[474..481] captured=false tdz=true
+references:
+  [135..136] a scope=#1 -> #1 (a) read
+  [139..140] b scope=#1 -> #2 (b) read
+  [200..205] local scope=#2 -> #4 (local) read
+  [211..218] mutavel scope=#2 -> #6 (mutavel) read_write
+  [222..227] bloco scope=#2 -> #7 (bloco) read
+  [268..273] local scope=#3 -> #4 (local) read
+  [294..299] local scope=#4 -> #4 (local) read
+  [335..340] local scope=#5 -> #4 (local) read
+  [343..350] mutavel scope=#5 -> #6 (mutavel) read
+  [364..371] hoisted scope=#1 -> #5 (hoisted) write
+  [374..381] mutavel scope=#1 -> #6 (mutavel) read
+  [404..409] local scope=#6 -> #4 (local) read
+  [412..419] hoisted scope=#6 -> #5 (hoisted) read
+  [422..427] resto scope=#6 -> #3 (resto) read
+  [454..459] local scope=#7 -> #4 (local) read
+  [484..491] mutavel scope=#8 -> #6 (mutavel) read
+  [501..508] console scope=#9 -> global read
+  [513..520] message scope=#9 -> #10 (message) read
+  [536..540] seta scope=#1 -> #9 (seta) read
+  [544..551] externo scope=#0 -> #0 (externo) read
