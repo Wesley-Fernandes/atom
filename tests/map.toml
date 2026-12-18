@@ -1,0 +1,94 @@
+# Mapa de testes do ATOM.
+#
+# Cada módulo liga um crate às pastas do test262 (relativas a
+# tests/test262/test/) e às fixtures próprias (relativas à raiz).
+# `cargo xtask test --changed` usa este mapa para escolher o que rodar;
+# `cargo xtask test --all` roda todas as pastas listadas aqui.
+
+[modules.atom_parser]
+crate = "atom_parser"
+test262 = [
+  "language/literals/boolean",
+  "language/literals/null",
+  "language/expressions/void",
+  "language/statements/class/strict-mode",
+  "language/statements/class/arguments",
+  "language/block-scope/return-from",
+]
+fixtures = ["tests/fixtures/parser"]
+
+[modules.atom_compiler]
+crate = "atom_compiler"
+test262 = [
+  "language/module-code/ambiguous-export-bindings",
+  "language/module-code/import-attributes",
+]
+fixtures = ["tests/fixtures/compiler"]
+
+[modules.atom_value]
+crate = "atom_value"
+test262 = [
+  "language/types/boolean",
+  "language/types/null",
+  "language/types/undefined",
+]
+fixtures = ["tests/fixtures/value"]
+
+[modules.atom_gc]
+crate = "atom_gc"
+test262 = ["built-ins/WeakRef"]
+fixtures = ["tests/fixtures/gc"]
+
+[modules.atom_objects]
+crate = "atom_objects"
+test262 = ["language/expressions/typeof"]
+fixtures = ["tests/fixtures/objects"]
+
+[modules.atom_bytecode]
+crate = "atom_bytecode"
+test262 = ["language/expressions/logical-not"]
+fixtures = ["tests/fixtures/bytecode"]
+
+[modules.atom_interp]
+crate = "atom_interp"
+test262 = ["language/statements/labeled"]
+fixtures = ["tests/fixtures/interp"]
+
+[modules.atom_builtins]
+crate = "atom_builtins"
+test262 = [
+  "language/expressions/await",
+  "built-ins/Infinity",
+  "built-ins/NaN",
+]
+fixtures = ["tests/fixtures/builtins"]
+
+[modules.atom_jit]
+crate = "atom_jit"
+test262 = ["language/statements/block"]
+fixtures = ["tests/fixtures/jit"]
+
+[modules.atom_vm]
+crate = "atom_vm"
+test262 = ["language/statements/do-while"]
+fixtures = ["tests/fixtures/vm"]
+
+[modules.atom_runtime]
+crate = "atom_runtime"
+test262 = ["language/expressions/await"]
+fixtures = ["tests/fixtures/runtime"]
+
+[modules.atom_node]
+crate = "atom_node"
+test262 = ["language/statements/class/strict-mode"]
+fixtures = ["tests/fixtures/node"]
+
+[modules.atom_napi]
+crate = "atom_napi"
+test262 = ["language/types/undefined"]
+fixtures = ["tests/fixtures/napi"]
+
+[modules.atom_cli]
+crate = "atom_cli"
+test262 = ["language/statements/labeled"]
+fixtures = ["tests/fixtures/cli"]

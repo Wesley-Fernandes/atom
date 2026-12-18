@@ -1,0 +1,82 @@
+# STATUS
+
+Atualizado em: 2026-12-17.
+
+## Resumo
+
+- **Versão do workspace: `0.1.1`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.2`).
+- **Fase 0 (Fundação) concluída: 10 de 10 tarefas.**
+- **Fase 1 (Front-end) em andamento: 1 de 4 tarefas (FE-01 concluída).**
+- Total: 11 de 95 tarefas concluídas; faltam 84. Fases 2 a 9 ainda não iniciadas.
+- Próxima tarefa recomendada: **FE-02** (análise de escopo: locais, capturadas, TDZ).
+- O remoto `origin` aponta para `https://github.com/Wesley-Fernandes/atom.git`; ainda não há commits locais nem push.
+
+## Progresso por fase
+
+| Fase | Arquivo de tarefas | Concluídas | Total |
+|---|---|---|---|
+| 0 — Fundação | [tasks/fase-0-fundacao.md](tasks/fase-0-fundacao.md) | 10 | 10 |
+| 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 1 | 4 |
+| 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 0 | 7 |
+| 3 — Bytecode e interpretador | [tasks/fase-3-bytecode-e-interpretador.md](tasks/fase-3-bytecode-e-interpretador.md) | 0 | 12 |
+| 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 0 | 12 |
+| 5 — Runtime | [tasks/fase-5-runtime.md](tasks/fase-5-runtime.md) | 0 | 10 |
+| 6 — Compatibilidade com Node | [tasks/fase-6-compatibilidade-node.md](tasks/fase-6-compatibilidade-node.md) | 0 | 19 |
+| 7 — Node-API | [tasks/fase-7-node-api.md](tasks/fase-7-node-api.md) | 0 | 5 |
+| 8 — Performance | [tasks/fase-8-performance.md](tasks/fase-8-performance.md) | 0 | 11 |
+| 9 — Robustez | [tasks/fase-9-robustez.md](tasks/fase-9-robustez.md) | 0 | 5 |
+
+## O que a Fase 0 entregou
+
+- **Workspace Rust (edition 2024, MSRV 1.85, resolver 3)** com 14 crates em `crates/` e o crate `xtask`. Cada crate tem `README.md` (≤ 80 linhas) com função, API e invariantes. O grafo de dependências já está declarado nos `Cargo.toml`; os crates ainda não têm implementação de motor (Fase 0 só cria a fundação).
+- **Repositório**: `.gitattributes` (`eol=lf`), `.gitignore`, `.ignore` (ignora `target/`, submódulos e resultados), submódulo raso `tests/test262` no commit `b990dfe909277708b896ad9cada0636db1c377f5`.
+- **`cargo xtask`** (alias em `.cargo/config.toml`), sem bash/make e sem dependências externas:
+  - `check`, `lint`, `test <crate> [nome]`, `test --changed`, `test --all`, `t262`, `bench`.
+  - Cada passo mostra resumo e no máximo as 5 primeiras falhas; log completo em `target/xtask/`.
+  - `--changed` lê `git status --porcelain`, usa `tests/map.toml` e faz fechamento reverso do grafo de dependências: alterar `atom_node` ou `js/node/` roda só `atom_node`; alterar `atom_gc` roda também todos os dependentes (`atom_objects`, `atom_interp`, `atom_builtins`, `atom_jit`, `atom_vm`, `atom_runtime`, `atom_node`, `atom_napi`, `atom_cli`). Mudanças em `Cargo.toml`, `tests/map.toml` ou no test262 rodam tudo o que está mapeado.
+- **Harness do test262**:
+  - Motor de validação atual: `node` (v26.15.0). O runner Node (`xtask/src/t262/node_runner.mjs`) cobre variantes sloppy/strict/onlyStrict/noStrict/raw/módulo, `async`/`$DONE`, `includes`, `$262`, erros negativos de parse/resolution/runtime.
+  - `tests/map.toml` liga os 14 crates a 20 pastas pequenas do test262 e a prefixos de fixtures.
+  - Allowlist por motor em `tests/t262/allow-node.txt` (238 entradas). Ela **só cresce**: `--update-allowlist` adiciona testes que passaram e se recusa a alterar a lista se algum teste aprovado regredir; sem a flag, regressões falham e testes ainda não aprovados são apenas reportados.
+  - Execução mapeada atual: 242 testes selecionados → 237 passam, 5 são pulados (4 com feature `tail-call-optimization`, que o Node/V8 não implementa, e 1 com `source-phase-imports`, não suportada pelo linker do runner Node) e 0 falham.
+- **Benchmarks** (`bench/`): scripts autocontidos para `startup`, `richards`, `deltablue`, `raytrace`, `splay` e `navier-stokes`; baseline em `bench/baseline.json` para `node` v26.15.0, `node --jitless` e Bun 1.4.5. Resultados por execução ficam em `bench/results/` (ignorado pelo git).
+- **CI** (`.github/workflows/ci.yml`): matrix `windows-latest` e `ubuntu-latest`, checkout raso do test262, Node 26, Rust stable com rustfmt/clippy, cache do Cargo e passos `cargo xtask check`, `lint` e `test --all`.
+- **Documentação**: roadmap dividido em `docs/tasks/` (uma fase por arquivo); visão geral em `docs/ATOM_ROADMAP.MD`; 5 ADRs iniciais em `docs/adr/` (valores, GC, bytecode, frames com JIT/deopt, JIT Cranelift); este `STATUS.md`.
+- **Visualizador de docs** (`index.html`): leitura em tempo real dos `.md` com Tailwind/marked/Lucide em dark mode; barra de progresso no topo de `STATUS.md` calculada pelas checkboxes das fases (percentual, tarefas restantes, fase atual e pips por fase); descoberta automática de novos `.md` em `docs/adr`, `docs/adrs`, `docs/tasks`, `docs`, `tests/t262`, `bench` e `xtask` (ao carregar, ao voltar o foco da janela ou pelo botão Recarregar).
+
+## O que a Fase 1 entregou até agora
+
+- **FE-01 — parser de script e módulo (`atom_parser`)**:
+  - Dependências `oxc_parser`, `oxc_allocator`, `oxc_ast`, `oxc_span`, `oxc_syntax` e `oxc_diagnostics` na linha `0.75.0` (MSRV 1.85), registradas na [ADR 0006](adr/0006-front-end-oxc.md).
+  - API pública: `SourceKind::{Script, Module}`, `parse`, `parse_script`, `parse_module`, `Parsed { program, module_record }` e `SyntaxError { message, line, column, offset }`; reexporta `Allocator`, `Program`, `Span` e `ModuleRecord`.
+  - `SyntaxError` usa o primeiro diagnóstico do `oxc`: linha e coluna 1-based (coluna em unidades UTF-16, reconhecendo LF, CR, CRLF, U+2028 e U+2029), `offset` em bytes UTF-8 e `Display` `mensagem (linha:coluna)`. Regex inválida é rejeitada no parse (`parse_regular_expression: true`).
+  - Script usa `SourceType::cjs()` e módulo usa `SourceType::mjs()` (top-level await e contexto de módulo). Early errors semânticos (`import`/`export` fora de módulo, `with`/octal em strict mode) ficam para a FE-03 com `oxc_semantic::SemanticBuilder::with_check_syntax_error(true)`.
+  - 17 testes unitários em `crates/atom_parser/src/tests.rs` e fixtures em `tests/fixtures/parser/` (`script.js`, `module.mjs`, `error-location.js` e `README.md`).
+
+## ADRs
+
+- [0001 — Valores de 64 bits com NaN-boxing e referências por célula](adr/0001-valores.md)
+- [0002 — Heap de células, handles precisos e GC mark-sweep com stress](adr/0002-gc.md)
+- [0003 — Bytecode em registradores + acumulador com slots de feedback](adr/0003-bytecode.md)
+- [0004 — Frames de execução unificados, prontos para JIT e desotimização](adr/0004-frames.md)
+- [0005 — JIT com Cranelift, memória W^X, stack maps e desotimização](adr/0005-jit.md)
+- [0006 — Front-end JavaScript/TypeScript sobre a família `oxc`](adr/0006-front-end-oxc.md)
+
+## Verificação local (Windows 10 x64, PowerShell)
+
+- `cargo xtask check` — ok.
+- `cargo xtask lint` — `cargo fmt --check` e `cargo clippy --workspace --all-targets -- -D warnings` ok.
+- `cargo xtask test atom_parser` — 17 testes passando, 0 falhas.
+- `cargo xtask test xtask` — 23 testes passando.
+- `cargo xtask test --changed` — 15 crates do workspace (40 testes: 23 do `xtask` + 17 do `atom_parser`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
+- `cargo xtask test --all` (última execução, ainda na Fase 0) — 23 testes de workspace + 242 do test262 mapeado (237 passam, 5 pulados, 0 falhas).
+- `cargo xtask bench all --update-baseline` — baseline gravado em `bench/baseline.json` (Fase 0).
+- `cargo xtask t262 <pasta>` — validado em pastas com scripts sloppy/strict, módulos ES, `raw+module`, `async`, `includes` e erros negativos de parse/resolution/runtime (Fase 0).
+- `index.html` — JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (11/95 = 12% após FE-01); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
+
+## Pendências e observações
+
+- O workflow de CI foi criado e revisado, mas ainda não rodou em um remoto GitHub. O remoto `origin` já está configurado (`https://github.com/Wesley-Fernandes/atom.git`, vazio); falta criar o primeiro commit e fazer `git push -u origin main` para validar o CI.
+- FE-01: o `oxc_parser` aceita `import`/`export` fora de módulo sem reportar erro (apenas registra em `ModuleRecord`); a rejeição no modo `Script` será ligada na FE-03 pelo `oxc_semantic` (`check_module_declaration`), junto com os demais early errors.
+- O submódulo `tests/node` ainda não foi adicionado (previsto para a Fase 7/ND).
+- O teste `annexB/language/statements/labeled/function-declaration.js` está na allowlist por ter passado na validação inicial, embora não esteja ligado a nenhuma pasta do `tests/map.toml`; a allowlist não é reduzida.

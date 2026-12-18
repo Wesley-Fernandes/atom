@@ -1,0 +1,10 @@
+[package]
+name = "atom_value"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# `unsafe` é permitido neste crate (ver docs/AGENTS.MD); por isso não herda os lints do workspace.
+[lints.cargo]
+unused_dependencies = "allow"

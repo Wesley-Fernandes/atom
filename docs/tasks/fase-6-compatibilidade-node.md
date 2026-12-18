@@ -1,0 +1,42 @@
+# Fase 6 — Compatibilidade com Node
+
+Voltar ao índice: [ATOM_ROADMAP.MD](../ATOM_ROADMAP.MD).
+
+- [ ] **ND-01** `console`, `util`
+  - Dep: RT-06, STD-06, STD-07 · Pronto: `inspect` igual ao do Node
+- [ ] **ND-02** `process`
+  - Dep: RT-06 · Pronto: argv, env, sinais suportados no Windows
+- [ ] **ND-03** `events`, `AbortController`
+  - Dep: RT-06 · Pronto: testes selecionados
+- [ ] **ND-04** `Buffer`
+  - Dep: STD-09, RT-06 · Pronto: codificações e benchmark
+- [ ] **ND-05** `stream` e Web Streams
+  - Dep: ND-03, ND-04 · Pronto: backpressure
+- [ ] **ND-06** `path`, `url`, `querystring`, `string_decoder`, `assert`
+  - Dep: ND-04 · Pronto: `path.win32` e `path.posix`; `test/common` carrega após ND-01 a ND-06
+- [ ] **ND-07** `fs` síncrono, callbacks e promises
+  - Dep: ND-05, ND-06 · Pronto: códigos de erro iguais no Windows
+- [ ] **ND-08** `AsyncLocalStorage`
+  - Dep: RT-03 · Pronto: contexto preservado
+- [ ] **ND-09** `TextEncoder`, `URL`, `Blob`, `structuredClone`
+  - Dep: ND-04 · Pronto: testes selecionados
+- [ ] **ND-10** `net` e named pipes
+  - Dep: ND-05 · Pronto: testes `test-net-*`
+- [ ] **ND-11** `dns`, `tls`
+  - Dep: ND-10 · Pronto: servidor local
+- [ ] **ND-12** `http`, `https`, `fetch`
+  - Dep: ND-09, ND-11 · Pronto: request smuggling rejeitado
+- [ ] **ND-13** `http2`, `WebSocket`, `dgram`
+  - Dep: ND-12 · Pronto: testes selecionados
+- [ ] **ND-14** `child_process`, `os`, `tty`, `readline`
+  - Dep: ND-10 · Pronto: `.cmd` e aspas no Windows
+- [ ] **ND-15** `worker_threads`, `cluster`
+  - Dep: ND-14 · Pronto: um heap por thread, sem estado global
+- [ ] **ND-16** `crypto`, `zlib`
+  - Dep: ND-05 · Pronto: vetores conhecidos
+- [ ] **ND-17** `vm`, `node:test`, `node:sqlite`
+  - Dep: ND-07 · Pronto: testes selecionados
+- [ ] **ND-18** `WebAssembly` sobre `wasmtime`
+  - Dep: STD-09, RT-06 · Pronto: pacote npm com wasm funciona
+- [ ] **ND-19** Express e Fastify
+  - Dep: ND-01, ND-02, ND-07, ND-08, ND-12, ND-14, ND-16 · Pronto: **M4**

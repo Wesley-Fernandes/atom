@@ -1,0 +1,6 @@
+target/
+tests/test262/
+tests/node/
+node_modules/
+bench/results/
+tests/.out/

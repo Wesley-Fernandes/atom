@@ -1,0 +1,873 @@
+<!doctype html>
+<html lang="pt-BR" class="scroll-smooth">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#070b14" />
+  <title>ATOM — Documentação</title>
+  <script src="https://cdn.tailwindcss.com?plugins=typography"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['ui-sans-serif', 'system-ui', 'Segoe UI', 'Roboto', 'Helvetica Neue', 'Arial', 'sans-serif'],
+            mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Consolas', 'Liberation Mono', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/lucide@latest/dist/umd/lucide.min.js"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
+  <style>
+    html { color-scheme: dark; }
+    body {
+      background-color: #070b14;
+      background-image:
+        radial-gradient(1000px 520px at 85% -10%, rgba(99, 102, 241, 0.16), transparent 60%),
+        radial-gradient(760px 420px at -10% 15%, rgba(139, 92, 246, 0.10), transparent 55%);
+      background-attachment: fixed;
+    }
+    .lucide { width: 1rem; height: 1rem; flex: none; }
+    .ic-sm { width: 0.85rem; height: 0.85rem; }
+    .ic-md { width: 1.1rem; height: 1.1rem; }
+    .ic-lg { width: 1.25rem; height: 1.25rem; }
+    .ic-xl { width: 1.75rem; height: 1.75rem; }
+    #search::-webkit-search-cancel-button { -webkit-appearance: none; }
+    .nav-item { display: block; width: 100%; text-align: left; border-radius: 0.5rem; padding: 0.45rem 0.6rem; color: #94a3b8; transition: background-color .15s, color .15s, box-shadow .15s; }
+    .nav-item:hover { background-color: rgba(30, 41, 59, 0.65); color: #e2e8f0; }
+    .nav-item.is-active { background-color: rgba(99, 102, 241, 0.14); color: #c7d2fe; font-weight: 600; box-shadow: inset 0 0 0 1px rgba(129, 140, 248, 0.25); }
+    .group-toggle { display: flex; width: 100%; align-items: center; gap: 0.4rem; border-radius: 0.5rem; margin-bottom: 0.3rem; padding: 0.3rem 0.55rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; font-size: 11px; font-weight: 600; transition: background-color .15s, color .15s; }
+    .group-toggle:hover { background-color: rgba(30, 41, 59, 0.55); color: #e2e8f0; }
+    .group-toggle .chevron { color: #64748b; transform-origin: center; transition: transform .15s ease; }
+    .group-toggle[aria-expanded="false"] .chevron { transform: rotate(-90deg); }
+    .group-count { margin-left: auto; border-radius: 9999px; background-color: rgba(30, 41, 59, 0.8); padding: 0.05rem 0.4rem; font-size: 10px; font-weight: 500; letter-spacing: 0; text-transform: none; color: #94a3b8; }
+    .prose :where(a):not(:where([class~="not-prose"] *)) { color: #a5b4fc; text-decoration-color: rgba(165, 180, 252, 0.35); text-underline-offset: 2px; }
+    .prose :where(a):not(:where([class~="not-prose"] *)):hover { color: #c7d2fe; text-decoration-color: rgba(199, 210, 254, 0.7); }
+    .prose :where(code):not(:where([class~="not-prose"] *))::before,
+    .prose :where(code):not(:where([class~="not-prose"] *))::after { content: none; }
+    .prose :where(code):not(:where([class~="not-prose"] *)) { background-color: rgba(30, 41, 59, 0.9); color: #c7d2fe; border: 1px solid rgba(51, 65, 85, 0.7); border-radius: 0.3rem; padding: 0.1rem 0.35rem; font-weight: 500; font-size: 0.86em; }
+    .prose :where(pre):not(:where([class~="not-prose"] *)) { background-color: #0b1220; color: #e2e8f0; border-radius: 0.75rem; padding: 1rem 1.15rem; overflow-x: auto; border: 1px solid rgba(51, 65, 85, 0.7); }
+    .prose :where(pre code):not(:where([class~="not-prose"] *)) { background: transparent; border: 0; padding: 0; color: inherit; font-weight: 400; font-size: 0.85em; }
+    .prose :where(table):not(:where([class~="not-prose"] *)) { font-size: 0.875rem; }
+    .prose :where(thead th):not(:where([class~="not-prose"] *)) { background-color: rgba(30, 41, 59, 0.55); }
+    .prose :where(blockquote):not(:where([class~="not-prose"] *)) { border-left-color: #6366f1; background-color: rgba(30, 41, 59, 0.35); padding: 0.65rem 1rem; border-radius: 0 0.5rem 0.5rem 0; font-style: normal; }
+    .prose :where(blockquote p):first-of-type::before,
+    .prose :where(blockquote p):last-of-type::after { content: none; }
+    .prose :where(input[type="checkbox"]):not(:where([class~="not-prose"] *)) { accent-color: #818cf8; width: 1rem; height: 1rem; vertical-align: middle; margin-right: 0.35rem; }
+    .prose :where(li:has(> input[type="checkbox"])):not(:where([class~="not-prose"] *)) { list-style: none; margin-left: -1.25rem; }
+    .prose h1, .prose h2, .prose h3, .prose h4 { scroll-margin-top: 5.5rem; }
+    .sidebar-scroll, .toc-scroll { scrollbar-width: thin; scrollbar-color: #334155 transparent; }
+    .ext-icon { display: inline-block; margin-left: 0.15em; vertical-align: -0.1em; opacity: 0.65; }
+    .progress-fill { position: absolute; top: 0; bottom: 0; left: 0; width: 0; border-radius: 9999px; background-image: linear-gradient(90deg, #6366f1, #8b5cf6, #d946ef); overflow: hidden; transition: width .9s cubic-bezier(.22, 1, .36, 1); }
+    .progress-fill::after { content: ""; position: absolute; inset: 0; transform: translateX(-100%); background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.3), transparent); animation: progress-shine 2.4s ease-in-out infinite; }
+    .phase-pip { display: inline-flex; align-items: center; gap: 0.3rem; border-radius: 9999px; border: 1px solid rgba(51, 65, 85, 0.7); background-color: rgba(15, 23, 42, 0.5); padding: 0.125rem 0.5rem; font-size: 10px; font-weight: 500; color: #64748b; }
+    .phase-pip.is-complete { border-color: rgba(52, 211, 153, 0.25); background-color: rgba(16, 185, 129, 0.1); color: #6ee7b7; }
+    .phase-pip.is-current { border-color: rgba(129, 140, 248, 0.45); background-color: rgba(99, 102, 241, 0.15); color: #c7d2fe; box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.15); }
+    .phase-dot { width: 0.375rem; height: 0.375rem; border-radius: 9999px; background-color: #475569; }
+    .phase-pip.is-complete .phase-dot { background-color: #34d399; }
+    .phase-pip.is-current .phase-dot { background-color: #818cf8; animation: phase-pulse 1.8s ease-in-out infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes progress-shine { to { transform: translateX(100%); } }
+    @keyframes phase-pulse { 50% { opacity: 0.35; } }
+    .spinner { animation: spin 1s linear infinite; }
+    @media (prefers-reduced-motion: reduce) {
+      .progress-fill { transition: none; }
+      .progress-fill::after { animation: none; }
+      .phase-pip.is-current .phase-dot { animation: none; }
+    }
+  </style>
+</head>
+<body class="min-h-screen font-sans text-slate-300 antialiased">
+  <div class="lg:flex">
+    <div id="sidebar-backdrop" class="fixed inset-0 z-30 hidden bg-slate-950/60 backdrop-blur-sm lg:hidden"></div>
+
+    <aside id="sidebar" class="fixed inset-y-0 left-0 z-40 flex w-72 -translate-x-full flex-col border-r border-slate-800/80 bg-slate-950/85 backdrop-blur-xl transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0">
+      <div class="flex items-center gap-3 border-b border-slate-800/80 px-4 py-4">
+        <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-lg shadow-indigo-500/25">
+          <i data-lucide="atom" class="ic-lg"></i>
+        </div>
+        <div class="min-w-0">
+          <p class="truncate text-sm font-semibold tracking-tight text-slate-100">ATOM</p>
+          <p class="truncate text-xs text-slate-400">Documentação do projeto</p>
+        </div>
+        <span class="ml-auto rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-inset ring-emerald-400/20">ao vivo</span>
+      </div>
+
+      <div class="border-b border-slate-800/60 px-3 py-3">
+        <label class="relative block">
+          <span class="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-2.5 text-slate-500">
+            <i data-lucide="search" class="ic-sm"></i>
+          </span>
+          <input id="search" type="search" autocomplete="off" placeholder="Buscar documento…" class="w-full rounded-lg border border-slate-800 bg-slate-900/70 py-1.5 pl-8 pr-9 text-sm text-slate-200 outline-none transition placeholder:text-slate-500 focus:border-indigo-500/60 focus:bg-slate-900 focus:ring-2 focus:ring-indigo-500/20" />
+          <kbd class="pointer-events-none absolute inset-y-0 right-2 my-auto flex h-5 w-5 items-center justify-center rounded border border-slate-700 bg-slate-800/80 font-mono text-[10px] text-slate-400">/</kbd>
+        </label>
+      </div>
+
+      <nav id="nav" class="sidebar-scroll flex-1 space-y-5 overflow-y-auto px-3 py-4"></nav>
+      <p id="search-empty" class="hidden px-4 pb-4 text-xs text-slate-500">Nenhum documento encontrado.</p>
+
+      <div class="border-t border-slate-800/60 px-4 py-3 text-[11px] leading-4 text-slate-500">
+        Arquivos lidos diretamente de <code class="rounded bg-slate-800/80 px-1 py-0.5 font-mono text-[10px] text-slate-300">.md</code> via <code class="rounded bg-slate-800/80 px-1 py-0.5 font-mono text-[10px] text-slate-300">fetch</code>.
+      </div>
+    </aside>
+
+    <div class="flex min-h-screen min-w-0 flex-1 flex-col">
+      <header class="sticky top-0 z-20 border-b border-slate-800/80 bg-[#070b14]/80 backdrop-blur-xl">
+        <div class="flex h-14 items-center gap-3 px-4 sm:px-6 lg:px-8">
+          <button id="menu-btn" type="button" class="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-100 lg:hidden" aria-label="Abrir menu">
+            <i data-lucide="menu" class="ic-md"></i>
+          </button>
+          <div class="min-w-0 flex-1">
+            <p class="flex items-center gap-1.5 truncate text-sm text-slate-500">
+              <span class="hidden font-medium text-slate-500 sm:inline">docs</span>
+              <span class="hidden text-slate-700 sm:inline">/</span>
+              <i data-lucide="file-text" class="ic-sm hidden text-slate-500 sm:inline"></i>
+              <span id="doc-path" class="truncate font-mono text-xs text-slate-300">—</span>
+            </p>
+          </div>
+          <div id="doc-meta" class="hidden shrink-0 text-xs text-slate-500 md:block">—</div>
+          <span class="hidden shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 ring-1 ring-inset ring-emerald-400/20 sm:inline-flex">
+            <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>lido do .md
+          </span>
+          <button id="reload-btn" type="button" class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/70 px-2.5 text-xs font-medium text-slate-300 shadow-sm transition hover:border-slate-600 hover:bg-slate-800 hover:text-white" title="Recarregar documento atual">
+            <span id="reload-icon" class="inline-flex"><i data-lucide="refresh-cw" class="ic-sm"></i></span>
+            <span class="hidden sm:inline">Recarregar</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="flex-1 px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
+        <div class="mx-auto flex max-w-6xl items-start gap-8">
+          <div class="min-w-0 flex-1">
+            <article id="content" class="prose prose-invert max-w-none rounded-2xl border border-slate-800/80 bg-slate-900/60 p-6 shadow-2xl shadow-black/30 backdrop-blur-sm sm:p-10"></article>
+            <p class="mt-4 text-center text-[11px] text-slate-500">Clique em qualquer link <code class="rounded bg-slate-800 px-1 font-mono text-slate-300">.md</code> dentro do texto para navegar; links externos abrem em nova aba.</p>
+          </div>
+
+          <aside id="toc-wrap" class="hidden w-56 shrink-0 xl:block">
+            <div class="sticky top-20 rounded-xl border border-slate-800/80 bg-slate-900/60 p-4 shadow-lg shadow-black/20 backdrop-blur-sm">
+              <p class="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <i data-lucide="list-tree" class="ic-sm"></i> Nesta página
+              </p>
+              <nav id="toc" class="toc-scroll max-h-[calc(100vh-10rem)] space-y-0.5 overflow-y-auto"></nav>
+            </div>
+          </aside>
+        </div>
+      </main>
+
+      <footer class="border-t border-slate-800/80 bg-slate-950/40 px-4 py-4 text-center text-[11px] text-slate-500">
+        ATOM docs · Tailwind CDN + marked CDN + Lucide icons · leitura em tempo real dos arquivos Markdown locais
+      </footer>
+    </div>
+  </div>
+
+  <div id="toast" class="pointer-events-none fixed bottom-5 left-1/2 z-50 hidden -translate-x-1/2 rounded-lg border border-slate-700/80 bg-slate-900 px-4 py-2 text-xs font-medium text-slate-100 shadow-xl">
+    <span class="flex items-center gap-2"><i data-lucide="info" class="ic-sm text-indigo-300"></i><span id="toast-text"></span></span>
+  </div>
+
+  <script>
+    const DOCS = [
+      { label: 'Visão geral', icon: 'layout-dashboard', items: [
+        { path: 'docs/STATUS.md', title: 'Status do projeto' },
+        { path: 'docs/ATOM_ROADMAP.MD', title: 'Roadmap — visão geral' },
+        { path: 'README.md', title: 'README raiz' },
+      ]},
+      { label: 'Regras', icon: 'shield-check', items: [
+        { path: 'docs/AGENTS.MD', title: 'AGENTS — regras de trabalho' },
+      ]},
+      { label: 'Tarefas', icon: 'list-checks', items: [
+        { path: 'docs/tasks/fase-0-fundacao.md', title: 'Fase 0 — Fundação' },
+        { path: 'docs/tasks/fase-1-front-end.md', title: 'Fase 1 — Front-end' },
+        { path: 'docs/tasks/fase-2-valores-e-memoria.md', title: 'Fase 2 — Valores e memória' },
+        { path: 'docs/tasks/fase-3-bytecode-e-interpretador.md', title: 'Fase 3 — Bytecode e interpretador' },
+        { path: 'docs/tasks/fase-4-biblioteca-padrao.md', title: 'Fase 4 — Biblioteca padrão' },
+        { path: 'docs/tasks/fase-5-runtime.md', title: 'Fase 5 — Runtime' },
+        { path: 'docs/tasks/fase-6-compatibilidade-node.md', title: 'Fase 6 — Compatibilidade com Node' },
+        { path: 'docs/tasks/fase-7-node-api.md', title: 'Fase 7 — Node-API' },
+        { path: 'docs/tasks/fase-8-performance.md', title: 'Fase 8 — Performance' },
+        { path: 'docs/tasks/fase-9-robustez.md', title: 'Fase 9 — Robustez' },
+      ]},
+      { label: 'ADRs', icon: 'book-open', items: [
+        { path: 'docs/adr/0001-valores.md', title: '0001 — Valores (NaN-boxing)' },
+        { path: 'docs/adr/0002-gc.md', title: '0002 — GC e handles' },
+        { path: 'docs/adr/0003-bytecode.md', title: '0003 — Bytecode e feedback' },
+        { path: 'docs/adr/0004-frames.md', title: '0004 — Frames, JIT e deopt' },
+        { path: 'docs/adr/0005-jit.md', title: '0005 — JIT Cranelift' },
+        { path: 'docs/adr/0006-front-end-oxc.md', title: '0006 — Front-end oxc' },
+      ]},
+      { label: 'Documentação extra', icon: 'folder-open', items: [
+        { path: 'tests/t262/README.md', title: 'Harness do test262' },
+        { path: 'bench/README.md', title: 'Benchmarks' },
+        { path: 'xtask/README.md', title: 'xtask — comandos' },
+      ]},
+    ];
+
+    const DEFAULT_PATH = 'docs/STATUS.md';
+    const PHASE_FILES = DOCS.find(group => group.label === 'Tarefas').items.map(item => ({ path: item.path, title: item.title }));
+    const content = document.getElementById('content');
+    const nav = document.getElementById('nav');
+    const toc = document.getElementById('toc');
+    const tocWrap = document.getElementById('toc-wrap');
+    const search = document.getElementById('search');
+    const searchEmpty = document.getElementById('search-empty');
+    const docPathEl = document.getElementById('doc-path');
+    const docMetaEl = document.getElementById('doc-meta');
+    const reloadBtn = document.getElementById('reload-btn');
+    const reloadIcon = document.getElementById('reload-icon');
+    const menuBtn = document.getElementById('menu-btn');
+    const sidebar = document.getElementById('sidebar');
+    const backdrop = document.getElementById('sidebar-backdrop');
+    const toastEl = document.getElementById('toast');
+    const toastText = document.getElementById('toast-text');
+
+    let currentDoc = null;
+    let loadSeq = 0;
+    let toastTimer = null;
+
+    const COLLAPSE_KEY = 'atom-docs-collapsed';
+    let collapsedGroups = new Set();
+    try {
+      const saved = JSON.parse(localStorage.getItem(COLLAPSE_KEY) || '[]');
+      if (Array.isArray(saved)) collapsedGroups = new Set(saved.filter(key => typeof key === 'string'));
+    } catch { /* sem storage */ }
+
+    function saveCollapsed() {
+      try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...collapsedGroups])); } catch { /* ignora */ }
+    }
+
+    function setSectionExpanded(section, expanded, persist = true) {
+      const list = section.querySelector('.nav-list');
+      const toggle = section.querySelector('.group-toggle');
+      if (!list || !toggle) return;
+      list.classList.toggle('hidden', !expanded);
+      toggle.setAttribute('aria-expanded', String(expanded));
+      toggle.title = (expanded ? 'Recolher ' : 'Expandir ') + section.dataset.key;
+      if (persist) {
+        const key = section.dataset.key;
+        if (expanded) collapsedGroups.delete(key);
+        else collapsedGroups.add(key);
+        saveCollapsed();
+      }
+    }
+
+    function toggleSection(section) {
+      const list = section.querySelector('.nav-list');
+      if (!list) return;
+      setSectionExpanded(section, list.classList.contains('hidden'), true);
+    }
+
+    function refreshIcons() {
+      if (window.lucide && typeof window.lucide.createIcons === 'function') {
+        window.lucide.createIcons();
+      }
+    }
+
+    function normalizeText(text) {
+      return String(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    }
+
+    function escapeHtml(text) {
+      return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function findDoc(path) {
+      if (!path) return null;
+      const clean = path.replace(/\\/g, '/').replace(/^\.\//, '');
+      const exact = DOCS.flatMap(g => g.items).find(d => d.path === clean);
+      if (exact) return exact;
+      const lower = clean.toLowerCase();
+      return DOCS.flatMap(g => g.items).find(d => d.path.toLowerCase() === lower) || null;
+    }
+
+    function resolveRelative(currentPath, relative) {
+      const baseParts = currentPath.split('/').slice(0, -1);
+      const parts = relative.startsWith('/') ? relative.split('/').slice(1) : baseParts.concat(relative.split('/'));
+      const out = [];
+      for (const part of parts) {
+        if (!part || part === '.') continue;
+        if (part === '..') out.pop();
+        else out.push(part);
+      }
+      return out.join('/');
+    }
+
+    function slugify(text) {
+      return String(text).toLowerCase().trim()
+        .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+        .replace(/[\s_]+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'secao';
+    }
+
+    function showToast(message) {
+      toastText.textContent = message;
+      toastEl.classList.remove('hidden');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2600);
+    }
+
+    function cleanHeadingTitle(text) {
+      return String(text)
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/[`*]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    function prettifyFileName(name) {
+      const base = name.replace(/\.md$/i, '').replace(/[-_]+/g, ' ').trim();
+      const numbered = base.match(/^(\d+)\s+(.*)$/);
+      if (numbered) {
+        return `${numbered[1]} — ${numbered[2].charAt(0).toUpperCase()}${numbered[2].slice(1)}`;
+      }
+      return base ? `${base.charAt(0).toUpperCase()}${base.slice(1)}` : name;
+    }
+
+    async function readDocTitle(path, name) {
+      try {
+        const response = await fetch(`${path}?v=${Date.now()}`, { cache: 'no-store' });
+        if (response.ok) {
+          const text = await response.text();
+          const match = text.match(/^\s*#\s+(.+?)\s*#*\s*$/m);
+          if (match) {
+            const title = cleanHeadingTitle(match[1]);
+            if (title) return title;
+          }
+        }
+      } catch { /* usa o nome do arquivo */ }
+      return prettifyFileName(name);
+    }
+
+    async function listMarkdown(folder) {
+      let response;
+      try {
+        response = await fetch(`${folder}/?v=${Date.now()}`, { cache: 'no-store' });
+      } catch {
+        return [];
+      }
+      if (!response.ok) return [];
+      const text = await response.text();
+      const names = new Set();
+      const addName = raw => {
+        let value = raw;
+        try { value = decodeURIComponent(raw); } catch { /* mantém */ }
+        value = value.split('?')[0].split('#')[0].replace(/\\/g, '/');
+        if (!/\.md$/i.test(value)) return;
+        const name = value.split('/').filter(Boolean).pop() || '';
+        if (!name || name === '.' || name === '..' || name.startsWith('.')) return;
+        names.add(name);
+      };
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        try {
+          const data = JSON.parse(text);
+          const entries = Array.isArray(data) ? data : Array.isArray(data.files) ? data.files : Array.isArray(data.entries) ? data.entries : [];
+          entries.forEach(entry => {
+            if (typeof entry === 'string') addName(entry);
+            else if (entry && typeof entry.name === 'string') addName(entry.name);
+          });
+        } catch { /* sem entradas */ }
+      } else {
+        const parsed = new DOMParser().parseFromString(text, 'text/html');
+        parsed.querySelectorAll('a[href]').forEach(link => addName(link.getAttribute('href') || ''));
+      }
+      return [...names].sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true, sensitivity: 'base' }));
+    }
+
+    async function discoverDocs() {
+      const known = new Set(DOCS.flatMap(group => group.items.map(item => item.path.toLowerCase())));
+      const specs = [
+        { folder: 'docs/adr', target: 'ADRs' },
+        { folder: 'docs/adrs', target: 'ADRs' },
+        { folder: 'docs/tasks', target: 'Tarefas' },
+        { folder: 'docs', target: 'Visão geral' },
+        { folder: 'tests/t262', target: 'Documentação extra' },
+        { folder: 'bench', target: 'Documentação extra' },
+        { folder: 'xtask', target: 'Documentação extra' },
+      ];
+      const listings = await Promise.all(specs.map(async spec => ({ spec, names: await listMarkdown(spec.folder) })));
+      const found = [];
+      for (const { spec, names } of listings) {
+        for (const name of names) {
+          const path = `${spec.folder}/${name}`;
+          const key = path.toLowerCase();
+          if (known.has(key)) continue;
+          known.add(key);
+          found.push({ path, name, target: spec.target });
+        }
+      }
+      if (found.length === 0) return 0;
+      const titles = await Promise.all(found.map(item => readDocTitle(item.path, item.name)));
+      found.forEach((item, index) => {
+        const group = DOCS.find(entry => entry.label === item.target);
+        if (group) group.items.push({ path: item.path, title: titles[index] });
+      });
+      for (const label of ['Tarefas', 'ADRs']) {
+        const group = DOCS.find(entry => entry.label === label);
+        if (group) {
+          group.items.sort((a, b) => a.path.localeCompare(b.path, 'pt-BR', { numeric: true, sensitivity: 'base' }));
+        }
+      }
+      return found.length;
+    }
+
+    async function loadProgress() {
+      const tasksGroup = DOCS.find(group => group.label === 'Tarefas');
+      const phaseFiles = (tasksGroup ? tasksGroup.items : PHASE_FILES).map(item => ({ path: item.path, title: item.title }));
+      const phases = await Promise.all(phaseFiles.map(async phase => {
+        try {
+          const response = await fetch(`${phase.path}?v=${Date.now()}`, { cache: 'no-store' });
+          if (!response.ok) return { ...phase, done: 0, total: 0 };
+          const text = await response.text();
+          let done = 0;
+          let total = 0;
+          for (const line of text.split(/\r?\n/)) {
+            const match = line.match(/^\s*-\s+\[([ xX])\]\s+/);
+            if (!match) continue;
+            total++;
+            if (match[1].toLowerCase() === 'x') done++;
+          }
+          return { ...phase, done, total };
+        } catch {
+          return { ...phase, done: 0, total: 0 };
+        }
+      }));
+      const total = phases.reduce((sum, phase) => sum + phase.total, 0);
+      if (total === 0) return null;
+      const done = phases.reduce((sum, phase) => sum + phase.done, 0);
+      const current = phases.find(phase => phase.done < phase.total) || null;
+      return { phases, done, total, remaining: total - done, percent: Math.round((done / total) * 100), current };
+    }
+
+    function insertProgressPanel(progress) {
+      if (!progress) return;
+      const { phases, done, total, remaining, percent, current } = progress;
+      const currentTitle = current ? current.title : 'Todas as fases concluídas';
+      const currentDetail = current ? `${current.done}/${current.total} nesta fase` : `${total} de ${total} tarefas`;
+      const pips = phases.map((phase, index) => {
+        const complete = phase.total > 0 && phase.done === phase.total;
+        const isCurrent = current !== null && phase.path === current.path;
+        const state = complete ? ' is-complete' : isCurrent ? ' is-current' : '';
+        const detail = `${phase.title}: ${phase.done}/${phase.total}`;
+        return `<span class="phase-pip${state}" title="${escapeHtml(detail)}"><span class="phase-dot"></span>F${index} <span class="opacity-70">${phase.done}/${phase.total}</span></span>`;
+      }).join('');
+      const html = `
+        <section class="not-prose mb-8 rounded-2xl border border-indigo-500/25 bg-gradient-to-br from-indigo-500/10 via-slate-900/40 to-violet-500/10 p-5">
+          <div class="flex flex-wrap items-center justify-between gap-4">
+            <div class="flex min-w-0 items-center gap-3">
+              <span class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-300 ring-1 ring-inset ring-indigo-400/20">
+                <i data-lucide="gauge" class="ic-md"></i>
+              </span>
+              <div class="min-w-0">
+                <p class="text-[11px] font-semibold uppercase tracking-wider text-indigo-300/80">Progresso do projeto</p>
+                <p class="truncate text-sm font-semibold text-slate-100">${current ? 'Fase atual: ' : ''}${escapeHtml(currentTitle)}</p>
+                <p class="mt-0.5 text-[11px] text-slate-400">${escapeHtml(currentDetail)}</p>
+              </div>
+            </div>
+            <div class="text-right">
+              <p class="text-2xl font-bold tracking-tight text-white">${percent}%</p>
+              <p class="mt-0.5 text-[11px] text-slate-400">${done} de ${total} tarefas · faltam ${remaining}</p>
+            </div>
+          </div>
+          <div class="mt-4">
+            <div class="relative h-2.5 w-full overflow-hidden rounded-full border border-slate-700/60 bg-slate-800/80" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-label="Progresso do projeto">
+              <div class="progress-fill" data-progress="${percent}"></div>
+            </div>
+            <div class="mt-3 flex flex-wrap items-center gap-1.5">${pips}</div>
+          </div>
+        </section>`;
+      content.insertAdjacentHTML('afterbegin', html);
+      const fill = content.querySelector('.progress-fill');
+      if (fill) {
+        requestAnimationFrame(() => requestAnimationFrame(() => { fill.style.width = `${percent}%`; }));
+      }
+    }
+
+    function openSidebar() {
+      sidebar.classList.remove('-translate-x-full');
+      backdrop.classList.remove('hidden');
+    }
+
+    function closeSidebar() {
+      sidebar.classList.add('-translate-x-full');
+      backdrop.classList.add('hidden');
+    }
+
+    function buildNav() {
+      nav.innerHTML = '';
+      for (const group of DOCS) {
+        const key = group.label;
+        const section = document.createElement('section');
+        section.dataset.group = normalizeText(group.label);
+        section.dataset.key = key;
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'group-toggle';
+        toggle.setAttribute('aria-expanded', String(!collapsedGroups.has(key)));
+        toggle.title = (collapsedGroups.has(key) ? 'Expandir ' : 'Recolher ') + group.label;
+        toggle.innerHTML = `<i data-lucide="chevron-down" class="ic-sm chevron"></i>` +
+          `<i data-lucide="${escapeHtml(group.icon)}" class="ic-sm opacity-80"></i>` +
+          `<span class="truncate">${escapeHtml(group.label)}</span>` +
+          `<span class="group-count">${group.items.length}</span>`;
+        const list = document.createElement('div');
+        list.className = 'nav-list space-y-0.5' + (collapsedGroups.has(key) ? ' hidden' : '');
+        for (const item of group.items) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'nav-item';
+          btn.dataset.path = item.path;
+          btn.dataset.title = normalizeText(item.title + ' ' + item.path);
+          btn.innerHTML = `<span class="block truncate text-sm leading-5">${escapeHtml(item.title)}</span>` +
+            `<span class="mt-0.5 block truncate font-mono text-[10px] leading-4 opacity-60">${escapeHtml(item.path)}</span>`;
+          btn.addEventListener('click', () => {
+            navigate(item.path, null);
+            closeSidebar();
+          });
+          list.appendChild(btn);
+        }
+        toggle.addEventListener('click', () => {
+          toggleSection(section);
+          toggle.title = (collapsedGroups.has(key) ? 'Expandir ' : 'Recolher ') + group.label;
+        });
+        section.append(toggle, list);
+        nav.appendChild(section);
+      }
+      filterNav();
+      refreshIcons();
+    }
+
+    function setActiveNav(path) {
+      nav.querySelectorAll('.nav-item').forEach(btn => {
+        const active = btn.dataset.path === path;
+        btn.classList.toggle('is-active', active);
+        if (active) {
+          const section = btn.closest('section');
+          if (section && section.querySelector('.nav-list')?.classList.contains('hidden')) {
+            setSectionExpanded(section, true, true);
+            const toggle = section.querySelector('.group-toggle');
+            if (toggle) toggle.title = 'Recolher ' + section.dataset.key;
+          }
+        }
+      });
+    }
+
+    function filterNav() {
+      const query = normalizeText(search.value.trim());
+      const searching = query.length > 0;
+      let visibleTotal = 0;
+      nav.querySelectorAll('section').forEach(section => {
+        let visible = 0;
+        section.querySelectorAll('.nav-item').forEach(btn => {
+          const haystack = section.dataset.group + ' ' + btn.dataset.title;
+          const show = !query || haystack.includes(query);
+          btn.classList.toggle('hidden', !show);
+          if (show) visible++;
+        });
+        section.classList.toggle('hidden', visible === 0);
+        if (visible > 0) {
+          setSectionExpanded(section, searching ? true : !collapsedGroups.has(section.dataset.key), false);
+        }
+        visibleTotal += visible;
+      });
+      searchEmpty.classList.toggle('hidden', visibleTotal > 0);
+    }
+
+    function parseHash() {
+      const raw = location.hash.replace(/^#/, '');
+      if (!raw) return { path: null, anchor: null };
+      const parts = raw.split('::');
+      let path = parts[0];
+      let anchor = parts[1] || null;
+      try { path = decodeURIComponent(path); } catch { /* mantém */ }
+      if (anchor) { try { anchor = decodeURIComponent(anchor); } catch { /* mantém */ } }
+      return { path: path.replace(/\\/g, '/'), anchor };
+    }
+
+    function routeHash(path, anchor) {
+      return '#' + encodeURI(path) + (anchor ? '::' + encodeURIComponent(anchor) : '');
+    }
+
+    function navigate(path, anchor) {
+      const target = routeHash(path, anchor);
+      if (location.hash === target) {
+        if (anchor) scrollToAnchor(anchor);
+        else window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      location.hash = target;
+    }
+
+    function scrollToAnchor(anchor) {
+      if (!anchor) { window.scrollTo({ top: 0 }); return; }
+      let id = anchor;
+      try { id = decodeURIComponent(anchor); } catch { /* mantém */ }
+      const el = document.getElementById(id) || document.getElementById(slugify(id));
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      else showToast('Âncora não encontrada: ' + anchor);
+    }
+
+    function enhanceHeadings() {
+      const used = new Map();
+      content.querySelectorAll('h1, h2, h3, h4').forEach(el => {
+        let id = el.id || slugify(el.textContent);
+        const count = used.get(id) || 0;
+        if (count > 0) id = `${id}-${count}`;
+        used.set(el.id || slugify(el.textContent), count + 1);
+        el.id = id;
+      });
+    }
+
+    function buildToc() {
+      const headings = Array.from(content.querySelectorAll('h2, h3'));
+      toc.innerHTML = '';
+      if (headings.length === 0) {
+        tocWrap.style.display = 'none';
+        return;
+      }
+      tocWrap.style.display = '';
+      headings.forEach(heading => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = heading.textContent;
+        btn.title = heading.textContent;
+        const base = 'block w-full truncate text-left text-xs leading-5 transition hover:text-indigo-300';
+        btn.className = heading.tagName === 'H3'
+          ? `${base} pl-3 text-slate-500`
+          : `${base} font-medium text-slate-300`;
+        btn.addEventListener('click', () => navigate(currentDoc.path, heading.id));
+        toc.appendChild(btn);
+      });
+    }
+
+    function processLinks(doc) {
+      content.querySelectorAll('a').forEach(link => {
+        const href = link.getAttribute('href') || '';
+        if (!href) return;
+        if (href.startsWith('#')) {
+          link.addEventListener('click', ev => {
+            ev.preventDefault();
+            navigate(doc.path, decodeURIComponent(href.slice(1)));
+          });
+          return;
+        }
+        if (/^(https?:)?\/\//i.test(href) || href.startsWith('mailto:')) {
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          if (/^(https?:)?\/\//i.test(href) && !link.closest('h1, h2, h3, h4')) {
+            link.insertAdjacentHTML('beforeend', '<i data-lucide="arrow-up-right" class="ic-sm ext-icon" aria-hidden="true"></i>');
+          }
+          return;
+        }
+        const hashIndex = href.indexOf('#');
+        const rawPath = hashIndex >= 0 ? href.slice(0, hashIndex) : href;
+        const anchor = hashIndex >= 0 ? href.slice(hashIndex + 1) : null;
+        let decodedPath = rawPath;
+        try { decodedPath = decodeURIComponent(rawPath); } catch { /* mantém */ }
+        const resolved = resolveRelative(doc.path, decodedPath);
+        const target = findDoc(resolved);
+        if (target) {
+          link.addEventListener('click', ev => {
+            ev.preventDefault();
+            navigate(target.path, anchor ? decodeURIComponent(anchor) : null);
+          });
+        } else {
+          link.title = 'Arquivo não incluído no visualizador: ' + resolved;
+          link.addEventListener('click', ev => {
+            ev.preventDefault();
+            const target = findDoc(resolved);
+            if (target) {
+              link.classList.remove('opacity-60');
+              navigate(target.path, anchor ? decodeURIComponent(anchor) : null);
+            } else {
+              showToast('Não incluído no visualizador: ' + resolved);
+            }
+          });
+          link.classList.add('opacity-60');
+        }
+      });
+    }
+
+    function highlightCode() {
+      if (!window.hljs) return;
+      content.querySelectorAll('pre code').forEach(block => {
+        try { window.hljs.highlightElement(block); } catch { /* mantém o texto */ }
+      });
+    }
+
+    function updateMeta(text, doc) {
+      const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+      const minutes = Math.max(1, Math.round(words / 200));
+      docMetaEl.textContent = `${words.toLocaleString('pt-BR')} palavras · ~${minutes} min`;
+      docPathEl.textContent = doc.path;
+      document.title = `${doc.title} — ATOM Docs`;
+    }
+
+    function showLoading(doc) {
+      tocWrap.style.display = 'none';
+      docPathEl.textContent = doc ? doc.path : '—';
+      docMetaEl.textContent = 'carregando…';
+      content.innerHTML = `
+        <div class="not-prose flex min-h-[40vh] flex-col items-center justify-center gap-3 text-slate-400">
+          <i data-lucide="loader-circle" class="ic-xl spinner text-indigo-400"></i>
+          <p class="text-sm">Carregando <span class="font-mono text-xs">${escapeHtml(doc ? doc.path : '')}</span>…</p>
+        </div>`;
+      refreshIcons();
+    }
+
+    function showError(doc, error) {
+      tocWrap.style.display = 'none';
+      docMetaEl.textContent = 'erro';
+      const isFile = location.protocol === 'file:';
+      const detail = error && error.message ? error.message : String(error);
+      content.innerHTML = `
+        <div class="not-prose mx-auto max-w-xl py-10">
+          <div class="rounded-xl border border-amber-500/30 bg-amber-500/10 p-6">
+            <div class="flex items-start gap-3">
+              <div class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-300">
+                <i data-lucide="triangle-alert" class="ic-md"></i>
+              </div>
+              <div class="min-w-0">
+                <h2 class="text-base font-semibold text-amber-100">Não foi possível ler <span class="font-mono text-sm">${escapeHtml(doc ? doc.path : '')}</span></h2>
+                <p class="mt-1 text-sm text-amber-200/80">${escapeHtml(isFile ? 'O navegador bloqueia fetch() em file://. Abra o site por um servidor HTTP local na raiz do projeto:' : 'Verifique se o arquivo existe e se o servidor está servindo a raiz do projeto. Detalhe: ' + detail)}</p>
+                <div class="mt-4 space-y-2 text-xs">
+                  <div class="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-slate-200">python -m http.server 7777</div>
+                  <div class="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-slate-200">npx serve . -l 7777</div>
+                </div>
+                <p class="mt-3 text-xs text-amber-200/80">Depois abra <span class="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-amber-100">http://localhost:7777/</span>.</p>
+              </div>
+            </div>
+          </div>
+        </div>`;
+      refreshIcons();
+    }
+
+    function renderMarkdown(markdown, doc, progress) {
+      let html;
+      if (window.marked) {
+        html = window.marked.parse(markdown, { gfm: true, breaks: false });
+      } else {
+        html = `<div class="not-prose mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">CDN do marked indisponível; exibindo o Markdown como texto puro.</div><pre><code>${escapeHtml(markdown)}</code></pre>`;
+      }
+      content.innerHTML = html;
+      if (!window.marked) {
+        const pre = content.querySelector('pre');
+        if (pre) pre.classList.add('whitespace-pre-wrap');
+      }
+      if (progress) insertProgressPanel(progress);
+      enhanceHeadings();
+      processLinks(doc);
+      highlightCode();
+      buildToc();
+      updateMeta(markdown, doc);
+      refreshIcons();
+    }
+
+    async function loadDoc(doc, anchor) {
+      const seq = ++loadSeq;
+      currentDoc = doc;
+      setActiveNav(doc.path);
+      showLoading(doc);
+      const isStatus = doc.path.toLowerCase() === DEFAULT_PATH.toLowerCase();
+      const progressPromise = isStatus ? loadProgress().catch(() => null) : Promise.resolve(null);
+
+      try {
+        const response = await fetch(`${doc.path}?v=${Date.now()}`, { cache: 'no-store' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const markdown = await response.text();
+        const progress = await progressPromise;
+        if (seq !== loadSeq) return;
+        renderMarkdown(markdown, doc, progress);
+        if (anchor) requestAnimationFrame(() => scrollToAnchor(anchor));
+        else window.scrollTo({ top: 0 });
+      } catch (error) {
+        if (seq !== loadSeq) return;
+        showError(doc, error);
+      }
+    }
+
+    function showRoute() {
+      const route = parseHash();
+      const doc = findDoc(route.path);
+      if (!doc) {
+        if (route.path) showToast('Documento não encontrado; abrindo ' + DEFAULT_PATH);
+        const fallback = findDoc(DEFAULT_PATH);
+        history.replaceState(null, '', routeHash(fallback.path, null));
+        if (currentDoc && currentDoc.path === fallback.path) return;
+        loadDoc(fallback, null);
+        return;
+      }
+      if (currentDoc && currentDoc.path === doc.path) {
+        if (route.anchor) scrollToAnchor(route.anchor);
+        return;
+      }
+      loadDoc(doc, route.anchor);
+    }
+
+    async function reloadCurrent() {
+      if (!currentDoc) return showRoute();
+      reloadIcon.classList.add('spinner');
+      setTimeout(() => reloadIcon.classList.remove('spinner'), 650);
+      const route = parseHash();
+      await discoverDocs();
+      buildNav();
+      setActiveNav(currentDoc.path);
+      loadDoc(currentDoc, route.anchor); // re-fetch sem alterar o hash
+    }
+
+    let refreshingDocs = false;
+    async function refreshDocsQuietly() {
+      if (refreshingDocs || document.visibilityState === 'hidden') return;
+      refreshingDocs = true;
+      try {
+        const added = await discoverDocs();
+        if (added > 0) {
+          const route = parseHash();
+          buildNav();
+          if (currentDoc) setActiveNav(currentDoc.path);
+          showToast(`${added} novo${added > 1 ? 's' : ''} documento${added > 1 ? 's' : ''} encontrado${added > 1 ? 's' : ''}`);
+          if (route.path && findDoc(route.path) && currentDoc && findDoc(route.path).path.toLowerCase() !== currentDoc.path.toLowerCase()) {
+            loadDoc(findDoc(route.path), route.anchor);
+          }
+        }
+      } finally {
+        refreshingDocs = false;
+      }
+    }
+
+    async function init() {
+      showLoading(findDoc(parseHash().path) || findDoc(DEFAULT_PATH));
+      await discoverDocs();
+      buildNav();
+      refreshIcons();
+      if (!location.hash) history.replaceState(null, '', routeHash(DEFAULT_PATH, null));
+      showRoute();
+    }
+
+    window.addEventListener('focus', refreshDocsQuietly);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshDocsQuietly();
+    });
+
+    search.addEventListener('input', filterNav);
+    search.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape') { search.value = ''; filterNav(); search.blur(); }
+    });
+    document.addEventListener('keydown', ev => {
+      if (ev.key === '/' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
+        ev.preventDefault();
+        search.focus();
+      }
+    });
+
+    menuBtn.addEventListener('click', openSidebar);
+    backdrop.addEventListener('click', closeSidebar);
+    reloadBtn.addEventListener('click', reloadCurrent);
+    window.addEventListener('hashchange', showRoute);
+
+    init();
+  </script>
+</body>
+</html>

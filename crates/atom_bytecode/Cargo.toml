@@ -1,0 +1,12 @@
+[package]
+name = "atom_bytecode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+atom_value = { path = "../atom_value" }
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+/target/
+node_modules/
+/bench/results/
+/tests/.out/
+*.rs.bk
+.DS_Store
+Thumbs.db

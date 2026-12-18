@@ -1,0 +1,16 @@
+[package]
+name = "atom_jit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+atom_bytecode = { path = "../atom_bytecode" }
+atom_gc = { path = "../atom_gc" }
+atom_objects = { path = "../atom_objects" }
+atom_value = { path = "../atom_value" }
+
+# `unsafe` é permitido neste crate (ver docs/AGENTS.MD); por isso não herda os lints do workspace.
+[lints.cargo]
+unused_dependencies = "allow"

@@ -1,0 +1,17 @@
+[package]
+name = "atom_parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oxc_allocator = "0.75.0"
+oxc_ast = "0.75.0"
+oxc_diagnostics = "0.75.0"
+oxc_parser = "0.75.0"
+oxc_span = "0.75.0"
+oxc_syntax = "0.75.0"
+
+[lints]
+workspace = true
