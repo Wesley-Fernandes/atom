@@ -28,6 +28,7 @@ fn run(args: &[String]) -> i32 {
         "test" => cmd_test(&root, &args[1..]),
         "t262" => cmd_t262(&root, &args[1..]),
         "bench" => bench::run_cli(&root, &args[1..]),
+        "project" => cmd_project(&root, &args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
             0
@@ -50,7 +51,8 @@ uso: cargo xtask <comando> [args]
   test --changed
   test --all
   t262 <filtro> [--engine node] [--update-allowlist]
-  bench <nome|all> [--update-baseline]"
+  bench <nome|all> [--update-baseline]
+  project sync [--dry-run]"
     );
 }
 
@@ -258,6 +260,32 @@ fn cmd_t262(root: &std::path::Path, args: &[String]) -> i32 {
         Ok(ok) => i32::from(!ok),
         Err(err) => {
             eprintln!("t262: {err}");
+            1
+        }
+    }
+}
+
+fn cmd_project(root: &std::path::Path, args: &[String]) -> i32 {
+    if args.first().map(String::as_str) != Some("sync") {
+        eprintln!("uso: cargo xtask project sync [--dry-run]");
+        return 2;
+    }
+    for arg in &args[1..] {
+        if arg != "--dry-run" {
+            eprintln!("opção desconhecida para project sync: {arg}");
+            return 2;
+        }
+    }
+    let mut cmd = std::process::Command::new("node");
+    cmd.arg("xtask/src/project_sync.mjs");
+    for arg in &args[1..] {
+        cmd.arg(arg);
+    }
+    match cmd.current_dir(root).status() {
+        Ok(status) if status.success() => 0,
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            eprintln!("falha ao executar node: {err}");
             1
         }
     }

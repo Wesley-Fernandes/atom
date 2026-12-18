@@ -21,6 +21,7 @@ cargo xtask test --all
 cargo xtask lint
 cargo xtask t262 <filtro>
 cargo xtask bench <nome>
+cargo xtask project sync
 ```
 
 ## Estrutura
