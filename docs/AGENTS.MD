@@ -12,6 +12,7 @@ Ambiente principal: Windows 10 x64, toolchain `msvc`. Não assumir bash, make ou
 - `cargo xtask lint`
 - `cargo xtask t262 <filtro>`
 - `cargo xtask bench <nome>`
+- `cargo xtask project sync [--dry-run]`
 
 ## O que ler
 
@@ -25,6 +26,7 @@ Não abrir `target/`, `tests/test262/` ou `tests/node/` sem necessidade. Para um
 ## Como trabalhar
 
 - Uma tarefa por sessão. Se não couber, dividir a tarefa antes de programar.
+- Ao concluir uma tarefa: marcar `[x]` em `docs/tasks/`, subir a versão do workspace, atualizar `docs/STATUS.md` e o roadmap e rodar `cargo xtask project sync` para marcar o card como Done no GitHub Project ATOM.
 - Teste primeiro.
 - Proibido `todo!()` ou stub para fazer compilar.
 - Proibido apagar, pular ou alterar teste para passar.
@@ -57,3 +59,4 @@ Não abrir `target/`, `tests/test262/` ou `tests/node/` sem necessidade. Para um
 - A lista de testes aprovados do test262 não diminuiu.
 - Mudanças em `gc` ou `objects` passam com `ATOM_GC_STRESS=1`.
 - `docs/STATUS.md` atualizado.
+- Card da tarefa marcado como Done no GitHub Project ATOM (`cargo xtask project sync`).
