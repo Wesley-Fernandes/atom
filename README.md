@@ -9,6 +9,7 @@ Motor JavaScript/TypeScript próprio em Rust, com runtime compatível com Node.j
 - `docs/tasks/` — tarefas divididas por fase.
 - `docs/adr/` — decisões de arquitetura.
 - `docs/STATUS.md` — estado atual do projeto.
+- [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects) — pendências e progresso das 95 tarefas (Status e Fase).
 
 ## Comandos
 

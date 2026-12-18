@@ -10,6 +10,7 @@ Atualizado em: 2026-12-17.
 - Total: 11 de 95 tarefas concluídas; faltam 84. Fases 2 a 9 ainda não iniciadas.
 - Próxima tarefa recomendada: **FE-02** (análise de escopo: locais, capturadas, TDZ).
 - Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (run `50193856276`, Windows e Linux).
+- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (11 `Done`, 84 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`.
 
 ## Progresso por fase
 
