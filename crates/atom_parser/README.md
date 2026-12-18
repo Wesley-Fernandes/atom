@@ -7,10 +7,10 @@ Front-end JavaScript/TypeScript do ATOM: envolve `oxc_parser` para script e mód
 ## API
 
 - `SourceKind::{Script, Module}`: modo de parse (script clássico ou módulo ESM).
-- `parse(&allocator, source, kind) -> Result<Parsed, SyntaxError>`: parse geral.
+- `parse(&allocator, source, kind) -> Result<Parsed, SyntaxError>`: parse geral; rejeita erros de sintaxe e early errors semânticos.
 - `parse_script` e `parse_module`: atalhos para os dois modos.
 - `Parsed { program, module_record }`: AST e registro de módulo emprestados do `Allocator` e do texto-fonte.
-- `SyntaxError { message, line, column, offset }`: primeiro diagnóstico do `oxc`; linha e coluna 1-based (coluna em unidades UTF-16), `offset` em bytes UTF-8; `Display` mostra `mensagem (linha:coluna)`.
+- `SyntaxError { message, line, column, offset }`: primeiro diagnóstico do `oxc` (parser ou early error semântico); linha e coluna 1-based (coluna em unidades UTF-16), `offset` em bytes UTF-8; `Display` mostra `mensagem (linha:coluna)`.
 - `analyze_scopes(&Program<'_>) -> ScopeAnalysis`: análise semântica de escopos sobre o programa parseado.
 - `ScopeAnalysis { scopes, bindings, references }`: dados próprios (sem empréstimos da AST), com `binding(id)`, `scope(id)` e `Display` determinístico para snapshots.
 - `Scope { id, parent, kind, span, strict, bindings }` e `ScopeKind::{Program, Function, Arrow, Block, Class, Catch, ClassStaticBlock, Other}`.
@@ -23,7 +23,7 @@ Front-end JavaScript/TypeScript do ATOM: envolve `oxc_parser` para script e mód
 - Erros de sintaxe viram `SyntaxError` com linha e coluna; entrada do usuário nunca causa panic.
 - `Script` usa `SourceType::cjs()`; `Module` usa `SourceType::mjs()` (top-level await e contexto de módulo).
 - Expressões regulares são validadas no parse (`parse_regular_expression: true`).
-- Early errors semânticos (ex.: `import`/`export` fora de módulo, `with` em strict mode) ficam para a FE-03 via `SemanticBuilder::with_check_syntax_error(true)`; `analyze_scopes` só constrói o escopo.
+- Early errors semânticos (ex.: `import`/`export` fora de módulo, redeclarações, `with`/`delete`/octal em strict mode, `super`, `new.target`, `import.meta`, labels e `for..in`/`for..of`) são rejeitados no `parse` via `SemanticBuilder::with_check_syntax_error(true)`; conflitos entre binding importado e declaração de topo do módulo são complementados pela camada própria. `analyze_scopes` só constrói o escopo.
 - Escopos saem em ordem de criação (programa primeiro, pai antes dos filhos); classe tem escopo `Class` strict próprio e bloco estático tem dono de função.
 - `captured` é verdadeiro quando uma referência de valor (`!type_only`) vem de outra função/arrow/bloco estático ou de inicializador de campo de classe.
 - `tdz` é verdadeiro para `let`, `const`, `using`, `await using`, `class` e parâmetros/catch não simples (default, destructuring ou rest).

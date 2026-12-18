@@ -10,7 +10,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "atom_builtins"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_gc",
  "atom_objects",
@@ -19,14 +19,14 @@ dependencies = [
 
 [[package]]
 name = "atom_bytecode"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_value",
 ]
 
 [[package]]
 name = "atom_cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_runtime",
  "atom_vm",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "atom_compiler"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_bytecode",
  "atom_parser",
@@ -42,14 +42,14 @@ dependencies = [
 
 [[package]]
 name = "atom_gc"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_value",
 ]
 
 [[package]]
 name = "atom_interp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_bytecode",
  "atom_gc",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "atom_jit"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_bytecode",
  "atom_gc",
@@ -69,14 +69,14 @@ dependencies = [
 
 [[package]]
 name = "atom_napi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_vm",
 ]
 
 [[package]]
 name = "atom_node"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_runtime",
  "atom_vm",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "atom_objects"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_gc",
  "atom_value",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "atom_parser"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -105,18 +105,18 @@ dependencies = [
 
 [[package]]
 name = "atom_runtime"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_vm",
 ]
 
 [[package]]
 name = "atom_value"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "atom_vm"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atom_builtins",
  "atom_bytecode",
@@ -774,4 +774,4 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "xtask"
-version = "0.1.2"
+version = "0.1.3"

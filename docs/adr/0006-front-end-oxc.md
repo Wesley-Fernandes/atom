@@ -1,7 +1,7 @@
 # ADR 0006 — Front-end JavaScript/TypeScript sobre a família `oxc`
 
 - Status: aceita
-- Data: 2026-12-17
+- Data: 2026-12-17 (revisada na FE-03 em 2026-12-18)
 - Tarefas relacionadas: FE-01, FE-02, FE-03, FE-04, RT-04
 
 ## Contexto
@@ -43,14 +43,19 @@ com linha e coluna.
    implícito). O `oxc_parser` já rejeita sintaxe exclusiva de strict mode em
    módulo, mas não aplica o early error de `import`/`export` fora de módulo;
    esse diagnóstico fica na camada semântica (`check_module_declaration` do
-   `oxc_semantic`), ligada na FE-03. `Parsed` carrega `Program` e o
+   `oxc_semantic`), ligada no `parse` desde a FE-03. `Parsed` carrega `Program` e o
    `ModuleRecord` (pedidos de importação/exportação resolvidos pelo parser),
    que a compilação de módulos (BC-11) usará.
 6. **Early errors em duas camadas.** O `oxc_parser` detecta os erros de parse
-   imediatos; regras semânticas (redeclarações, `super`, TDZ etc.) são
-   checadas pela análise de escopo da FE-02/FE-03 com
-   `SemanticBuilder::with_check_syntax_error(true)`. `SyntaxError` é o único
-   formato de erro de front-end exposto ao compilador.
+   imediatos; `parse` roda em seguida
+   `SemanticBuilder::with_check_syntax_error(true)` e devolve o primeiro
+   diagnóstico semântico (redeclarações, `with`/`delete`/octal em strict mode,
+   `super`, `new.target`, `import.meta`, labels, `for..in`/`for..of`, classes).
+   O `oxc_semantic` 0.75 não reporta colisões de um binding `import` com
+   `let`/`const`/`var`/`function`/`class` no topo do módulo; a FE-03 complementa
+   essa checagem em `early_errors.rs`. `analyze_scopes` continua construindo só
+   o escopo. `SyntaxError` é o único formato de erro de front-end exposto ao
+   compilador.
 7. **TypeScript e TSX.** FE-04 usa `oxc_transformer` sobre a mesma AST e
    arena, com source maps gerados pelo `oxc_codegen`/`oxc_sourcemap`
    correspondentes à linha 0.75. Nenhum tipo do `oxc` vaza para `atom_value`

@@ -57,15 +57,27 @@ fn script_rejects_module_context_syntax_with_position() {
 }
 
 #[test]
-fn parser_records_module_syntax_even_when_parsed_as_script() {
-    // O `oxc_parser` não aplica o early error de `import`/`export` fora de
-    // módulo; ele apenas registra o módulo. A rejeição no modo Script é feita
-    // pelo `oxc_semantic` (check_module_declaration) na FE-03.
+fn script_rejects_module_declarations_as_early_errors() {
+    // O `oxc_parser` aceita e registra sintaxe de módulo em script; a camada
+    // semântica (`check_module_declaration`) rejeita como early error (FE-03).
+    for (source, expected_offset) in [
+        ("import x from \"y\";", 0),
+        ("export const x = 1;", 0),
+        ("const a = 1;\nexport { a };", 13),
+    ] {
+        let error = parse_error(source, SourceKind::Script);
+        assert_eq!(error.offset, expected_offset, "fonte: {source:?}");
+        assert!(
+            error.message.contains("outside a module"),
+            "mensagem: {}",
+            error.message
+        );
+    }
+
     let allocator = Allocator::default();
-    let parsed =
-        parse_script(&allocator, "import x from \"y\";").expect("oxc_parser aceita e registra");
+    let parsed = parse_module(&allocator, "import x from \"y\";\nexport { x };\n")
+        .expect("módulo deve aceitar import/export");
     assert!(parsed.module_record.has_module_syntax);
-    assert!(parsed.program.source_type.is_script());
 }
 
 #[test]

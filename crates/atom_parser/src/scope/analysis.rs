@@ -14,9 +14,9 @@ use super::model::{
 
 /// Analisa escopos, ligações e referências de um programa já parseado.
 ///
-/// A análise não aplica early errors; eles ficam para a FE-03. O chamador deve
-/// analisar somente programas que passaram por [`crate::parse`], cuja AST foi
-/// alocada na arena viva durante a chamada.
+/// A análise não aplica early errors; o chamador deve passar somente programas
+/// que já passaram por [`crate::parse`], que os rejeita via `oxc_semantic`. A
+/// AST precisa ter sido alocada na arena viva durante a chamada.
 pub fn analyze_scopes(program: &Program<'_>) -> ScopeAnalysis {
     let semantic = SemanticBuilder::new().build(program).semantic;
     let scoping = semantic.scoping();

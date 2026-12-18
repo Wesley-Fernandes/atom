@@ -2,7 +2,9 @@
 //!
 //! A FE-01 expõe o parse de script clássico e de módulo ECMAScript. Erros do
 //! `oxc` são convertidos para [`SyntaxError`] com linha e coluna 1-based (coluna
-//! em unidades UTF-16, como no Node/V8) e offset em bytes UTF-8.
+//! em unidades UTF-16, como no Node/V8) e offset em bytes UTF-8. A FE-02 expõe
+//! a análise de escopo própria (`analyze_scopes`) e a FE-03 rejeita os early
+//! errors semânticos no próprio [`parse`], via `oxc_semantic`.
 
 use std::fmt;
 
@@ -15,6 +17,7 @@ pub use oxc_ast::ast::Program;
 pub use oxc_span::Span;
 pub use oxc_syntax::module_record::ModuleRecord;
 
+mod early_errors;
 mod scope;
 pub use scope::{
     Binding, BindingId, BindingKind, Reference, Scope, ScopeAnalysis, ScopeId, ScopeKind,
@@ -25,7 +28,8 @@ pub use scope::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceKind {
     /// Script clássico (sem strict mode implícito); `import`/`export` no topo
-    /// são registrados no `ModuleRecord` e rejeitados na camada semântica (FE-03).
+    /// são registrados no `ModuleRecord` pelo parser e rejeitados como early
+    /// error na camada semântica (FE-03).
     Script,
     /// Módulo ECMAScript (ESM), com strict mode implícito.
     Module,
@@ -110,8 +114,9 @@ impl SyntaxError {
 ///
 /// # Errors
 ///
-/// Devolve o primeiro diagnóstico do parser como [`SyntaxError`], ou um erro
-/// interno se o parser abortar sem diagnóstico.
+/// Devolve o primeiro diagnóstico do parser como [`SyntaxError`], um erro
+/// interno se o parser abortar sem diagnóstico, ou o primeiro early error
+/// semântico detectado pelo `oxc_semantic`.
 pub fn parse<'a>(
     allocator: &'a Allocator,
     source_text: &'a str,
@@ -134,6 +139,9 @@ pub fn parse<'a>(
             "parser aborted without a diagnostic".to_string(),
             0,
         ));
+    }
+    if let Some(error) = early_errors::check_early_errors(source_text, &returned.program) {
+        return Err(error);
     }
 
     Ok(Parsed {
@@ -200,6 +208,8 @@ fn line_column(source_text: &str, offset: usize) -> (u32, u32) {
     (line, column)
 }
 
+#[cfg(test)]
+mod early_error_tests;
 #[cfg(test)]
 mod scope_tests;
 #[cfg(test)]
