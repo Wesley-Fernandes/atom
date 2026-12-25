@@ -1,0 +1,167 @@
+use std::time::Duration;
+
+use atom_vm::VmContext;
+
+use crate::AtomRuntime;
+use crate::cache::BytecodeCache;
+use crate::event_loop::{EventLoop, LoopPhase};
+use crate::loader::{is_declaration_file, resolve_module_path};
+use crate::timers::{install_timers, run_event_loop};
+use crate::watch::{WatchState, hot_reload_module};
+
+#[test]
+fn rt02_event_loop_phases_and_threadpool() {
+    let mut ctx = VmContext::new().unwrap();
+    let mut ev = EventLoop::with_pool_size(2);
+
+    ev.spawn_pool_task(
+        || 21 * 2,
+        |ctx, ans| {
+            ctx.set_global("poolResult", atom_vm::Value::from_f64(f64::from(ans)))?;
+            Ok(())
+        },
+    );
+    ev.run(&mut ctx).unwrap();
+
+    assert_eq!(
+        ctx.get_global("poolResult").unwrap().as_f64().unwrap(),
+        42.0
+    );
+    assert!(ev.phase_trace.contains(&LoopPhase::Timers));
+    assert!(ev.phase_trace.contains(&LoopPhase::Poll));
+    assert!(ev.phase_trace.contains(&LoopPhase::Check));
+}
+
+#[test]
+fn rt03_next_tick_microtasks_timers_immediate_order() {
+    let mut rt = AtomRuntime::new(None).unwrap();
+    rt.eval_code(
+        "
+        globalThis.order = [];
+        setTimeout(() => order.push('timeout'), 0);
+        setImmediate(() => order.push('immediate'));
+        Promise.resolve().then(() => order.push('promise'));
+        process.nextTick(() => order.push('nextTick'));
+        order.push('sync');
+        ",
+        false,
+    )
+    .unwrap();
+
+    let joined = rt
+        .ctx
+        .eval_expression("globalThis.order.join(',')")
+        .unwrap();
+    let s = rt.ctx.format_value(joined).unwrap();
+    // sync -> nextTick -> promise -> timeout -> immediate
+    assert_eq!(s, "sync,nextTick,promise,timeout,immediate");
+}
+
+#[test]
+fn rt04_rt05_rt08_esm_cjs_and_extension_resolution() {
+    let tmp = std::env::temp_dir().join("atom_rt_test_loader");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("sub")).unwrap();
+
+    std::fs::write(tmp.join("helper.js"), "export const val = 10;").unwrap();
+    std::fs::write(
+        tmp.join("main.ts"),
+        "import { val } from './helper';\nexport const total: number = val + 32;\nglobalThis.esmTotal = total;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("cjs.cjs"),
+        "module.exports = { file: __filename, dir: __dirname, num: 77 };",
+    )
+    .unwrap();
+    std::fs::write(tmp.join("only.d.ts"), "export const nope: number;").unwrap();
+    std::fs::write(tmp.join("sub/index.ts"), "export const ok = true;").unwrap();
+
+    // RT-08: sem extensão e nunca .d.ts
+    assert!(is_declaration_file(&tmp.join("only.d.ts")));
+    assert!(resolve_module_path("./only", &tmp).is_err());
+    let resolved_main = resolve_module_path("./main", &tmp).unwrap();
+    assert!(resolved_main.ends_with("main.ts"));
+    let resolved_sub = resolve_module_path("./sub", &tmp).unwrap();
+    assert!(resolved_sub.ends_with("index.ts"));
+
+    let mut rt = AtomRuntime::new(None).unwrap();
+    rt.run_entry("./main", &tmp).unwrap();
+    assert_eq!(
+        rt.ctx.get_global("esmTotal").unwrap().as_f64().unwrap(),
+        42.0
+    );
+
+    // RT-05: CJS com caminhos Windows
+    let cjs_exports = rt
+        .loader
+        .load_file(&mut rt.ctx, &tmp.join("cjs.cjs"))
+        .unwrap();
+    let num = rt
+        .ctx
+        .host_mut()
+        .get_property(cjs_exports, &atom_vm::PropertyKey::from_utf8("num"))
+        .unwrap();
+    assert_eq!(num.as_f64().unwrap(), 77.0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rt07_bytecode_cache_hit_and_invalidation() {
+    let dir = std::env::temp_dir().join("atom_rt_test_cache");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cache = BytecodeCache::new(Some(dir.clone()));
+
+    cache.put("a.ts", "const x = 1;", b"BYTECODE_V1");
+    assert_eq!(
+        cache.get("a.ts", "const x = 1;").as_deref(),
+        Some(b"BYTECODE_V1".as_slice())
+    );
+    // Alteração no fonte invalida o cache
+    assert_eq!(cache.get("a.ts", "const x = 2;"), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rt09_rt10_watch_and_hot_reload_preserves_state() {
+    let tmp = std::env::temp_dir().join("atom_rt_test_watch");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let entry_js = tmp.join("index.js");
+    std::fs::write(
+        &entry_js,
+        "globalThis.counter = (globalThis.counter || 0) + 1;",
+    )
+    .unwrap();
+
+    let mut ctx = VmContext::new().unwrap();
+    install_timers(&mut ctx).unwrap();
+    let mut ev = EventLoop::new();
+    let mut loader = crate::loader::ModuleLoader::new();
+
+    loader.load_file(&mut ctx, &entry_js).unwrap();
+    assert_eq!(ctx.get_global("counter").unwrap().as_f64().unwrap(), 1.0);
+
+    // RT-10: hot reload preserva globalThis e não duplica timers antigos
+    ev.schedule_timer(
+        Duration::from_secs(60),
+        None,
+        atom_vm::Value::UNDEFINED,
+        vec![],
+    );
+    hot_reload_module(&mut ctx, &mut loader, &mut ev, &entry_js).unwrap();
+    assert_eq!(ctx.get_global("counter").unwrap().as_f64().unwrap(), 2.0);
+    run_event_loop(&mut ev, &mut ctx).unwrap();
+
+    // RT-09: criar index.ts ao lado de index.js dispara detecção de troca de entrada
+    let mut ws = WatchState::new("index", vec![]);
+    ws.track_files(&loader.loaded_files);
+    assert!(!ws.poll_changes(&entry_js));
+    std::fs::write(tmp.join("index.ts"), "globalThis.counter = 99;").unwrap();
+    assert!(ws.poll_changes(&entry_js));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

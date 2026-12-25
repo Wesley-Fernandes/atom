@@ -2,7 +2,7 @@
 
 use atom_value::Value;
 
-use crate::{CellData, CellKind, GcError, Heap, Tracer, write_ref};
+use crate::{CellData, CellKind, GcError, Heap, RootSet, Tracer, write_ref};
 
 #[derive(Debug)]
 enum TestCell {
@@ -306,6 +306,21 @@ fn rooted_array_keeps_slots_alive_until_drop_and_updates_values() {
     assert!(!heap.is_alive(cell_of(first)));
     drop(array);
     assert!(!heap.is_alive(cell_of(third)));
+}
+
+#[test]
+fn with_roots_shares_an_existing_root_set() {
+    let roots = RootSet::new();
+    let mut heap: Heap<TestCell> = Heap::with_roots_and_stress(roots.clone(), false);
+    let value = heap.alloc(TestCell::Leaf).expect("alocar");
+    let guard = roots.pin(value);
+    let stats = heap.collect();
+    assert_eq!(stats.live, 1);
+    assert_eq!(stats.freed, 0);
+    drop(guard);
+    let stats = heap.collect();
+    assert_eq!(stats.live, 0);
+    assert_eq!(stats.freed, 1);
 }
 
 #[test]

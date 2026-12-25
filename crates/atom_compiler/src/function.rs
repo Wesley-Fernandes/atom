@@ -37,6 +37,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         inner.builder.is_constructor =
             matches!(kind, FnKind::Constructor | FnKind::DerivedConstructor);
         inner.builder.is_derived_constructor = kind == FnKind::DerivedConstructor;
+        inner.builder.is_named_expression = kind == FnKind::Expression && func.id.is_some();
         let param_count = func.params.items.len() + usize::from(func.params.rest.is_some());
         inner.builder.param_count = u16::try_from(param_count).unwrap_or(u16::MAX);
         let statements: &'b [Statement<'a>] = match body {

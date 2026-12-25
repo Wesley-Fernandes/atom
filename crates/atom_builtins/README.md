@@ -6,7 +6,7 @@ Biblioteca padrão ECMAScript do ATOM: `Object`, `Function`, `Error`, `Symbol`, 
 
 ## API
 
-Ainda sem API pública; será definida na STD-01.
+`atom_builtins::install(host: &mut dyn atom_objects::BuiltinHost) -> Result<(), HostError>` instala os intrínsecos e construtores globais (`Object`, `Function`, `Error`, `Symbol`, `Number`, `Math`, `BigInt`, `String`, `Array`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `RegExp`, `JSON`, `Date`, `Temporal`, `ArrayBuffer`, `SharedArrayBuffer`, TypedArrays, `DataView`, `Atomics`, `Proxy`, `Reflect`, `Intl`).
 
 ## Invariantes
 

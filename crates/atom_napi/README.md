@@ -6,7 +6,7 @@ Implementação Node-API do ATOM (NA-01 a NA-05): exporta símbolos `napi_*`, tr
 
 ## API
 
-Ainda sem API pública; será definida na NA-01.
+`NapiEnv`, `load_node_addon`, `init_in_process_module`, `resolve_napi_symbol`, `install_napi_dispatcher` e símbolos C ABI `napi_*` (`napi_module_register`, valores, objetos, funções, erros, `ArrayBuffer`/TypedArrays, handle scopes, references, `napi_wrap`/`napi_add_finalizer`, async work, threadsafe functions, promises, classes e `instance_data`).
 
 ## Invariantes
 

@@ -16,23 +16,25 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "atom_builtins"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_gc",
  "atom_objects",
  "atom_value",
+ "num-bigint",
+ "ryu-js",
 ]
 
 [[package]]
 name = "atom_bytecode"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_value",
 ]
 
 [[package]]
 name = "atom_cli"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_runtime",
  "atom_vm",
@@ -40,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "atom_compiler"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_bytecode",
  "atom_parser",
@@ -50,16 +52,17 @@ dependencies = [
 
 [[package]]
 name = "atom_gc"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_value",
 ]
 
 [[package]]
 name = "atom_interp"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_bytecode",
+ "atom_compiler",
  "atom_gc",
  "atom_objects",
  "atom_value",
@@ -67,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "atom_jit"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_bytecode",
  "atom_gc",
@@ -77,14 +80,14 @@ dependencies = [
 
 [[package]]
 name = "atom_napi"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_vm",
 ]
 
 [[package]]
 name = "atom_node"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_runtime",
  "atom_vm",
@@ -92,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "atom_objects"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_gc",
  "atom_value",
@@ -100,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "atom_parser"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -115,25 +118,27 @@ dependencies = [
 
 [[package]]
 name = "atom_runtime"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_vm",
 ]
 
 [[package]]
 name = "atom_value"
-version = "0.1.13"
+version = "0.1.15"
 
 [[package]]
 name = "atom_vm"
-version = "0.1.13"
+version = "0.1.15"
 dependencies = [
  "atom_builtins",
  "atom_bytecode",
+ "atom_compiler",
  "atom_gc",
  "atom_interp",
  "atom_jit",
  "atom_objects",
+ "atom_parser",
  "atom_value",
 ]
 
@@ -1143,7 +1148,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "xtask"
-version = "0.1.13"
+version = "0.1.15"
 
 [[package]]
 name = "zlib-rs"

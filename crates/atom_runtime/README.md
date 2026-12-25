@@ -6,7 +6,7 @@ Runtime do ATOM: event loop com fases do Node e threadpool (RT-02), `nextTick`/t
 
 ## API
 
-Ainda sem API pública; será definida na RT-02.
+`AtomRuntime`, `EventLoop`, `LoopPhase`, `ThreadPool`, `ModuleLoader`, `BytecodeCache`, `WatchState`, `ChildSupervisor`, `hot_reload_module`, `install_timers`, `run_event_loop` e `resolve_module_path`.
 
 ## Invariantes
 

@@ -115,6 +115,8 @@ pub struct FunctionInfo {
     pub is_constructor: bool,
     /// Construtor derivado (`extends`).
     pub is_derived_constructor: bool,
+    /// Expressão de função nomeada (liga o próprio nome no escopo interno).
+    pub is_named_expression: bool,
     /// Código de módulo ES.
     pub is_module: bool,
 }

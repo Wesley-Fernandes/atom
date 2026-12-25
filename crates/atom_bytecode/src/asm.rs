@@ -35,6 +35,8 @@ pub struct BytecodeBuilder {
     pub is_constructor: bool,
     /// Construtor derivado.
     pub is_derived_constructor: bool,
+    /// Expressão de função nomeada.
+    pub is_named_expression: bool,
     /// Módulo ES.
     pub is_module: bool,
     position: (u32, u32),
@@ -59,6 +61,7 @@ impl BytecodeBuilder {
             is_arrow: false,
             is_constructor: false,
             is_derived_constructor: false,
+            is_named_expression: false,
             is_module: false,
             position: (1, 1),
             freed: Vec::new(),
@@ -217,6 +220,7 @@ impl BytecodeBuilder {
             is_arrow: self.is_arrow,
             is_constructor: self.is_constructor,
             is_derived_constructor: self.is_derived_constructor,
+            is_named_expression: self.is_named_expression,
             is_module: self.is_module,
         }
     }

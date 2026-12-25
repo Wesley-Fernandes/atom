@@ -9,6 +9,8 @@ publish.workspace = true
 atom_gc = { path = "../atom_gc" }
 atom_objects = { path = "../atom_objects" }
 atom_value = { path = "../atom_value" }
+num-bigint = "0.4.8"
+ryu-js = "1.0.4"
 
 [lints]
 workspace = true

@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use atom_bytecode::FunctionInfo;
 use atom_gc::{RootArray, RootSet};
-use atom_value::Value;
+use atom_value::{CellId, Value};
 
 use crate::RuntimeError;
 
@@ -19,6 +19,19 @@ pub const DEFAULT_STACK_LIMIT: usize = 1024;
 pub const DEFAULT_SLOT_LIMIT: usize = 1 << 20;
 /// Índice do acumulador dentro dos slots do frame.
 pub const ACCUMULATOR_SLOT: usize = 0;
+
+/// Slots internos do frame (env, função, `this`, `new.target`, `arguments`,
+/// valor pendente, objeto gerador e reserva). Eles são raízes de GC, mas não
+/// contam como registradores do bytecode.
+pub(crate) const INTERNAL_SLOTS: usize = 8;
+pub(crate) const INTERNAL_ENV: usize = 0;
+pub(crate) const INTERNAL_CALLEE: usize = 1;
+pub(crate) const INTERNAL_THIS: usize = 2;
+pub(crate) const INTERNAL_NEW_TARGET: usize = 3;
+pub(crate) const INTERNAL_ARGUMENTS: usize = 4;
+pub(crate) const INTERNAL_PENDING: usize = 5;
+pub(crate) const INTERNAL_GENERATOR: usize = 6;
+pub(crate) const INTERNAL_RESERVED: usize = 7;
 
 /// Índice estável de um frame enquanto ele estiver empilhado.
 pub type FrameIndex = usize;
@@ -43,7 +56,27 @@ pub struct Frame {
     kind: FrameKind,
     pc: usize,
     slots: RootArray,
+    internal: RootArray,
     caller: Option<FrameIndex>,
+    pub(crate) scope_depth: u16,
+    pub(crate) fault_pc: usize,
+    pub(crate) is_construct: bool,
+    pub(crate) nested_root: bool,
+    pub(crate) pending_super: bool,
+    pub(crate) pending_setter: bool,
+    pub(crate) module_spec: Option<String>,
+    pub(crate) module_placeholder: Value,
+}
+
+/// Estado inicial de um frame de chamada.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameState {
+    pub(crate) env: Value,
+    pub(crate) callee: Value,
+    pub(crate) this: Value,
+    pub(crate) new_target: Value,
+    pub(crate) arguments: Value,
+    pub(crate) is_construct: bool,
 }
 
 impl Frame {
@@ -95,6 +128,54 @@ impl Frame {
     /// Quantidade total de slots (acumulador + registradores).
     pub fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    pub(crate) fn internal(&self, slot: usize) -> Value {
+        self.internal.get(slot).unwrap_or(Value::UNDEFINED)
+    }
+
+    pub(crate) fn set_internal(&self, slot: usize, value: Value) {
+        self.internal.set(slot, value);
+    }
+
+    pub(crate) fn env(&self) -> Option<CellId> {
+        self.internal(INTERNAL_ENV).as_cell()
+    }
+
+    pub(crate) fn set_env(&self, env: Option<CellId>) {
+        let value = match env {
+            Some(cell) => Value::from_cell(cell),
+            None => Value::UNDEFINED,
+        };
+        self.set_internal(INTERNAL_ENV, value);
+    }
+
+    pub(crate) fn callee(&self) -> Value {
+        self.internal(INTERNAL_CALLEE)
+    }
+
+    pub(crate) fn this(&self) -> Value {
+        self.internal(INTERNAL_THIS)
+    }
+
+    pub(crate) fn set_this(&self, value: Value) {
+        self.set_internal(INTERNAL_THIS, value);
+    }
+
+    pub(crate) fn new_target(&self) -> Value {
+        self.internal(INTERNAL_NEW_TARGET)
+    }
+
+    pub(crate) fn arguments(&self) -> Value {
+        self.internal(INTERNAL_ARGUMENTS)
+    }
+
+    pub(crate) fn set_generator(&self, value: Value) {
+        self.set_internal(INTERNAL_GENERATOR, value);
+    }
+
+    pub(crate) fn generator(&self) -> Value {
+        self.internal(INTERNAL_GENERATOR)
     }
 }
 
@@ -181,6 +262,7 @@ impl VmStack {
         if self.used_slots.saturating_add(slot_count) > self.slot_limit {
             return Err(RuntimeError::StackOverflow);
         }
+        let internal = self.roots.rooted_array(INTERNAL_SLOTS, Value::UNDEFINED);
         let slots = self.roots.rooted_array(slot_count, Value::UNDEFINED);
         let index = self.frames.len();
         self.frames.push(Frame {
@@ -188,10 +270,55 @@ impl VmStack {
             kind: FrameKind::Interpreter,
             pc: 0,
             slots,
+            internal,
             caller,
+            scope_depth: 0,
+            fault_pc: 0,
+            is_construct: false,
+            nested_root: false,
+            pending_super: false,
+            pending_setter: false,
+            module_spec: None,
+            module_placeholder: Value::UNDEFINED,
         });
         self.used_slots += slot_count;
         Ok(index)
+    }
+
+    /// Empilha um frame de chamada com estado inicial (`env`, `this`, etc.).
+    pub(crate) fn push_call(
+        &mut self,
+        function: Rc<FunctionInfo>,
+        caller: Option<FrameIndex>,
+        state: FrameState,
+        nested_root: bool,
+    ) -> Result<FrameIndex, RuntimeError> {
+        let index = self.push(function, caller)?;
+        let frame = self.top().expect("frame recém-empilhado");
+        frame.set_env(state.env.as_cell());
+        frame.set_internal(INTERNAL_CALLEE, state.callee);
+        frame.set_internal(INTERNAL_THIS, state.this);
+        frame.set_internal(INTERNAL_NEW_TARGET, state.new_target);
+        frame.set_internal(INTERNAL_ARGUMENTS, state.arguments);
+        if let Some(top) = self.top_mut() {
+            top.is_construct = state.is_construct;
+            top.nested_root = nested_root;
+        }
+        Ok(index)
+    }
+
+    /// Reempilha um frame suspenso (geradores), restaurando seus slots.
+    pub(crate) fn push_frame(&mut self, frame: Frame) -> Result<(), RuntimeError> {
+        if self.frames.len() >= self.limit {
+            return Err(RuntimeError::StackOverflow);
+        }
+        let slot_count = frame.slot_count();
+        if self.used_slots.saturating_add(slot_count) > self.slot_limit {
+            return Err(RuntimeError::StackOverflow);
+        }
+        self.used_slots += slot_count;
+        self.frames.push(frame);
+        Ok(())
     }
 
     /// Desempilha e devolve o frame do topo; seus slots deixam de ser raízes

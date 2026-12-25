@@ -18,6 +18,11 @@ impl ObjectData {
         }
     }
 
+    /// Cria um `ObjectData` vazio.
+    pub fn empty() -> Self {
+        Self::new()
+    }
+
     /// Shape atual do objeto.
     pub fn shape(&self) -> ShapeId {
         self.shape

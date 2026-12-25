@@ -185,10 +185,14 @@ pub fn verify(function: &FunctionInfo) -> Result<(), String> {
             match kind {
                 OperandKind::Reg | OperandKind::U16 => {
                     if kind == &OperandKind::Reg && value >= u32::from(function.reg_count) {
-                        return Err(format!(
-                            "{}: registrador {value} fora da faixa em pc {pc}",
-                            function.name
-                        ));
+                        let empty_block = (op == Op::Call && index == 2 && values[3] == 0)
+                            || (op == Op::Construct && index == 1 && values[2] == 0);
+                        if !empty_block {
+                            return Err(format!(
+                                "{}: registrador {value} fora da faixa em pc {pc}",
+                                function.name
+                            ));
+                        }
                     }
                 }
                 OperandKind::Slot => {

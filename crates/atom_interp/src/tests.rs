@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use atom_bytecode::{BytecodeBuilder, FunctionInfo, Op};
 use atom_gc::RootSet;
-use atom_objects::{JsHeap, alloc_string};
+use atom_objects::{JsHeap, alloc_string, string_units};
 use atom_value::Value;
 
 use crate::{FrameKind, Interpreter, RuntimeError, VmStack};
@@ -277,24 +277,17 @@ fn rejects_invalid_bytecode_and_unwinds_runtime_errors() {
     builder.emit(Op::LoadConst, &[constant]);
     builder.emit(Op::Return, &[]);
     let mut interpreter = Interpreter::new();
-    let error = interpreter
-        .run(finish(builder))
-        .expect_err("string ainda não suportada");
-    assert_eq!(error, RuntimeError::UnsupportedConstant { pc: 0, index: 0 });
+    let result = interpreter.run(finish(builder)).expect("string constante");
+    let units = string_units(interpreter.heap(), result).expect("string do heap");
+    assert_eq!(String::from_utf16(&units).expect("UTF-16"), "texto");
     assert!(interpreter.stack().is_empty());
 
     let mut builder = BytecodeBuilder::new("throw");
     builder.emit(Op::Throw, &[]);
     let error = interpreter
         .run(finish(builder))
-        .expect_err("throw ainda não suportado");
-    assert_eq!(
-        error,
-        RuntimeError::UnsupportedInstruction {
-            pc: 0,
-            op: Op::Throw
-        }
-    );
+        .expect_err("throw sem tratamento");
+    assert!(matches!(error, RuntimeError::Uncaught { .. }));
     assert!(interpreter.stack().is_empty());
 
     assert_eq!(

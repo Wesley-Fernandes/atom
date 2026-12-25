@@ -6,7 +6,7 @@ Camada de compatibilidade com Node.js 26: `console`, `util`, `process`, `events`
 
 ## API
 
-Ainda sem API pública; será definida na ND-01.
+`atom_node::install_node_compat(ctx: &mut atom_vm::VmContext) -> Result<(), atom_vm::VmError>` instala `require("node:*")` e os módulos/APIs compatíveis com Node.js 26 (`console`, `util`, `process`, `events`, `AbortController`, `Buffer`, `stream`, `stream/web`, `path`, `url`, `querystring`, `string_decoder`, `assert`, `fs`, `fs/promises`, `async_hooks`, `TextEncoder`/`TextDecoder`/`Blob`/`structuredClone`, `net`, `dns`, `tls`, `http`, `https`, `fetch`, `http2`, `WebSocket`, `dgram`, `child_process`, `os`, `tty`, `readline`, `worker_threads`, `cluster`, `crypto`, `zlib`, `vm`, `node:test`, `node:sqlite`, `WebAssembly`).
 
 ## Invariantes
 

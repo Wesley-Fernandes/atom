@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 atom_bytecode = { path = "../atom_bytecode" }
+atom_compiler = { path = "../atom_compiler" }
 atom_gc = { path = "../atom_gc" }
 atom_objects = { path = "../atom_objects" }
 atom_value = { path = "../atom_value" }

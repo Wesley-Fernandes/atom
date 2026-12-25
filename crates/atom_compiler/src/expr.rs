@@ -281,7 +281,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 self.emit_at(Op::CreateClosure, &[index]);
             }
             ExprNode::FunctionExpression(func) => {
-                let info = self.compile_function(func, FnKind::Normal)?;
+                let info = self.compile_function(func, FnKind::Expression)?;
                 let index = self.builder.add_function(info);
                 self.emit_at(Op::CreateClosure, &[index]);
             }
@@ -388,6 +388,12 @@ impl<'b, 'a> Compiler<'b, 'a> {
     }
 
     fn compile_get_static(&mut self, member: &'b StaticMemberExpression<'a>) -> CResult<()> {
+        if matches!(member.object, Expression::Super(_)) {
+            let key = self.name(member.property.name.as_str());
+            let fb = u32::from(self.builder.alloc_feedback());
+            self.emit_at(Op::GetSuperProp, &[key, fb]);
+            return Ok(());
+        }
         self.compile_expr(&member.object)?;
         if member.optional {
             self.optional_check()?;
@@ -405,6 +411,13 @@ impl<'b, 'a> Compiler<'b, 'a> {
     }
 
     fn compile_get_computed(&mut self, member: &'b ComputedMemberExpression<'a>) -> CResult<()> {
+        if matches!(member.object, Expression::Super(_)) {
+            let key = self.eval_to_reg(&member.expression)?;
+            let fb = u32::from(self.builder.alloc_feedback());
+            self.emit_at(Op::GetSuperElem, &[u32::from(key), fb]);
+            self.builder.free_reg(key);
+            return Ok(());
+        }
         self.compile_expr(&member.object)?;
         if member.optional {
             self.optional_check()?;

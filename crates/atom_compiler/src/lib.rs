@@ -31,8 +31,10 @@ pub use context::{CompileError, LineIndex, number_to_string};
 /// Tipo de função compilada.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FnKind {
-    /// Função comum.
+    /// Função comum (declaração).
     Normal,
+    /// Expressão de função.
+    Expression,
     /// Arrow function.
     Arrow,
     /// Método de objeto/classe.
@@ -107,6 +109,74 @@ fn compile_program<'b, 'a>(
     }
     let exceptions = compiler.seal_exceptions();
     Ok(Rc::new(compiler.builder.finish(exceptions)))
+}
+
+/// Compila o corpo de `eval`: devolve o valor da última expressão.
+pub fn compile_eval(source: &str, strict: bool) -> Result<Rc<FunctionInfo>, CompileError> {
+    let allocator = Allocator::default();
+    let parsed = atom_parser::parse_script(&allocator, source)
+        .map_err(|error| CompileError::new(error.to_string()))?;
+    let program = &parsed.program;
+    let strict = strict
+        || program
+            .directives
+            .iter()
+            .any(|directive| directive.directive.as_str() == "use strict");
+    let mut compiler: Compiler<'_, '_> = Compiler::new("<eval>", source, strict);
+    compiler.builder.strict = strict;
+    compiler.compile_function_prologue(&program.body)?;
+    let mut last_expression = false;
+    let count = program.body.len();
+    for (index, statement) in program.body.iter().enumerate() {
+        if index + 1 == count
+            && let oxc_ast::ast::Statement::ExpressionStatement(expression) = statement
+        {
+            compiler.compile_expr(&expression.expression)?;
+            last_expression = true;
+        } else {
+            compiler.compile_stmt(statement)?;
+        }
+    }
+    if !last_expression {
+        compiler.emit_at(Op::LoadUndefined, &[]);
+    }
+    compiler.emit_at(Op::Return, &[]);
+    let exceptions = compiler.seal_exceptions();
+    Ok(Rc::new(compiler.builder.finish(exceptions)))
+}
+
+/// Compila uma função criada pelo construtor `Function`.
+pub fn compile_function_source(
+    params: &[String],
+    body: &str,
+) -> Result<Rc<FunctionInfo>, CompileError> {
+    let source = format!(
+        "(function anonymous({}) {{\n{}\n}})",
+        params.join(", "),
+        body
+    );
+    let allocator = Allocator::default();
+    let parsed = atom_parser::parse_script(&allocator, &source)
+        .map_err(|error| CompileError::new(error.to_string()))?;
+    let mut compiler: Compiler<'_, '_> = Compiler::new("anonymous", &source, false);
+    let function = parsed
+        .program
+        .body
+        .iter()
+        .find_map(|statement| match statement {
+            oxc_ast::ast::Statement::ExpressionStatement(expression) => {
+                match &expression.expression {
+                    Expression::ParenthesizedExpression(inner) => match &inner.expression {
+                        Expression::FunctionExpression(function) => Some(function.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .ok_or_else(|| CompileError::new("corpo de função inválido"))?;
+    compiler.compile_function(function, FnKind::Expression)
 }
 
 /// Compila uma expressão isolada (usada por testes de operadores).

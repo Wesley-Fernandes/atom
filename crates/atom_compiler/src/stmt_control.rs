@@ -76,7 +76,6 @@ impl<'b, 'a> Compiler<'b, 'a> {
         stmt: &'b ForStatement<'a>,
         label: Option<String>,
     ) -> CResult<()> {
-        let outer_depth = self.depth;
         let mut pushed_scope = false;
         if let Some(init) = &stmt.init {
             match init {
@@ -108,7 +107,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
             label,
             break_patches: Vec::new(),
             continue_patches: Vec::new(),
-            break_depth: outer_depth,
+            break_depth: self.depth,
             continue_depth: self.depth,
             is_loop: true,
         });
@@ -137,7 +136,6 @@ impl<'b, 'a> Compiler<'b, 'a> {
             self.patch(jump, end);
         }
         if pushed_scope {
-            self.pops_to(outer_depth);
             self.emit_at(Op::PopScope, &[]);
             self.depth -= 1;
         }
@@ -168,7 +166,6 @@ impl<'b, 'a> Compiler<'b, 'a> {
         label: Option<String>,
         is_in: bool,
     ) -> CResult<()> {
-        let outer_depth = self.depth;
         let mut pushed_scope = false;
         if let ForStatementLeft::VariableDeclaration(decl) = left {
             if matches!(
@@ -193,7 +190,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
             label,
             break_patches: Vec::new(),
             continue_patches: Vec::new(),
-            break_depth: outer_depth,
+            break_depth: continue_depth,
             continue_depth,
             is_loop: true,
         });
@@ -229,7 +226,6 @@ impl<'b, 'a> Compiler<'b, 'a> {
         self.builder.free_reg(value);
         self.builder.free_reg(iter);
         if pushed_scope {
-            self.pops_to(outer_depth);
             self.emit_at(Op::PopScope, &[]);
             self.depth -= 1;
         }
@@ -365,13 +361,24 @@ impl<'b, 'a> Compiler<'b, 'a> {
         if let Some(handler) = &stmt.handler {
             let catch_pc = self.here();
             self.set_handler(entry_b, catch_pc);
-            let (entry_c_idx, id_c) = self.open_exception();
-            entry_c = Some(entry_c_idx);
-            self.try_stack.push(TryCtx { id: id_c });
+            let catch_try = if has_finally {
+                let (entry_c_idx, id_c) = self.open_exception();
+                entry_c = Some(entry_c_idx);
+                Some(id_c)
+            } else {
+                None
+            };
+            if let Some(id_c) = catch_try {
+                self.try_stack.push(TryCtx { id: id_c });
+            }
             self.depth = depth_at_try;
             self.compile_catch(handler)?;
-            self.try_stack.pop();
-            self.close_exception(entry_c_idx);
+            if catch_try.is_some() {
+                self.try_stack.pop();
+            }
+            if let Some(entry_c_idx) = entry_c {
+                self.close_exception(entry_c_idx);
+            }
             jump_after_catch = Some(self.emit_jump_at(Op::Jump));
         }
         if has_finally {

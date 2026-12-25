@@ -58,10 +58,26 @@ impl<P: CellData> Heap<P> {
 
     /// Cria um heap vazio com o modo stress escolhido explicitamente.
     pub fn with_stress(stress: bool) -> Self {
+        Self::with_roots_and_stress(RootSet::new(), stress)
+    }
+
+    /// Cria um heap vazio compartilhando um conjunto de raízes existente.
+    ///
+    /// O modo stress continua sendo lido de `ATOM_GC_STRESS=1`. Útil para o
+    /// interpretador, que enraíza frames e heap no mesmo `RootSet`.
+    pub fn with_roots(roots: RootSet) -> Self {
+        let stress = std::env::var("ATOM_GC_STRESS")
+            .map(|value| value == "1")
+            .unwrap_or(false);
+        Self::with_roots_and_stress(roots, stress)
+    }
+
+    /// Cria um heap vazio com raízes e modo stress explícitos.
+    pub fn with_roots_and_stress(roots: RootSet, stress: bool) -> Self {
         Self {
             slots: vec![None],
             free: Vec::new(),
-            roots: RootSet::new(),
+            roots,
             stress,
             limit: None,
             live: 0,
@@ -137,16 +153,48 @@ impl<P: CellData> Heap<P> {
             tracer.mark_value(root);
         }
         let mut seen = vec![false; self.slots.len()];
-        while let Some(id) = tracer.pop() {
-            let index = id.get() as usize;
-            if index >= self.slots.len() || seen[index] {
-                continue;
+        let mut ephemerons: Vec<(CellId, Value)> = Vec::new();
+        loop {
+            while let Some(id) = tracer.pop() {
+                let index = id.get() as usize;
+                if index >= self.slots.len() || seen[index] {
+                    continue;
+                }
+                let Some(cell) = self.slots[index].as_ref() else {
+                    continue;
+                };
+                seen[index] = true;
+                cell.data().trace(&mut tracer);
+                cell.data().trace_ephemerons(&mut ephemerons);
             }
-            let Some(cell) = self.slots[index].as_ref() else {
-                continue;
-            };
-            seen[index] = true;
-            cell.data().trace(&mut tracer);
+            let mut progressed = false;
+            for &(key_id, val) in &ephemerons {
+                let key_idx = key_id.get() as usize;
+                if key_idx < seen.len() && seen[key_idx] {
+                    if let Some(val_id) = val.as_cell() {
+                        let val_idx = val_id.get() as usize;
+                        if val_idx < seen.len() && !seen[val_idx] {
+                            tracer.mark(val_id);
+                            progressed = true;
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        let is_alive = |id: CellId| -> bool {
+            let idx = id.get() as usize;
+            idx < seen.len() && seen[idx]
+        };
+        for (index, slot) in self.slots.iter_mut().enumerate().skip(1) {
+            if seen[index] {
+                if let Some(cell) = slot {
+                    cell.data_mut().sweep_weak(&is_alive);
+                }
+            }
         }
 
         for (index, slot) in self.slots.iter_mut().enumerate() {

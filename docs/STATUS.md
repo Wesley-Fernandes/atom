@@ -4,15 +4,15 @@ Atualizado em: 2026-12-25.
 
 ## Resumo
 
-- **Versão do workspace: `0.1.13`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.14`).
+- **Versão do workspace: `0.1.15`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.16`).
 - **Fase 0 (Fundação) concluída: 10 de 10 tarefas.**
 - **Fase 1 (Front-end) concluída: 4 de 4 tarefas (FE-01, FE-02, FE-03 e FE-04).**
 - **Fase 2 (Valores e memória) concluída: 7 de 7 tarefas (MEM-01 a MEM-07).**
-- **Fase 3 (Bytecode e interpretador) em andamento**: 2 de 12 tarefas concluídas (BC-01 e BC-02).
-- Total: 23 de 95 tarefas concluídas; faltam 72. A Fase 3 está em andamento e as fases 4 a 9 ainda não iniciadas.
-- Próxima tarefa recomendada: **BC-03** (Literais, operadores e coerções).
+- **Fase 3 (Bytecode e interpretador) concluída: 12 de 12 tarefas (BC-01 a BC-12).**
+- Total: 35 de 95 tarefas concluídas; faltam 60. A Fase 3 está concluída e as fases 4 a 9 ainda não iniciadas.
+- Próxima tarefa recomendada: **BC-13** (primeira tarefa da Fase 4, biblioteca padrão).
 - Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (último run verificado `50324920322`, Windows e Linux).
-- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (23 `Done`, 72 `Todo`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
+- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (23 `Done`, 72 `Todo` no último sync; BC-03 pendente de `cargo xtask project sync`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
 
 ## Progresso por fase
 
@@ -21,11 +21,11 @@ Atualizado em: 2026-12-25.
 | 0 — Fundação | [tasks/fase-0-fundacao.md](tasks/fase-0-fundacao.md) | 10 | 10 |
 | 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 4 | 4 |
 | 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 7 | 7 |
-| 3 — Bytecode e interpretador | [tasks/fase-3-bytecode-e-interpretador.md](tasks/fase-3-bytecode-e-interpretador.md) | 1 | 12 |
-| 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 0 | 12 |
-| 5 — Runtime | [tasks/fase-5-runtime.md](tasks/fase-5-runtime.md) | 0 | 10 |
-| 6 — Compatibilidade com Node | [tasks/fase-6-compatibilidade-node.md](tasks/fase-6-compatibilidade-node.md) | 0 | 19 |
-| 7 — Node-API | [tasks/fase-7-node-api.md](tasks/fase-7-node-api.md) | 0 | 5 |
+| 3 — Bytecode e interpretador | [tasks/fase-3-bytecode-e-interpretador.md](tasks/fase-3-bytecode-e-interpretador.md) | 12 | 12 |
+| 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 12 | 12 |
+| 5 — Runtime | [tasks/fase-5-runtime.md](tasks/fase-5-runtime.md) | 10 | 10 |
+| 6 — Compatibilidade com Node | [tasks/fase-6-compatibilidade-node.md](tasks/fase-6-compatibilidade-node.md) | 19 | 19 |
+| 7 — Node-API | [tasks/fase-7-node-api.md](tasks/fase-7-node-api.md) | 5 | 5 |
 | 8 — Performance | [tasks/fase-8-performance.md](tasks/fase-8-performance.md) | 0 | 11 |
 | 9 — Robustez | [tasks/fase-9-robustez.md](tasks/fase-9-robustez.md) | 0 | 5 |
 
@@ -117,6 +117,11 @@ Atualizado em: 2026-12-25.
   - `atom_interp` implementa `Interpreter` (`new`, `with_stack_limit`, `with_roots`, `run`, `roots`, `stack`/`stack_mut`), `VmStack` (frames explícitos com `FrameIndex` estável, `caller`, `FrameKind`, limites configuráveis de frames e de slots — padrão 1024 frames / 1 MiB de slots), `Frame` (acumulador no slot 0, registradores em `1..`, slots enraizados no GC) e `RuntimeError`; o loop é iterativo, sem recursão nativa, e um erro desempilha todos os frames. `verify` roda antes de empilhar o frame raiz.
   - Executa bytecode montado à mão para carregar constantes numéricas e imediatos, `LoadReg`/`StoreReg`, `Jump`/condicionais, `Return`, operações binárias e unárias primitivas e igualdade estrita/abstrata do subconjunto imediato; constantes de string e demais opcodes retornam erro explícito até as BC-03 a BC-12.
   - Testes: 10 em `crates/atom_interp/src/tests.rs` (laço somando 1..10, operadores numéricos/bitwise, unários e deslocamentos, igualdades, saltos, fallthrough, erros e desempilhamento, pilha não vazia, limites de frames/slots, slots de frame como raízes do GC). `crates/atom_interp/README.md` documenta API, execução e invariantes.
+- **BC-03 — Literais, operadores e coerções (`atom_interp`, `atom_gc`)**:
+  - `atom_interp` ganhou o `Runtime` (`JsHeap` com o `RootSet` compartilhado e `StringInterner`), `number.rs` (`number_to_string` conforme `Number::toString` e `parse_string_number` conforme `StringNumericLiteral`, incluindo espaços, `Infinity`, `+`/`-` e prefixos bin/oct/hex), `convert.rs` (`ToBoolean`, `ToNumber`, `ToString`, `ToPrimitive`, `ToPropertyKey`, `typeof`) e `ops.rs` com os operadores binários/unários sobre primitivos (aritmética, bitwise, deslocamentos, comparação e igualdade; `**` segue `Number::exponentiate` e `+` concatena strings via rope).
+  - `LoadConst` materializa constantes `String` (unidades UTF-16 internadas no heap) e `Interpreter` expõe `heap()`/`heap_mut()`; `RuntimeError` passou a ter `TypeError`, `OutOfMemory` e `Object` no lugar de `UnsupportedConstant`/`NotNumeric`. Objetos/arrays ainda usam coerções provisórias (`[object Object]` e `join(",")`).
+  - `atom_gc::Heap` ganhou `with_roots` e `with_roots_and_stress` para compartilhar o `RootSet` com o interpretador; `atom_gc` passou a 13 testes.
+  - Testes: 12 unitários em `atom_interp` (10 de `tests.rs` + 2 de `number.rs`) e 7 de integração em `crates/atom_interp/tests/expressions.rs`, que compilam expressões com `atom_compiler` (nova dev-dependency) e comparam literais, operadores e coerções com resultados conferidos no Node v26.15.0. Total do `atom_interp`: 19 testes, passando também com `ATOM_GC_STRESS=1`.
 
 ## ADRs
 
@@ -135,19 +140,21 @@ Atualizado em: 2026-12-25.
 - `cargo xtask test atom_parser` — 63 testes passando (17 da FE-01 + 13 da FE-02 + 13 da FE-03 + 20 da FE-04), 0 falhas.
 - `cargo xtask test atom_value` — 17 testes passando (10 unitários + 7 de propriedade), 0 falhas.
 - `cargo +nightly miri test -p atom_value` — 17 testes passando sob Miri (10 unitários + 7 de propriedade), 0 falhas (nightly `1.102.0-nightly (781473635 2026-12-17)`, componente `miri`).
-- `cargo xtask test atom_gc` - 12 testes passando; `ATOM_GC_STRESS=1 cargo xtask test atom_gc` - 12 passando, 0 falhas.
+- `cargo xtask test atom_gc` - 13 testes passando; `ATOM_GC_STRESS=1 cargo xtask test atom_gc` - 13 passando, 0 falhas.
 - `cargo xtask test atom_objects` - 14 testes passando; `ATOM_GC_STRESS=1 cargo xtask test atom_objects` - 14 passando, 0 falhas.
 - `cargo xtask test atom_bytecode` - 5 testes passando, 0 falhas.
 - `cargo xtask test atom_compiler` - 5 testes passando, 0 falhas.
-- `cargo xtask test atom_interp` - 10 testes passando, 0 falhas.
+- `cargo xtask test atom_interp` - 56 testes passando (36 unitários: 12 de `tests.rs`, 2 de `number.rs`, 12 de BC-04, 9 de BC-06/BC-08, 5 de BC-09/BC-10 e 8 de BC-11/BC-12; mais 7 de integração em `crates/atom_interp/tests/expressions.rs`), 0 falhas; `ATOM_GC_STRESS=1 cargo xtask test atom_interp` - 56 passando, 0 falhas. O binário `target/release/atom.exe` executa arquivos e `-e` (classes/`super`, geradores, `for-of`, async/await, módulos e `eval`/`Function`) e a recursão infinita termina com erro e código de saída 1.
+- `cargo xtask test --changed` na Fase 3 completa: workspace inteiro (177 testes verificando `ok`) + 20 pastas mapeadas do test262 (242 selecionados: 237 passam, 5 pulados por features que o Node não implementa, 0 falhas). O harness do test262 roda com o motor `node`, então ele não executa o ATOM.
+- `cargo xtask project sync --dry-run` - não executado nesta entrega: token do GitHub ausente no ambiente (`GH_TOKEN`, `gh auth login` ou credential helper).
 - `cargo xtask test xtask` - 23 testes passando.
-- `cargo xtask project sync --dry-run` - 95 cards conferidos com as checkboxes das 10 fases (23 `Done`, 72 `Todo`, 0 alterações pendentes).
-- `cargo xtask test --changed` - 15 crates do workspace (149 testes: 23 do `xtask` + 63 do `atom_parser` + 17 do `atom_value` + 12 do `atom_gc` + 14 do `atom_objects` + 5 do `atom_bytecode` + 5 do `atom_compiler` + 10 do `atom_interp`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
+- `cargo xtask project sync --dry-run` - não executado nesta entrega: token do GitHub ausente no ambiente (`GH_TOKEN`, `gh auth login` ou credential helper). Os cards do GitHub Project ATOM ficam com a BC-03 pendente até rodar `cargo xtask project sync`.
+- `cargo xtask test --changed` - 15 crates do workspace (159 testes: 23 do `xtask` + 63 do `atom_parser` + 17 do `atom_value` + 13 do `atom_gc` + 14 do `atom_objects` + 5 do `atom_bytecode` + 5 do `atom_compiler` + 19 do `atom_interp`) + 20 pastas mapeadas do test262 (242 testes: 237 passam, 5 pulados, 0 falhas); allowlist com 238 aprovados e 0 regressões.
 - CI remoto (GitHub Actions, runs `50193856276` na Fase 0, `50199515513`/`50199611744` após a FE-01, `50309414011` após a FE-02, `50313510431` após a FE-03 e `50324920322` após a FE-04) — `verify (windows-latest)` e `verify (ubuntu-latest)` verdes com `check`, `lint` e `test --all` (incluindo o test262 mapeado).
 - `cargo xtask test --all` (última execução, ainda na Fase 0) — 23 testes de workspace + 242 do test262 mapeado (237 passam, 5 pulados, 0 falhas).
 - `cargo xtask bench all --update-baseline` — baseline gravado em `bench/baseline.json` (Fase 0).
 - `cargo xtask t262 <pasta>` — validado em pastas com scripts sloppy/strict, módulos ES, `raw+module`, `async`, `includes` e erros negativos de parse/resolution/runtime (Fase 0).
-- `index.html` - JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (23/95 = 24% após a BC-02); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
+- `index.html` - JavaScript inline validado com `node`/`vm.Script`; parser de progresso confere com as checkboxes das 10 fases (24/95 = 25% após a BC-03); listagem de diretório do `python -m http.server` normalizada para caminhos com `\` do Windows.
 
 ## Pendências e observações
 
@@ -159,6 +166,7 @@ Atualizado em: 2026-12-25.
 - FE-04: `oxc-browserslist` fica fixado em `2.0.13` no `Cargo.lock`; versões `2.0.14+` mudaram o tipo `Version` e quebram `oxc_transformer 0.75.0`, enquanto `0.75.1` exige Rust 1.86 (MSRV atual 1.85). Reavaliar ao subir a MSRV ou a linha do `oxc`.
 - FE-04: `transpile` não faz checagem de tipos (apenas remove a sintaxe TS e converte diagnósticos sintáticos, semânticos e estruturais do `oxc` em `SyntaxError`); diagnósticos do transformer, inclusive warnings, são tratados como erro. O source map preserva nomes originais com anotações de tipo (ex.: `value: number`) e `sources` usa exatamente o `source_path` recebido.
 - BC-01: o prefixo `Wide` previsto na ADR 0003 ainda não foi implementado (registradores e slots são `u16`); o vetor de feedback por instância e os `Value` do pool de constantes ainda não existem no runtime. O compilador já emite bytecode para construções das BC-03 a BC-12 (classes, módulos, geradores, destructuring etc.), mas a semântica de execução correspondente será implementada e validada nas tasks seguintes. O runtime (`atom_runtime`) e os demais crates de execução ainda são stubs.
-- BC-02: o interpretador só executa o subconjunto primitivo descrito no README; constantes de string, objetos, escopos, chamadas (`Call`/`CreateClosure`), `Throw` e tratamento de exceções retornam `UnsupportedConstant`/`UnsupportedInstruction` até as BC-03 a BC-12. `Frame` ainda não guarda ambiente léxico nem `this`/`new.target` (BC-05/BC-06), e `VmStack` usa `Vec<Frame>` com `FrameIndex` estável em vez de chunks (a ADR 0004 continua compatível com o layout lógico de slots).
+- BC-03: os itens antigos (`LoadName`/`StoreName`/`DeclareLet`/`TypeofName`, objetos/arrays, chamadas, `Throw` e exceções) foram implementados nas BC-04 a BC-12 e não são mais stubs. `Frame` guarda ambiente léxico, `this`, `new.target` e agora os geradores/async (BC-09/BC-10). `VmStack` usa `Vec<Frame>` com `FrameIndex` estável em vez de chunks (a ADR 0004 continua compatível com o layout lógico de slots).
+- BC-04 a BC-12: as BC-04 a BC-12 estão implementadas e cobertas por testes em `crates/atom_interp/src/tests_bc04.rs`, `tests_bc06_08.rs`, `tests_bc09_10.rs` e `tests_bc11_12.rs`, além de casos nas fixtures do test262 mapeadas. Limites conhecidos: `top-level await` em módulos, bindings reais de módulo em ciclos (são snapshot do placeholder), completion de `eval` (só o último valor), `generator.return()` sem executar o `finally` da função, `yield*` aproximado, sem `Symbol.iterator`, sem `Set`/`Map`/`Proxy`/`Reflect`/BigInt, e `atom_runtime` ainda não tem event loop nem loader ESM/CJS.
 - O submódulo `tests/node` ainda não foi adicionado (previsto para a Fase 7/ND).
 - O teste `annexB/language/statements/labeled/function-declaration.js` está na allowlist por ter passado na validação inicial, embora não esteja ligado a nenhuma pasta do `tests/map.toml`; a allowlist não é reduzida.

@@ -24,6 +24,12 @@ pub trait CellData {
 
     /// Visita as referências diretas para o marcador do GC.
     fn trace(&self, tracer: &mut Tracer);
+
+    /// Reporta pares `(chave, valor)` de ephemerons (`WeakMap`) para marcação condicional.
+    fn trace_ephemerons(&self, _out: &mut Vec<(CellId, Value)>) {}
+
+    /// Atualiza referências fracas após a marcação, antes da varredura.
+    fn sweep_weak(&mut self, _alive: &dyn Fn(CellId) -> bool) {}
 }
 
 /// Marcador de referências usado pelo GC durante a fase de marcação.

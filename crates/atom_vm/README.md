@@ -6,7 +6,7 @@
 
 ## API
 
-Ainda sem API pública; será definida na RT-01.
+`VmContext` (`new`, `host`/`host_mut`, `global`, `pin`, `register_global_fn`, `set_global`, `get_global`, `call`, `compile_script`, `compile_module`, `transpile_ts`, `run_compiled`, `eval_script`, `eval_expression`, `eval_module`, `drain_microtasks`, `format_value`), `VmError`, `run_script` e `eval_expression`.
 
 ## Invariantes
 

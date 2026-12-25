@@ -135,6 +135,13 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 self.emit_at(Op::StoreName, &[index]);
             }
             StaticMemberExpression(member) => {
+                if matches!(member.object, Expression::Super(_)) {
+                    self.compile_expr(right)?;
+                    let key = self.name(member.property.name.as_str());
+                    let fb = u32::from(self.builder.alloc_feedback());
+                    self.emit_at(Op::SetSuperProp, &[key, fb]);
+                    return Ok(());
+                }
                 let obj = self.eval_to_reg(&member.object)?;
                 self.compile_expr(right)?;
                 let key = self.name(member.property.name.as_str());
@@ -143,6 +150,14 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 self.builder.free_reg(obj);
             }
             ComputedMemberExpression(member) => {
+                if matches!(member.object, Expression::Super(_)) {
+                    let key = self.eval_to_reg(&member.expression)?;
+                    self.compile_expr(right)?;
+                    let fb = u32::from(self.builder.alloc_feedback());
+                    self.emit_at(Op::SetSuperElem, &[u32::from(key), fb]);
+                    self.builder.free_reg(key);
+                    return Ok(());
+                }
                 let obj = self.eval_to_reg(&member.object)?;
                 let key = self.eval_to_reg(&member.expression)?;
                 self.compile_expr(right)?;

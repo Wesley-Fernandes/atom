@@ -84,6 +84,35 @@ impl<'b, 'a> Compiler<'b, 'a> {
             return Ok((func, this, cleanup));
         }
         match callee {
+            Expression::StaticMemberExpression(member)
+                if matches!(member.object, Expression::Super(_)) =>
+            {
+                let key = self.name(member.property.name.as_str());
+                let fb = u32::from(self.builder.alloc_feedback());
+                self.emit_at(Op::GetSuperProp, &[key, fb]);
+                let func = self.store_acc();
+                cleanup.push(func);
+                let this = self.builder.alloc_reg();
+                cleanup.push(this);
+                self.emit_at(Op::LoadThis, &[]);
+                self.emit_at(Op::StoreReg, &[u32::from(this)]);
+                Ok((func, this, cleanup))
+            }
+            Expression::ComputedMemberExpression(member)
+                if matches!(member.object, Expression::Super(_)) =>
+            {
+                let key = self.eval_to_reg(&member.expression)?;
+                cleanup.push(key);
+                let fb = u32::from(self.builder.alloc_feedback());
+                self.emit_at(Op::GetSuperElem, &[u32::from(key), fb]);
+                let func = self.store_acc();
+                cleanup.push(func);
+                let this = self.builder.alloc_reg();
+                cleanup.push(this);
+                self.emit_at(Op::LoadThis, &[]);
+                self.emit_at(Op::StoreReg, &[u32::from(this)]);
+                Ok((func, this, cleanup))
+            }
             Expression::StaticMemberExpression(member) => {
                 self.compile_expr(&member.object)?;
                 if member.optional {

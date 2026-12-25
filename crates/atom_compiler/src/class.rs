@@ -143,6 +143,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         }
         if class.r#type == ClassType::ClassDeclaration {
             if let Some(id) = &class.id {
+                self.emit_at(Op::LoadReg, &[u32::from(constructor)]);
                 let name = self.name(id.name.as_str());
                 self.emit_at(Op::InitName, &[name]);
             }

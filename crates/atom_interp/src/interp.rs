@@ -1,24 +1,32 @@
-//! Loop do interpretador com pilha própria e sem recursão do Rust (BC-02).
+//! Loop do interpretador com pilha própria e sem recursão para chamadas JS.
 
 use std::rc::Rc;
 
 use atom_bytecode::{Constant, FunctionInfo, Op, decode_instruction, verify};
 use atom_gc::RootSet;
+use atom_objects::JsHeap;
 use atom_value::Value;
 
-use crate::error::RuntimeError;
-use crate::ops::{apply_binary, apply_unary, truthy};
-use crate::stack::{DEFAULT_SLOT_LIMIT, DEFAULT_STACK_LIMIT, Frame, VmStack};
+use crate::RuntimeError;
+use crate::builtins::ErrorKind;
+use crate::ops;
+use crate::runtime::Runtime;
+use crate::stack::{DEFAULT_SLOT_LIMIT, DEFAULT_STACK_LIMIT, Frame, FrameState, VmStack};
 
 /// Máquina virtual de bytecode do ATOM.
-///
-/// O estado de execução vive em [`VmStack`]; o interpretador é dono das raízes
-/// de GC que os frames compartilham. Na BC-03 o heap de strings/objetos será
-/// adicionado usando o mesmo `RootSet`.
-#[derive(Debug)]
 pub struct Interpreter {
-    stack: VmStack,
-    roots: RootSet,
+    pub(crate) stack: VmStack,
+    pub(crate) runtime: Runtime,
+    pub(crate) native_depth: usize,
+}
+
+impl std::fmt::Debug for Interpreter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Interpreter")
+            .field("stack", &self.stack)
+            .field("runtime", &self.runtime)
+            .finish()
+    }
 }
 
 impl Interpreter {
@@ -32,15 +40,30 @@ impl Interpreter {
         Self::with_roots(RootSet::new(), frame_limit)
     }
 
-    /// Cria um interpretador compartilhando raízes com um heap existente.
+    /// Cria um interpretador usando o `RootSet` dado para frames e heap.
     pub fn with_roots(roots: RootSet, frame_limit: usize) -> Self {
         let stack = VmStack::with_limits(roots.clone(), frame_limit, DEFAULT_SLOT_LIMIT);
-        Self { stack, roots }
+        let runtime = Runtime::new(roots);
+        Self {
+            stack,
+            runtime,
+            native_depth: 0,
+        }
     }
 
-    /// Conjunto de raízes de GC usado pelos frames.
+    /// Conjunto de raízes de GC usado pelos frames e pelo heap.
     pub fn roots(&self) -> &RootSet {
-        &self.roots
+        self.runtime.roots()
+    }
+
+    /// Heap de strings/objetos do interpretador (somente leitura).
+    pub fn heap(&self) -> &JsHeap {
+        self.runtime.heap()
+    }
+
+    /// Heap do interpretador para alocação/inspeção em testes e integrações.
+    pub fn heap_mut(&mut self) -> &mut JsHeap {
+        self.runtime.heap_mut()
     }
 
     /// Pilha de execução (somente leitura).
@@ -53,20 +76,19 @@ impl Interpreter {
         &mut self.stack
     }
 
-    /// Executa uma função compilada até o frame raiz retornar.
-    ///
-    /// A função é verificada antes de executar. Deve ser chamada com a pilha
-    /// vazia; cada frame criado durante a execução é enraizado no GC.
-    ///
-    /// # Errors
-    ///
-    /// Devolve [`RuntimeError`] para bytecode inválido, limite de pilha
-    /// excedido, instrução ainda não suportada ou operando incompatível.
+    /// Executa uma função compilada até o frame raiz retornar e drena microtasks.
     pub fn run(&mut self, function: Rc<FunctionInfo>) -> Result<Value, RuntimeError> {
+        let value = self.run_no_drain(function)?;
+        self.drain_microtasks()?;
+        Ok(value)
+    }
+
+    /// Executa uma função compilada sem drenar a fila de microtasks (para event loop externo).
+    pub fn run_no_drain(&mut self, function: Rc<FunctionInfo>) -> Result<Value, RuntimeError> {
         if !self.stack.is_empty() {
             return Err(RuntimeError::StackNotEmpty);
         }
-        match self.run_loop(function) {
+        match self.run_root_no_drain(function) {
             Ok(value) => Ok(value),
             Err(error) => {
                 self.stack.clear();
@@ -75,14 +97,38 @@ impl Interpreter {
         }
     }
 
-    fn run_loop(&mut self, function: Rc<FunctionInfo>) -> Result<Value, RuntimeError> {
+    fn run_root_no_drain(&mut self, function: Rc<FunctionInfo>) -> Result<Value, RuntimeError> {
         verify(&function).map_err(RuntimeError::InvalidBytecode)?;
-        self.stack.push(function, None)?;
+        let is_module = function.is_module;
+        let env = self
+            .runtime
+            .global_env
+            .map(Value::from_cell)
+            .unwrap_or(Value::UNDEFINED);
+        let this = if is_module {
+            Value::UNDEFINED
+        } else {
+            self.runtime.global_object
+        };
+        let state = FrameState {
+            env,
+            callee: Value::UNDEFINED,
+            this,
+            new_target: Value::UNDEFINED,
+            arguments: Value::UNDEFINED,
+            is_construct: false,
+        };
+        self.stack.push_call(function, None, state, true)?;
+        self.run_loop()
+    }
+
+    /// Executa o loop até um frame `nested_root` retornar ou um erro sair.
+    pub(crate) fn run_loop(&mut self) -> Result<Value, RuntimeError> {
         loop {
             if self.stack.is_empty() {
                 return Err(RuntimeError::MissingFrame);
             }
-            let next = {
+            let fetched = {
                 let frame = self.frame()?;
                 let pc = frame.pc();
                 let code = &frame.function().code;
@@ -95,17 +141,32 @@ impl Interpreter {
                     Some((pc, op, args, len))
                 }
             };
-            let Some((pc, op, args, len)) = next else {
-                if let Some(result) = self.finish_frame(Value::UNDEFINED) {
+            let Some((pc, op, args, len)) = fetched else {
+                if let Some(result) = self.finish_frame(Value::UNDEFINED)? {
                     return Ok(result);
                 }
                 continue;
             };
-            self.frame_mut()?.set_pc(pc + len);
-            if let Some(result) = self.execute(pc, op, &args)? {
-                return Ok(result);
+            {
+                let frame = self.frame_mut()?;
+                frame.fault_pc = pc;
+                frame.set_pc(pc + len);
+            }
+            match self.execute(pc, op, &args) {
+                Ok(Some(result)) => return Ok(result),
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(result) = self.handle_error(error)? {
+                        return Ok(result);
+                    }
+                }
             }
         }
+    }
+
+    /// Ponto de entrada para chamadas nativas que executam JavaScript.
+    pub(crate) fn run_until_nested_root(&mut self) -> Result<Value, RuntimeError> {
+        self.run_loop()
     }
 
     fn execute(
@@ -121,15 +182,14 @@ impl Interpreter {
             Op::LoadFalse => self.set_acc(Value::FALSE)?,
             Op::LoadConst => {
                 let index = args[0];
-                let value = {
+                let constant = {
                     let frame = self.frame()?;
-                    match frame.function().constants.get(index as usize) {
-                        Some(Constant::Number(number)) => Value::from_f64(*number),
-                        Some(Constant::String(_)) => {
-                            return Err(RuntimeError::UnsupportedConstant { pc, index });
-                        }
-                        None => return Err(RuntimeError::InvalidConstant { pc, index }),
-                    }
+                    frame.function().constants.get(index as usize).cloned()
+                };
+                let value = match constant {
+                    Some(Constant::Number(number)) => Value::from_f64(number),
+                    Some(Constant::String(units)) => self.runtime.intern_units(&units)?,
+                    None => return Err(RuntimeError::InvalidConstant { pc, index }),
                 };
                 self.set_acc(value)?;
             }
@@ -143,6 +203,19 @@ impl Interpreter {
                 if !self.frame()?.set_register(register, value) {
                     return Err(RuntimeError::InvalidRegister { pc, register });
                 }
+            }
+            Op::LoadThis => {
+                let this = self.frame()?.this();
+                if this.is_empty() {
+                    return Err(RuntimeError::ReferenceError(
+                        "this usado antes de super()".to_string(),
+                    ));
+                }
+                self.set_acc(this)?;
+            }
+            Op::LoadNewTarget => {
+                let value = self.frame()?.new_target();
+                self.set_acc(value)?;
             }
             Op::Add
             | Op::Sub
@@ -170,22 +243,27 @@ impl Interpreter {
             | Op::Pos
             | Op::Not
             | Op::BitNot
+            | Op::Typeof
             | Op::Void
             | Op::Inc
             | Op::Dec
-            | Op::ToNumber => {
+            | Op::ToNumber
+            | Op::ToString
+            | Op::ToPropertyKey => {
                 let value = self.acc()?;
-                let result = apply_unary(op, value).ok_or(RuntimeError::NotNumeric { pc, op })?;
+                let result = ops::unary(&mut self.runtime, op, value)?;
                 self.set_acc(result)?;
             }
             Op::Jump => self.jump(pc, args[0])?,
             Op::JumpIfFalse => {
-                if !truthy(self.acc()?) {
+                let value = self.acc()?;
+                if !self.runtime.coerce_boolean(value) {
                     self.jump(pc, args[0])?;
                 }
             }
             Op::JumpIfTrue => {
-                if truthy(self.acc()?) {
+                let value = self.acc()?;
+                if self.runtime.coerce_boolean(value) {
                     self.jump(pc, args[0])?;
                 }
             }
@@ -200,27 +278,261 @@ impl Interpreter {
                     self.jump(pc, args[0])?;
                 }
             }
+            Op::Throw => {
+                let value = self.acc()?;
+                return Err(RuntimeError::Thrown(value));
+            }
             Op::Return => {
                 let value = self.acc()?;
-                return Ok(self.finish_frame(value));
+                let (is_construct, this, info) = {
+                    let frame = self.frame()?;
+                    (frame.is_construct, frame.this(), frame.function().clone())
+                };
+                let result = if is_construct {
+                    let is_object = {
+                        let rt = &self.runtime;
+                        rt.is_object_like(value) || rt.is_function(value)
+                    };
+                    if is_object {
+                        value
+                    } else if info.is_derived_constructor && this.is_empty() {
+                        return Err(RuntimeError::ReferenceError(
+                            "construtor derivado deve chamar super()".to_string(),
+                        ));
+                    } else if this.is_empty() || this.is_undefined() {
+                        value
+                    } else {
+                        this
+                    }
+                } else {
+                    value
+                };
+                return self.finish_frame(result);
+            }
+            Op::CreateClosure => {
+                let index = args[0] as usize;
+                let info = {
+                    let frame = self.frame()?;
+                    frame.function().functions.get(index).cloned().ok_or(
+                        RuntimeError::InvalidBytecode(format!(
+                            "função {index} fora da faixa em pc {pc}"
+                        )),
+                    )?
+                };
+                let function = self.create_closure(info)?;
+                self.set_acc(function)?;
+            }
+            Op::Yield => {
+                let value = self.acc()?;
+                let Some(frame) = self.stack.pop() else {
+                    return Err(RuntimeError::MissingFrame);
+                };
+                let generator = frame.generator();
+                if generator.is_undefined() {
+                    return Err(RuntimeError::TypeError("yield fora de gerador".to_string()));
+                }
+                if let Some(cell) = generator.as_cell()
+                    && let Some(state) = self.runtime.generators.get_mut(&cell)
+                {
+                    state.frame = Some(frame);
+                    state.running = false;
+                } else {
+                    return Err(RuntimeError::TypeError("gerador inválido".to_string()));
+                }
+                let result = crate::generator::make_iter_result(&mut self.runtime, value, false)?;
+                return Ok(Some(result));
             }
             other => {
-                return Err(RuntimeError::UnsupportedInstruction { pc, op: other });
+                crate::vm_ops::execute(self, pc, other, args)?;
             }
         }
         Ok(None)
     }
 
-    fn finish_frame(&mut self, value: Value) -> Option<Value> {
-        let popped = self.stack.pop()?;
+    pub(crate) fn finish_frame(&mut self, value: Value) -> Result<Option<Value>, RuntimeError> {
+        let Some(frame) = self.stack.pop() else {
+            return Err(RuntimeError::MissingFrame);
+        };
+        let mut value = value;
+        if crate::object::is_object_like(&self.runtime, frame.module_placeholder)
+            && !frame.module_placeholder.is_undefined()
+        {
+            crate::module::merge_exports(&mut self.runtime, value, frame.module_placeholder)?;
+            value = frame.module_placeholder;
+        }
+        let nested_root = frame.nested_root;
+        if nested_root {
+            let generator = frame.generator();
+            let is_generator = !generator.is_undefined()
+                && crate::object::hidden_get(&self.runtime, generator, "gen") == Some(Value::TRUE);
+            drop(frame);
+            if is_generator {
+                if let Some(cell) = generator.as_cell()
+                    && let Some(state) = self.runtime.generators.get_mut(&cell)
+                {
+                    state.frame = None;
+                    state.done = true;
+                    state.running = false;
+                }
+                let result = crate::generator::make_iter_result(&mut self.runtime, value, true)?;
+                return Ok(Some(result));
+            }
+            return Ok(Some(value));
+        }
+        let mut derived_fields = Value::UNDEFINED;
         if let Some(caller) = self.stack.top_mut() {
             caller.set_accumulator(value);
-            drop(popped);
-            None
-        } else {
-            drop(popped);
-            Some(value)
+            if caller.pending_super {
+                caller.set_this(value);
+                caller.pending_super = false;
+                derived_fields = caller.internal(crate::stack::INTERNAL_RESERVED);
+                caller.set_internal(crate::stack::INTERNAL_RESERVED, Value::UNDEFINED);
+            }
+            if caller.pending_setter {
+                let pending = caller.internal(crate::stack::INTERNAL_PENDING);
+                caller.set_accumulator(pending);
+                caller.pending_setter = false;
+            }
         }
+        if crate::object::is_callable(&self.runtime, derived_fields) {
+            let _ = self.invoke_callable(derived_fields, value, &[], false)?;
+        }
+        if let Some(caller) = self.stack.top_mut() {
+            caller.set_accumulator(value);
+        }
+        drop(frame);
+        Ok(None)
+    }
+
+    fn handle_error(&mut self, error: RuntimeError) -> Result<Option<Value>, RuntimeError> {
+        let value = match error {
+            RuntimeError::Thrown(value) => value,
+            RuntimeError::TypeError(message) => {
+                crate::builtins::new_error(&mut self.runtime, ErrorKind::TypeError, &message)?
+            }
+            RuntimeError::ReferenceError(message) => {
+                crate::builtins::new_error(&mut self.runtime, ErrorKind::ReferenceError, &message)?
+            }
+            RuntimeError::RangeError(message) => {
+                crate::builtins::new_error(&mut self.runtime, ErrorKind::RangeError, &message)?
+            }
+            RuntimeError::SyntaxError(message) => {
+                crate::builtins::new_error(&mut self.runtime, ErrorKind::SyntaxError, &message)?
+            }
+            other => return Err(other),
+        };
+        self.dispatch_throw(value)
+    }
+
+    pub(crate) fn dispatch_throw_for_generator(
+        &mut self,
+        value: Value,
+    ) -> Result<Option<Value>, RuntimeError> {
+        self.dispatch_throw(value)
+    }
+
+    fn dispatch_throw(&mut self, value: Value) -> Result<Option<Value>, RuntimeError> {
+        let guard = self.runtime.roots.pin(value);
+        let mut trace: Vec<String> = Vec::new();
+        loop {
+            let Some(frame) = self.stack.top() else {
+                let (name, message) = self.describe_thrown(value);
+                drop(guard);
+                return Err(RuntimeError::Uncaught {
+                    name,
+                    message,
+                    stack: trace,
+                });
+            };
+            let fault = frame.fault_pc;
+            let entry = frame
+                .function()
+                .exceptions
+                .iter()
+                .find(|entry| entry.start as usize <= fault && fault < entry.end as usize)
+                .copied();
+            if let Some(entry) = entry {
+                let target = entry.env_depth.saturating_sub(1);
+                let mut env_cell = frame.env();
+                let mut depth = frame.scope_depth;
+                while depth > target {
+                    if let Some(cell) = env_cell {
+                        env_cell = crate::env::parent_of(&self.runtime, cell);
+                    }
+                    depth -= 1;
+                }
+                let frame = self.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+                frame.set_env(env_cell);
+                frame.scope_depth = depth;
+                frame.set_accumulator(value);
+                frame.set_pc(entry.handler as usize);
+                drop(guard);
+                return Ok(None);
+            }
+            let position = frame.function().position(fault as u32);
+            let name = frame.function().name.clone();
+            let line = match position {
+                Some((line, column)) => format!("{name} ({line}:{column})"),
+                None => name,
+            };
+            trace.push(line);
+            let popped = self.stack.pop();
+            let Some(popped) = popped else {
+                continue;
+            };
+            if popped.nested_root && !self.stack.is_empty() {
+                drop(popped);
+                drop(guard);
+                return Err(RuntimeError::Thrown(value));
+            }
+            if popped.nested_root {
+                let (name, message) = self.describe_thrown(value);
+                drop(popped);
+                drop(guard);
+                return Err(RuntimeError::Uncaught {
+                    name,
+                    message,
+                    stack: trace,
+                });
+            }
+        }
+    }
+
+    fn describe_thrown(&mut self, value: Value) -> (String, String) {
+        if self.runtime.is_object_like(value) || self.runtime.is_function(value) {
+            let name_key = atom_objects::PropertyKey::from_utf8("name");
+            let message_key = atom_objects::PropertyKey::from_utf8("message");
+            let name = match crate::object::get_property(&mut self.runtime, value, &name_key) {
+                crate::object::PropertyLookup::Data(found) if !found.is_undefined() => self
+                    .runtime
+                    .coerce_string(found)
+                    .ok()
+                    .and_then(|text| self.runtime.string_text(text)),
+                _ => None,
+            };
+            let message = match crate::object::get_property(&mut self.runtime, value, &message_key)
+            {
+                crate::object::PropertyLookup::Data(found) if !found.is_undefined() => self
+                    .runtime
+                    .coerce_string(found)
+                    .ok()
+                    .and_then(|text| self.runtime.string_text(text)),
+                _ => None,
+            };
+            if name.is_some() || message.is_some() {
+                return (
+                    name.unwrap_or_else(|| "Error".to_string()),
+                    message.unwrap_or_default(),
+                );
+            }
+        }
+        let text = self
+            .runtime
+            .coerce_string(value)
+            .ok()
+            .and_then(|text| self.runtime.string_text(text))
+            .unwrap_or_else(|| format!("{value:?}"));
+        (text, String::new())
     }
 
     fn frame(&self) -> Result<&Frame, RuntimeError> {
@@ -247,15 +559,17 @@ impl Interpreter {
             .ok_or(RuntimeError::InvalidRegister { pc, register })
     }
 
-    fn binary_op(&self, pc: usize, op: Op, raw: u32) -> Result<(), RuntimeError> {
+    fn binary_op(&mut self, pc: usize, op: Op, raw: u32) -> Result<(), RuntimeError> {
         let register = raw as u16;
-        let frame = self.frame()?;
-        let left = frame
-            .register(register)
-            .ok_or(RuntimeError::InvalidRegister { pc, register })?;
-        let right = frame.accumulator();
-        let result = apply_binary(op, left, right).ok_or(RuntimeError::NotNumeric { pc, op })?;
-        frame.set_accumulator(result);
+        let (left, right) = {
+            let frame = self.frame()?;
+            let left = frame
+                .register(register)
+                .ok_or(RuntimeError::InvalidRegister { pc, register })?;
+            (left, frame.accumulator())
+        };
+        let result = ops::binary(&mut self.runtime, op, left, right)?;
+        self.set_acc(result)?;
         Ok(())
     }
 

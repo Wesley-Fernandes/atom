@@ -1,7 +1,7 @@
 use atom_gc::{GcError, Tracer, write_ref};
 use atom_value::{CellId, Value};
 
-use crate::{HeapCell, JsHeap, ObjectError};
+use crate::{HeapCell, JsHeap, ObjectData, ObjectError, PropertyKey, ShapeTable};
 
 /// Tipo de armazenamento dos elementos de um array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +29,7 @@ pub struct ArrayData {
     holey: bool,
     length: u32,
     elements: ArrayElements,
+    props: ObjectData,
 }
 
 fn value_kind(value: Value) -> ElementsKind {
@@ -81,6 +82,7 @@ impl ArrayData {
             holey: false,
             length: 0,
             elements: ArrayElements::Int32(Vec::new()),
+            props: ObjectData::new(),
         }
     }
 
@@ -113,6 +115,15 @@ impl ArrayData {
                 tracer.mark_value(value);
             }
         }
+        self.props.trace(tracer);
+    }
+
+    pub(crate) fn props(&self) -> &ObjectData {
+        &self.props
+    }
+
+    pub(crate) fn props_mut(&mut self) -> &mut ObjectData {
+        &mut self.props
     }
 
     pub(crate) fn get(&self, index: u32) -> Option<Value> {
@@ -331,4 +342,86 @@ pub fn array_kind(heap: &JsHeap, array: Value) -> Option<ElementsKind> {
 /// Retorna `Some(holey)` se o valor for array.
 pub fn array_is_holey(heap: &JsHeap, array: Value) -> Option<bool> {
     array_data(heap, array).ok().map(ArrayData::is_holey)
+}
+
+/// Lê uma propriedade nomeada (não indexada) do array.
+pub fn array_get_named(
+    heap: &JsHeap,
+    shapes: &ShapeTable,
+    array: Value,
+    key: &PropertyKey,
+) -> Option<Value> {
+    let data = array_data(heap, array).ok()?;
+    let slot = shapes.find(data.props().shape(), key)?;
+    data.props().values().get(slot).copied()
+}
+
+/// Define uma propriedade nomeada (não indexada) do array.
+pub fn array_set_named(
+    heap: &mut JsHeap,
+    shapes: &mut ShapeTable,
+    array: Value,
+    key: PropertyKey,
+    value: Value,
+) -> Result<(), ObjectError> {
+    let current_shape = {
+        let data = array_data(heap, array)?;
+        data.props().shape()
+    };
+    if !shapes.contains(current_shape) {
+        return Err(ObjectError::InvalidShape);
+    }
+    let (new_shape, slot, added) = shapes
+        .insert_key(current_shape, &key)
+        .ok_or(ObjectError::InvalidShape)?;
+    let data = array_data_mut(heap, array)?;
+    data.props_mut().set_shape(new_shape);
+    if added {
+        data.props_mut().values_mut().push(Value::UNDEFINED);
+    }
+    let slot_ref = data
+        .props_mut()
+        .values_mut()
+        .get_mut(slot)
+        .ok_or(ObjectError::InvalidShape)?;
+    write_ref(slot_ref, value);
+    Ok(())
+}
+
+/// Remove uma propriedade nomeada do array.
+pub fn array_delete_named(
+    heap: &mut JsHeap,
+    shapes: &mut ShapeTable,
+    array: Value,
+    key: &PropertyKey,
+) -> Result<bool, ObjectError> {
+    let current_shape = {
+        let data = array_data(heap, array)?;
+        data.props().shape()
+    };
+    if !shapes.contains(current_shape) {
+        return Err(ObjectError::InvalidShape);
+    }
+    let Some((new_shape, removed_slot)) = shapes.delete_key(current_shape, key) else {
+        return Ok(false);
+    };
+    let data = array_data_mut(heap, array)?;
+    data.props_mut().set_shape(new_shape);
+    if removed_slot < data.props().values().len() {
+        data.props_mut().values_mut().remove(removed_slot);
+    }
+    Ok(true)
+}
+
+/// Lista as chaves nomeadas do array em ordem de inserção.
+pub fn array_named_keys(
+    heap: &JsHeap,
+    shapes: &ShapeTable,
+    array: Value,
+) -> Result<Vec<PropertyKey>, ObjectError> {
+    let data = array_data(heap, array)?;
+    let keys = shapes
+        .keys(data.props().shape())
+        .ok_or(ObjectError::InvalidShape)?;
+    Ok(keys.to_vec())
 }

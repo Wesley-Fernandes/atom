@@ -7,11 +7,13 @@ publish.workspace = true
 
 [dependencies]
 atom_bytecode = { path = "../atom_bytecode" }
+atom_compiler = { path = "../atom_compiler" }
 atom_builtins = { path = "../atom_builtins" }
 atom_gc = { path = "../atom_gc" }
 atom_interp = { path = "../atom_interp" }
 atom_jit = { path = "../atom_jit" }
 atom_objects = { path = "../atom_objects" }
+atom_parser = { path = "../atom_parser" }
 atom_value = { path = "../atom_value" }
 
 [lints]

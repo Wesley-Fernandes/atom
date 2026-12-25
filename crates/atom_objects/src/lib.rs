@@ -6,13 +6,16 @@
 //! unidades UTF-16, sem conversão para `String` do Rust dentro do motor.
 
 mod array;
+mod bigint;
 mod cell;
 mod error;
+mod host;
 mod interner;
 mod key;
 mod object;
 mod shape;
 mod string;
+mod symbol;
 
 #[cfg(test)]
 mod array_tests;
@@ -22,11 +25,17 @@ mod object_tests;
 mod string_tests;
 
 pub use array::{
-    ArrayData, ElementsKind, alloc_array, array_delete, array_get, array_is_holey, array_kind,
-    array_length, array_set, array_set_length,
+    ArrayData, ElementsKind, alloc_array, array_delete, array_delete_named, array_get,
+    array_get_named, array_is_holey, array_kind, array_length, array_named_keys, array_set,
+    array_set_length, array_set_named,
 };
+pub use bigint::BigIntData;
 pub use cell::{HeapCell, JsHeap};
 pub use error::ObjectError;
+pub use host::{
+    BuiltinHost, BuiltinIntrinsics, BuiltinPayload, HostError, NativeFn, PrimitiveHint,
+    PropertyDescriptor,
+};
 pub use interner::StringInterner;
 pub use key::PropertyKey;
 pub use object::{
@@ -37,3 +46,4 @@ pub use shape::{ShapeId, ShapeTable};
 pub use string::{
     LinearStorage, LinearString, StringData, alloc_string, concat_strings, string_len, string_units,
 };
+pub use symbol::SymbolData;

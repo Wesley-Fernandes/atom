@@ -293,9 +293,8 @@ impl<'b, 'a> Compiler<'b, 'a> {
 
     /// Emite `PopScope` até atingir a profundidade dada.
     pub fn pops_to(&mut self, depth: u16) {
-        while self.depth > depth {
+        for _ in depth..self.depth {
             self.emit_at(Op::PopScope, &[]);
-            self.depth -= 1;
         }
     }
 

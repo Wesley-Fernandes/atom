@@ -48,10 +48,10 @@ impl<'b, 'a> Compiler<'b, 'a> {
             AssignmentPattern(assign) => {
                 let reg = self.builder.alloc_reg();
                 self.emit_at(Op::StoreReg, &[u32::from(reg)]);
+                self.emit_at(Op::LoadReg, &[u32::from(reg)]);
                 let skip = self.emit_jump_at(Op::JumpIfNotUndefined);
                 self.compile_expr(&assign.right)?;
                 self.patch_here(skip);
-                self.emit_at(Op::LoadReg, &[u32::from(reg)]);
                 self.builder.free_reg(reg);
                 self.bind_pattern(&assign.left)?;
             }
@@ -105,7 +105,11 @@ impl<'b, 'a> Compiler<'b, 'a> {
         let elem = self.builder.alloc_reg();
         for element in &pattern.elements {
             let done = self.emit_iter_next(iter, elem);
+            let have = self.emit_jump_at(Op::Jump);
             self.patch_here(done);
+            self.emit_at(Op::LoadUndefined, &[]);
+            self.emit_at(Op::StoreReg, &[u32::from(elem)]);
+            self.patch_here(have);
             if let Some(element) = element {
                 self.emit_at(Op::LoadReg, &[u32::from(elem)]);
                 self.bind_pattern(element)?;
