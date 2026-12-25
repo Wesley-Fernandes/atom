@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 atom_bytecode = { path = "../atom_bytecode" }
 atom_parser = { path = "../atom_parser" }
+oxc_ast = "0.75.0"
+oxc_span = "0.75.0"
 
 [lints]
 workspace = true

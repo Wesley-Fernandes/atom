@@ -3,10 +3,27 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 rust-version = "1.85"
 publish = false
+
+# Builds de desenvolvimento com debug mínimo para conter o tamanho de `target/`.
+# O workspace mantém tabelas de linha (backtraces úteis) e as dependências
+# externas (oxc etc.) não geram PDB/objetos de debug.
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = 1
+incremental = false
+
+[profile.test.package."*"]
+debug = 0
 
 [workspace.lints.rust]
 unsafe_code = "deny"
