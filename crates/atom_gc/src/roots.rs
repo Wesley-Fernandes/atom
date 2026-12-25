@@ -19,6 +19,8 @@ struct RootsInner {
     free_roots: Vec<usize>,
     scopes: Vec<(u64, Weak<RefCell<Vec<Value>>>)>,
     next_scope_id: u64,
+    arrays: Vec<(u64, Weak<RefCell<Vec<Value>>>)>,
+    next_array_id: u64,
 }
 
 impl RootSet {
@@ -30,6 +32,8 @@ impl RootSet {
                 free_roots: Vec::new(),
                 scopes: Vec::new(),
                 next_scope_id: 1,
+                arrays: Vec::new(),
+                next_array_id: 1,
             })),
         }
     }
@@ -65,6 +69,23 @@ impl RootSet {
         }
     }
 
+    /// Registra um vetor mutável de slots como raiz do GC (usado pelos frames
+    /// do interpretador). O vetor só permanece raiz enquanto o [`RootArray`]
+    /// devolvido estiver vivo; a escrita em cada slot é feita pelo próprio
+    /// `RootArray`, sem ponteiro para o interior do vetor.
+    pub fn rooted_array(&self, len: usize, fill: Value) -> RootArray {
+        let slots = Rc::new(RefCell::new(vec![fill; len]));
+        let mut inner = self.inner.borrow_mut();
+        let id = inner.next_array_id;
+        inner.next_array_id += 1;
+        inner.arrays.push((id, Rc::downgrade(&slots)));
+        RootArray {
+            roots: self.clone(),
+            slots,
+            id,
+        }
+    }
+
     /// Número de raízes permanentes ocupadas (para diagnóstico/testes).
     pub fn pinned_count(&self) -> usize {
         self.inner
@@ -87,6 +108,11 @@ impl RootSet {
                 values.extend(frame.borrow().iter().copied());
             }
         }
+        for (_, array) in &inner.arrays {
+            if let Some(slots) = array.upgrade() {
+                values.extend(slots.borrow().iter().copied());
+            }
+        }
         values
     }
 
@@ -101,6 +127,11 @@ impl RootSet {
     fn release_scope(&self, id: u64) {
         let mut inner = self.inner.borrow_mut();
         inner.scopes.retain(|(scope_id, _)| *scope_id != id);
+    }
+
+    fn release_array(&self, id: u64) {
+        let mut inner = self.inner.borrow_mut();
+        inner.arrays.retain(|(array_id, _)| *array_id != id);
     }
 }
 
@@ -143,6 +174,63 @@ impl Drop for RootGuard {
 impl fmt::Debug for RootGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("RootGuard").field(&self.value()).finish()
+    }
+}
+
+/// Vetor de slots enraizado no `RootSet` (frame do `VmStack`).
+///
+/// Todos os valores do vetor são raízes do GC enquanto este guarda existir.
+/// O acesso é sempre por índice, sem emprestar o vetor interno para fora.
+pub struct RootArray {
+    roots: RootSet,
+    slots: Rc<RefCell<Vec<Value>>>,
+    id: u64,
+}
+
+impl RootArray {
+    /// Quantidade de slots do vetor.
+    pub fn len(&self) -> usize {
+        self.slots.borrow().len()
+    }
+
+    /// Retorna `true` se o vetor não tem slots.
+    pub fn is_empty(&self) -> bool {
+        self.slots.borrow().is_empty()
+    }
+
+    /// Lê o slot no índice dado.
+    pub fn get(&self, index: usize) -> Option<Value> {
+        self.slots.borrow().get(index).copied()
+    }
+
+    /// Escreve o slot no índice dado; retorna `false` se o índice não existe.
+    pub fn set(&self, index: usize, value: Value) -> bool {
+        let mut slots = self.slots.borrow_mut();
+        if let Some(slot) = slots.get_mut(index) {
+            *slot = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Preenche todos os slots com o valor dado.
+    pub fn fill(&self, value: Value) {
+        self.slots.borrow_mut().fill(value);
+    }
+}
+
+impl Drop for RootArray {
+    fn drop(&mut self) {
+        self.roots.release_array(self.id);
+    }
+}
+
+impl fmt::Debug for RootArray {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RootArray")
+            .field("len", &self.len())
+            .finish()
     }
 }
 

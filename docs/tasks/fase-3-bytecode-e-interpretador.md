@@ -2,11 +2,11 @@
 
 Voltar ao índice: [ATOM_ROADMAP.MD](../ATOM_ROADMAP.MD).
 
-Estado atual (2026-12-25): a Fase 3 está em andamento. A BC-01 foi concluída: o crate `atom_bytecode` tem o formato documentado em `README.md` (instruções com registradores e acumulador, operandos fixos, slots de feedback separados, tabela de exceções, posições de origem, `BytecodeBuilder`, disassembler e `verify`) e o crate `atom_compiler` emite bytecode válido para expressões, funções, classes e módulos simples, com 5 testes em cada crate. O loop do interpretador (`atom_interp`), o runtime (`atom_runtime`) e as tasks BC-02 a BC-12 ainda não foram implementados. Nenhuma task abaixo deve ser marcada como concluída antes de `cargo xtask check`, `lint` e `test --changed` passarem.
+Estado atual (2026-12-25): a Fase 3 está em andamento. As BC-01 e BC-02 foram concluídas: o crate `atom_bytecode` tem o formato documentado em `README.md` (instruções com registradores e acumulador, operandos fixos, slots de feedback separados, tabela de exceções, posições de origem, `BytecodeBuilder`, disassembler e `verify`) e o crate `atom_compiler` emite bytecode válido para expressões, funções, classes e módulos simples, com 5 testes em cada crate. O crate `atom_interp` tem o loop iterativo com pilha própria de frames (`VmStack`), slots enraizados no GC via `RootArray`, limites de profundidade e de slots, e executa bytecode montado à mão para carregar imediatos/constantes numéricas, mover registradores, saltar, retornar e aplicar operações primitivas, com 10 testes; `atom_gc` passou a ter `RootArray` e 12 testes. O runtime (`atom_runtime`) e as tasks BC-03 a BC-12 ainda não foram implementados. Nenhuma task abaixo deve ser marcada como concluída antes de `cargo xtask check`, `lint` e `test --changed` passarem.
 
 - [x] **BC-01** Instruções com registradores e acumulador, com slots de feedback; disassembler
   - Dep: F-09, MEM-01 · Pronto: formato documentado
-- [ ] **BC-02** Loop do interpretador com pilha própria, sem recursão do Rust
+- [x] **BC-02** Loop do interpretador com pilha própria, sem recursão do Rust
   - Dep: BC-01, MEM-04 · Pronto: executa bytecode montado à mão
 - [ ] **BC-03** Literais, operadores e coerções
   - Dep: BC-02, FE-02, MEM-05 · Pronto: resultados iguais aos do Node

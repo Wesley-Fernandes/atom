@@ -274,6 +274,41 @@ fn write_ref_updates_value_fields() {
 }
 
 #[test]
+fn rooted_array_keeps_slots_alive_until_drop_and_updates_values() {
+    let mut heap: Heap<TestCell> = Heap::new();
+    let roots = heap.roots();
+    let array = roots.rooted_array(2, Value::UNDEFINED);
+    assert_eq!(array.len(), 2);
+    assert!(!array.is_empty());
+    assert_eq!(array.get(0), Some(Value::UNDEFINED));
+    assert!(!array.set(2, Value::TRUE));
+
+    let first = heap.alloc(TestCell::Leaf).expect("alocar primeiro");
+    assert!(array.set(0, first));
+    let second = heap.alloc(TestCell::Leaf).expect("alocar segundo");
+    assert!(array.set(1, second));
+    let stats = heap.collect();
+    assert_eq!(stats.live, 2);
+    assert_eq!(stats.freed, 0);
+
+    let third = heap.alloc(TestCell::Leaf).expect("alocar terceiro");
+    assert!(array.set(1, third));
+    let stats = heap.collect();
+    assert_eq!(stats.live, 2);
+    assert_eq!(stats.freed, 1);
+    assert!(heap.is_alive(cell_of(first)));
+    assert!(heap.is_alive(cell_of(third)));
+
+    array.fill(Value::UNDEFINED);
+    let stats = heap.collect();
+    assert_eq!(stats.live, 0);
+    assert_eq!(stats.freed, 2);
+    assert!(!heap.is_alive(cell_of(first)));
+    drop(array);
+    assert!(!heap.is_alive(cell_of(third)));
+}
+
+#[test]
 fn trace_follows_value_references() {
     let mut heap: Heap<TestCell> = Heap::new();
     let roots = heap.roots();

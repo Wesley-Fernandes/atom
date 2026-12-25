@@ -9,7 +9,7 @@ Heap de células indexado por `CellId`, handles e coletor mark-sweep do ATOM (ME
 - `Heap<P: CellData>`: `new()` (lê `ATOM_GC_STRESS=1`), `with_stress`, `alloc(data) -> Result<Value, GcError>`, `get`/`get_mut`, `collect() -> CollectionStats`, `roots() -> RootSet`, `set_limit`, contadores `live_count`, `allocations`, `collections`.
 - `Cell<P>`: cabeçalho `kind()`, `flags`, `marked()` e payload `data()`/`data_mut()`.
 - `CellData`: `kind() -> CellKind` e `trace(&mut Tracer)`; `Tracer::mark`/`mark_value`; `write_ref` centraliza a escrita de referências.
-- `RootSet`: `pin(value) -> RootGuard` e `handle_scope() -> HandleScope`; `HandleScope::handle(value) -> Handle<'_>`; `Handle::get() -> Value`.
+- `RootSet`: `pin(value) -> RootGuard`, `handle_scope() -> HandleScope` e `rooted_array(len, fill) -> RootArray`; `HandleScope::handle(value) -> Handle<'_>`; `Handle::get() -> Value`; `RootArray` é um vetor de slots raiz com `len`, `get`, `set`, `fill` (frames do interpretador).
 - `GcError::OutOfMemory`, `CollectionStats { live, freed }`.
 
 ## Invariantes
