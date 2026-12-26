@@ -67,6 +67,7 @@ fn allocates_millions_of_cells() {
     let target = if cfg!(miri) { 1_000 } else { 1_000_000 };
     // Sem coleta automática, para medir a tabela cheia de células vivas.
     let mut heap: Heap<TestCell> = Heap::with_stress(false);
+    heap.set_auto_collect(false);
     let mut first = None;
     let mut last = None;
     for index in 0..target {
@@ -336,4 +337,30 @@ fn trace_follows_value_references() {
     assert_eq!(stats.live, 2);
     assert!(heap.is_alive(cell_of(target)));
     assert!(heap.is_alive(cell_of(holder)));
+}
+
+#[test]
+fn opt04_generational_minor_collection_with_write_barrier() {
+    let mut heap = Heap::with_stress(false);
+    let old_obj = heap.alloc(TestCell::ValueRef(Value::UNDEFINED)).unwrap();
+    let _old_guard = heap.roots().pin(old_obj);
+    // Promove `old_obj` para geração antiga
+    let stats1 = heap.collect_minor();
+    assert_eq!(stats1.live, 1);
+
+    // Aloca objeto jovem alcançável apenas através do objeto antigo via write_barrier
+    let young_kept = heap.alloc(TestCell::Leaf).unwrap();
+    let _young_dead = heap.alloc(TestCell::Leaf).unwrap();
+    let old_id = old_obj.as_cell().unwrap();
+    if let Some(cell) = heap.get_mut(old_id) {
+        if let TestCell::ValueRef(slot) = cell.data_mut() {
+            write_ref(slot, young_kept);
+        }
+    }
+    heap.write_barrier(old_id, young_kept);
+
+    let stats2 = heap.collect_minor();
+    assert_eq!(stats2.live, 2);
+    assert_eq!(stats2.freed, 1);
+    assert!(heap.is_alive(young_kept.as_cell().unwrap()));
 }

@@ -1,7 +1,201 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use atom_vm::{PropertyDescriptor, PropertyKey, Value, VmContext, VmError};
+use atom_vm::{
+    BuiltinHost, HostError, PropertyDescriptor, PropertyKey, RootGuard, Value, VmContext, VmError,
+};
+
+thread_local! {
+    static CJS_DIR_STACK: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    static CJS_CACHE_TL: RefCell<HashMap<PathBuf, Value>> = RefCell::new(HashMap::new());
+}
+
+/// Instala `globalThis.__atom_require` e fallback `globalThis.require` para resolução CommonJS/npm.
+pub fn install_cjs_require(ctx: &mut VmContext) -> Result<(), VmError> {
+    CJS_DIR_STACK.with(|s| s.borrow_mut().clear());
+    CJS_CACHE_TL.with(|c| c.borrow_mut().clear());
+    ctx.register_global_fn("__atom_require", 1, js_atom_require)?;
+    ctx.eval_script(
+        r#"
+        globalThis.__atom_cjs_cache = globalThis.__atom_cjs_cache || {};
+        if (typeof globalThis.require !== "function") {
+            globalThis.require = function require(id) {
+                return globalThis.__atom_require(String(id));
+            };
+        }
+        "#,
+    )?;
+    Ok(())
+}
+
+fn js_atom_require(
+    host: &mut dyn BuiltinHost,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, HostError> {
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let str_val = host.to_string(val)?;
+    let units = host
+        .string_units(str_val)
+        .ok_or_else(|| HostError::TypeError("require(id) expects a string".into()))?;
+    let specifier = String::from_utf16_lossy(&units);
+
+    let base_dir = CJS_DIR_STACK
+        .with(|s| s.borrow().last().cloned())
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let canon =
+        resolve_module_path(&specifier, &base_dir).map_err(|e| HostError::Error(e.to_string()))?;
+
+    if let Some(cached) = CJS_CACHE_TL.with(|c| c.borrow().get(&canon).copied()) {
+        return Ok(cached);
+    }
+
+    let raw = std::fs::read_to_string(&canon)
+        .map_err(|e| HostError::Error(format!("Failed to read '{}': {e}", canon.display())))?;
+
+    if canon.extension().and_then(|e| e.to_str()) == Some("json") {
+        let script = format!("globalThis.__atom_json_tmp = JSON.parse({raw:?});");
+        host.eval_script(&script)?;
+        let global = host.global_object();
+        let tmp_key = PropertyKey::from_utf8("__atom_json_tmp");
+        let parsed = host.get_property(global, &tmp_key)?;
+        let _ = host.set_property(global, &tmp_key, Value::UNDEFINED);
+        cache_cjs_export(host, &canon, parsed)?;
+        return Ok(parsed);
+    }
+
+    exec_cjs_from_host(host, &canon, &raw)
+}
+
+fn cache_cjs_export(
+    host: &mut dyn BuiltinHost,
+    path: &Path,
+    value: Value,
+) -> Result<(), HostError> {
+    let value_guard = host.roots().pin(value);
+    CJS_CACHE_TL.with(|c| c.borrow_mut().insert(path.to_path_buf(), value));
+    let global = host.global_object();
+    let cache_key = PropertyKey::from_utf8("__atom_cjs_cache");
+    if let Ok(cache_obj) = host.get_property(global, &cache_key) {
+        let cache_guard = host.roots().pin(cache_obj);
+        if host.is_object(cache_obj) {
+            let key = PropertyKey::from_utf8(&path.to_string_lossy());
+            let _ = host.set_property(cache_obj, &key, value);
+        }
+        drop(cache_guard);
+    }
+    drop(value_guard);
+    Ok(())
+}
+
+struct CjsFrame {
+    prev_mod: Value,
+    prev_exp: Value,
+    module_obj: Value,
+    wrapped: String,
+    _module_guard: RootGuard,
+    _exports_guard: RootGuard,
+}
+
+fn prepare_cjs_frame(
+    host: &mut dyn BuiltinHost,
+    path: &Path,
+    js_code: &str,
+) -> Result<CjsFrame, HostError> {
+    let obj_proto = host.intrinsics().object_proto;
+    let module_obj = host.alloc_object(obj_proto)?;
+    let module_guard = host.roots().pin(module_obj);
+    let exports_obj = host.alloc_object(obj_proto)?;
+    let exports_guard = host.roots().pin(exports_obj);
+    host.define_own_property(
+        module_obj,
+        &PropertyKey::from_utf8("exports"),
+        PropertyDescriptor {
+            value: Some(exports_obj),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(true),
+            ..Default::default()
+        },
+    )?;
+    cache_cjs_export(host, path, exports_obj)?;
+
+    let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let dir_str = parent_dir.to_string_lossy().replace('\\', "\\\\");
+    let file_str = path.to_string_lossy().replace('\\', "\\\\");
+
+    let global = host.global_object();
+    let mod_key = PropertyKey::from_utf8("__atom_cjs_module");
+    let exp_key = PropertyKey::from_utf8("__atom_cjs_exports");
+    let prev_mod = host
+        .get_property(global, &mod_key)
+        .unwrap_or(Value::UNDEFINED);
+    let prev_exp = host
+        .get_property(global, &exp_key)
+        .unwrap_or(Value::UNDEFINED);
+    host.set_property(global, &mod_key, module_obj)?;
+    host.set_property(global, &exp_key, exports_obj)?;
+
+    CJS_DIR_STACK.with(|s| s.borrow_mut().push(parent_dir.to_path_buf()));
+
+    let wrapped = format!(
+        "(function(exports, require, module, __filename, __dirname) {{\n{js_code}\n}})(globalThis.__atom_cjs_exports, globalThis.require, globalThis.__atom_cjs_module, \"{file_str}\", \"{dir_str}\");"
+    );
+    Ok(CjsFrame {
+        prev_mod,
+        prev_exp,
+        module_obj,
+        wrapped,
+        _module_guard: module_guard,
+        _exports_guard: exports_guard,
+    })
+}
+
+fn finish_cjs_frame(
+    host: &mut dyn BuiltinHost,
+    path: &Path,
+    frame: CjsFrame,
+    eval_ok: bool,
+) -> Result<Value, HostError> {
+    CJS_DIR_STACK.with(|s| {
+        s.borrow_mut().pop();
+    });
+    let global = host.global_object();
+    let _ = host.set_property(
+        global,
+        &PropertyKey::from_utf8("__atom_cjs_module"),
+        frame.prev_mod,
+    );
+    let _ = host.set_property(
+        global,
+        &PropertyKey::from_utf8("__atom_cjs_exports"),
+        frame.prev_exp,
+    );
+    if !eval_ok {
+        return Ok(Value::UNDEFINED);
+    }
+    let final_exports = host.get_property(frame.module_obj, &PropertyKey::from_utf8("exports"))?;
+    cache_cjs_export(host, path, final_exports)?;
+    Ok(final_exports)
+}
+
+fn exec_cjs_from_host(
+    host: &mut dyn BuiltinHost,
+    path: &Path,
+    js_code: &str,
+) -> Result<Value, HostError> {
+    if let Some(cached) = CJS_CACHE_TL.with(|c| c.borrow().get(path).copied()) {
+        return Ok(cached);
+    }
+    let frame = prepare_cjs_frame(host, path, js_code)?;
+    let eval_res = host.eval_script(&frame.wrapped);
+    let ok = eval_res.is_ok();
+    let final_exports = finish_cjs_frame(host, path, frame, ok)?;
+    eval_res?;
+    Ok(final_exports)
+}
 
 /// Ordem de extensões da RT-08 (`.d.ts` nunca é executado).
 pub const ENTRY_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
@@ -34,14 +228,16 @@ pub fn resolve_module_path(specifier: &str, base_dir: &Path) -> Result<PathBuf, 
         return Ok(normalize_path(&candidate));
     }
 
-    // Tenta adicionar extensões na ordem RT-08
-    if candidate.extension().is_none() || is_declaration_file(&candidate) {
-        for ext in ENTRY_EXTENSIONS {
-            let with_ext = PathBuf::from(format!("{}.{ext}", candidate.display()));
-            if with_ext.is_file() && !is_declaration_file(&with_ext) {
-                return Ok(normalize_path(&with_ext));
-            }
+    // Tenta adicionar extensões na ordem RT-08 (inclusive quando o nome tem ponto, ex.: `./util.inspect`)
+    for ext in ENTRY_EXTENSIONS {
+        let with_ext = PathBuf::from(format!("{}.{ext}", candidate.display()));
+        if with_ext.is_file() && !is_declaration_file(&with_ext) {
+            return Ok(normalize_path(&with_ext));
         }
+    }
+    let with_json = PathBuf::from(format!("{}.json", candidate.display()));
+    if with_json.is_file() {
+        return Ok(normalize_path(&with_json));
     }
 
     // Tenta pasta `index/`
@@ -243,55 +439,14 @@ impl ModuleLoader {
         if let Some(&cached) = self.cjs_cache.get(path) {
             return Ok(cached);
         }
-        let obj_proto = ctx.host().intrinsics().object_proto;
-        let module_obj = ctx.host_mut().alloc_object(obj_proto)?;
-        let _mg = ctx.pin(module_obj);
-        let exports_obj = ctx.host_mut().alloc_object(obj_proto)?;
-        let _eg = ctx.pin(exports_obj);
-        ctx.host_mut().define_own_property(
-            module_obj,
-            &PropertyKey::from_utf8("exports"),
-            PropertyDescriptor {
-                value: Some(exports_obj),
-                writable: Some(true),
-                enumerable: Some(true),
-                configurable: Some(true),
-                ..Default::default()
-            },
-        )?;
-        self.cjs_cache.insert(path.to_path_buf(), exports_obj);
-
-        let dir_str = path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_string_lossy()
-            .replace('\\', "\\\\");
-        let file_str = path.to_string_lossy().replace('\\', "\\\\");
-
-        // Instala wrapper temporário com __filename / __dirname / module / exports / require
-        let prev_mod = ctx
-            .get_global("__atom_cjs_module")
-            .unwrap_or(Value::UNDEFINED);
-        let prev_exp = ctx
-            .get_global("__atom_cjs_exports")
-            .unwrap_or(Value::UNDEFINED);
-        ctx.set_global("__atom_cjs_module", module_obj)?;
-        ctx.set_global("__atom_cjs_exports", exports_obj)?;
-
-        let wrapped = format!(
-            "(function(exports, module, __filename, __dirname) {{\n{js_code}\n}})(globalThis.__atom_cjs_exports, globalThis.__atom_cjs_module, \"{file_str}\", \"{dir_str}\");"
-        );
-        ctx.eval_script(&wrapped)?;
-
-        let final_exports = ctx
-            .host_mut()
-            .get_property(module_obj, &PropertyKey::from_utf8("exports"))?;
+        let frame = prepare_cjs_frame(ctx.host_mut(), path, js_code).map_err(VmError::from)?;
+        let eval_res = ctx.eval_script(&frame.wrapped);
+        let final_exports = finish_cjs_frame(ctx.host_mut(), path, frame, eval_res.is_ok())
+            .map_err(VmError::from)?;
+        eval_res?;
         let _fg = ctx.pin(final_exports);
         std::mem::forget(_fg);
         self.cjs_cache.insert(path.to_path_buf(), final_exports);
-
-        ctx.set_global("__atom_cjs_module", prev_mod)?;
-        ctx.set_global("__atom_cjs_exports", prev_exp)?;
         Ok(final_exports)
     }
 }

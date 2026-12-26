@@ -525,12 +525,23 @@ pub(crate) fn call_native(
     let rt = interp.runtime_mut();
     match id {
         NativeId::Print => {
-            let mut parts = Vec::new();
-            for value in args {
-                let text = rt.coerce_string(*value)?;
-                parts.push(rt.string_text(text).unwrap_or_default());
+            use std::io::Write;
+            if args.len() == 1 {
+                let text = rt.coerce_string(args[0])?;
+                let s = rt.string_text(text).unwrap_or_default();
+                let _ = rt.stdout_buf.write_all(s.as_bytes());
+                let _ = rt.stdout_buf.write_all(b"\n");
+            } else {
+                for (i, value) in args.iter().enumerate() {
+                    if i > 0 {
+                        let _ = rt.stdout_buf.write_all(b" ");
+                    }
+                    let text = rt.coerce_string(*value)?;
+                    let s = rt.string_text(text).unwrap_or_default();
+                    let _ = rt.stdout_buf.write_all(s.as_bytes());
+                }
+                let _ = rt.stdout_buf.write_all(b"\n");
             }
-            println!("{}", parts.join(" "));
             Ok(Value::UNDEFINED)
         }
         NativeId::GlobalIsNaN => {

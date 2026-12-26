@@ -108,6 +108,72 @@ fn rt04_rt05_rt08_esm_cjs_and_extension_resolution() {
 }
 
 #[test]
+fn rt11_gc_reused_builtin_cell_does_not_redirect_array_properties() {
+    let tmp = std::env::temp_dir().join("atom_rt_test_gc_builtin_reuse");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    std::fs::write(
+        tmp.join("mime_score.js"),
+        r#"
+var FACET_SCORES = { 'prs.': 100, 'x-': 200, 'x.': 300, 'vnd.': 400, default: 900 };
+var SOURCE_SCORES = { nginx: 10, apache: 20, iana: 40, default: 30 };
+var TYPE_SCORES = { application: 1, font: 2, audio: 2, video: 3, default: 0 };
+module.exports = function mimeScore(mimeType, source = 'default') {
+  let stage = 'start';
+  let parts;
+  let type;
+  let subtype;
+  let facet;
+  try {
+    stage = 'split';
+    parts = mimeType.split('/');
+    stage = 'index';
+    type = parts[0];
+    subtype = parts[1];
+    stage = 'replace';
+    facet = subtype.replace(/(\.|x-).*/, '$1');
+    stage = 'facet';
+    const facetScore = FACET_SCORES[facet] || FACET_SCORES.default;
+    stage = 'source';
+    const sourceScore = SOURCE_SCORES[source] || SOURCE_SCORES.default;
+    stage = 'type';
+    const typeScore = TYPE_SCORES[type] || TYPE_SCORES.default;
+    stage = 'length';
+    const lengthScore = 1 - mimeType.length / 100;
+    return facetScore + sourceScore + typeScore + lengthScore;
+  } catch (e) {
+    return 'THROW stage=' + stage + ' parts=' + parts.length +
+      ' keys=' + Object.keys(parts).join(',') + ' err=' + (e && e.message);
+  }
+};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("main.js"),
+        r#"
+const mimeScore = require('./mime_score.js');
+for (let i = 0; i < 12; i++) {
+  const result = mimeScore('application/ssml+xml', 'iana');
+  if (typeof result === 'string') {
+    throw new Error(result);
+  }
+}
+globalThis.gcReuseResult = 'ok';
+"#,
+    )
+    .unwrap();
+
+    let mut rt = AtomRuntime::new(None).unwrap();
+    rt.run_entry("./main.js", &tmp).unwrap();
+    let result = rt.ctx.get_global("gcReuseResult").unwrap();
+    assert_eq!(rt.ctx.format_value(result).unwrap(), "ok");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn rt07_bytecode_cache_hit_and_invalidation() {
     let dir = std::env::temp_dir().join("atom_rt_test_cache");
     let _ = std::fs::remove_dir_all(&dir);
@@ -164,4 +230,17 @@ fn rt09_rt10_watch_and_hot_reload_preserves_state() {
     assert!(ws.poll_changes(&entry_js));
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rel03_devtools_inspector_breakpoint_on_ts() {
+    let mut dbg = crate::inspector::InspectorSession::new();
+    let en = dbg.handle_cdp_message(1, "Debugger.enable", "", 0);
+    assert!(en.contains("atom-1"));
+    let bp = dbg.handle_cdp_message(2, "Debugger.setBreakpointByUrl", "app.ts", 12);
+    assert!(bp.contains("bp-1"));
+    assert!(dbg.should_pause("app.ts", 12));
+    assert!(dbg.paused);
+    let _ = dbg.handle_cdp_message(3, "Debugger.resume", "", 0);
+    assert!(!dbg.paused);
 }

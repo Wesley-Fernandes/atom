@@ -31,12 +31,14 @@ mod eval;
 mod function;
 mod generator;
 mod host_impl;
+mod ic;
 mod interp;
 mod iterate;
 mod module;
 mod number;
 mod object;
 mod ops;
+mod profile;
 mod promise;
 mod runtime;
 mod stack;
@@ -54,7 +56,9 @@ mod vm_objects;
 mod vm_ops;
 
 pub use error::RuntimeError;
+pub use ic::{CallIc, IcTable, PropertyIc};
 pub use interp::Interpreter;
+pub use profile::{FunctionProfile, Profiler};
 pub use stack::{
     ACCUMULATOR_SLOT, DEFAULT_SLOT_LIMIT, DEFAULT_STACK_LIMIT, Frame, FrameIndex, FrameKind,
     VmStack,

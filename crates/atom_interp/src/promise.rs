@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use atom_bytecode::FunctionInfo;
+use atom_gc::RootGuard;
 use atom_value::Value;
 
 use crate::RuntimeError;
@@ -21,6 +22,13 @@ pub(crate) enum Microtask {
         reaction: Value,
         fulfilled: bool,
         value: Value,
+        _reaction_guard: RootGuard,
+        _value_guard: RootGuard,
+    },
+    Callback {
+        job: Value,
+        args: Vec<Value>,
+        _guards: Vec<RootGuard>,
     },
 }
 
@@ -61,10 +69,14 @@ fn enqueue_reaction(
     fulfilled: bool,
     value: Value,
 ) {
+    let reaction_guard = rt.roots.pin(reaction);
+    let value_guard = rt.roots.pin(value);
     rt.microtasks.push_back(Microtask::Reaction {
         reaction,
         fulfilled,
         value,
+        _reaction_guard: reaction_guard,
+        _value_guard: value_guard,
     });
 }
 
@@ -176,18 +188,23 @@ pub(crate) fn promise_then_internal(
             "método requires uma Promise".to_string(),
         ));
     }
+    let promise_guard = interp.runtime.roots.pin(promise);
     let child = if existing_child.is_undefined() {
         alloc_promise(&mut interp.runtime)?
     } else {
         existing_child
     };
+    let child_guard = interp.runtime.roots.pin(child);
+    let on_fulfilled_guard = interp.runtime.roots.pin(on_fulfilled);
+    let on_rejected_guard = interp.runtime.roots.pin(on_rejected);
     let rt = &mut interp.runtime;
     let reaction = alloc_object_value(rt)?;
+    let reaction_guard = rt.roots.pin(reaction);
     let guards = [
-        rt.roots.pin(child),
-        rt.roots.pin(reaction),
-        rt.roots.pin(on_fulfilled),
-        rt.roots.pin(on_rejected),
+        child_guard,
+        reaction_guard,
+        on_fulfilled_guard,
+        on_rejected_guard,
     ];
     hidden_set(rt, reaction, "reaction_on_fulfilled", on_fulfilled)?;
     hidden_set(rt, reaction, "reaction_on_rejected", on_rejected)?;
@@ -204,6 +221,7 @@ pub(crate) fn promise_then_internal(
         enqueue_reaction(rt, reaction, state == 1, value);
     }
     drop(guards);
+    drop(promise_guard);
     Ok(child)
 }
 
@@ -302,14 +320,27 @@ impl Interpreter {
                     "loop infinito de microtasks".to_string(),
                 ));
             }
-            let Microtask::Reaction {
-                reaction,
-                fulfilled,
-                value,
-            } = task;
-            let _ = self.runtime.roots.pin(reaction);
-            let _ = self.runtime.roots.pin(value);
-            run_reaction(self, reaction, fulfilled, value)?;
+            match task {
+                Microtask::Reaction {
+                    reaction,
+                    fulfilled,
+                    value,
+                    _reaction_guard,
+                    _value_guard,
+                } => {
+                    let result = run_reaction(self, reaction, fulfilled, value);
+                    drop(_reaction_guard);
+                    drop(_value_guard);
+                    result?;
+                }
+                Microtask::Callback {
+                    job,
+                    args,
+                    _guards: _,
+                } => {
+                    self.invoke_callable(job, Value::UNDEFINED, &args, false)?;
+                }
+            }
         }
         Ok(())
     }
@@ -326,15 +357,19 @@ impl Interpreter {
             .iter()
             .map(|value| self.runtime.roots.pin(*value))
             .collect();
+        let function_guard = self.runtime.roots.pin(function);
+        let this_guard = self.runtime.roots.pin(this);
         let generator = self.create_generator(function, info, this, args)?;
         let generator_guard = self.runtime.roots.pin(generator);
         let promise = alloc_promise(&mut self.runtime)?;
         let promise_guard = self.runtime.roots.pin(promise);
         hidden_set(&mut self.runtime, generator, "async_promise", promise)?;
+        self.continue_async(generator, ResumeKind::Next, Value::UNDEFINED)?;
         drop(promise_guard);
         drop(generator_guard);
+        drop(this_guard);
+        drop(function_guard);
         drop(guards);
-        self.continue_async(generator, ResumeKind::Next, Value::UNDEFINED)?;
         Ok(promise)
     }
 
@@ -374,14 +409,22 @@ impl Interpreter {
         kind: ResumeKind,
         value: Value,
     ) -> Result<(), RuntimeError> {
-        let outcome = self.resume_generator(generator, kind, value);
+        let generator_guard = self.runtime.roots.pin(generator);
+        let value_guard = self.runtime.roots.pin(value);
         let promise =
             hidden_get(&self.runtime, generator, "async_promise").unwrap_or(Value::UNDEFINED);
+        let promise_guard = self.runtime.roots.pin(promise);
+        let outcome = self.resume_generator(generator, kind, value);
         match outcome {
             Err(error) => {
                 let converted = engine_error_value(self, error)?;
                 match converted {
-                    Ok(reason) => reject_promise(self, promise, reason),
+                    Ok(reason) => {
+                        let reason_guard = self.runtime.roots.pin(reason);
+                        reject_promise(self, promise, reason)?;
+                        drop(reason_guard);
+                        Ok(())
+                    }
                     Err(other) => Err(other),
                 }
             }
@@ -390,18 +433,30 @@ impl Interpreter {
                 let done_value = get_property_value(self, result_object, &key("done"))?;
                 let done = self.runtime.coerce_boolean(done_value);
                 let yielded = get_property_value(self, result_object, &key("value"))?;
+                let yielded_guard = self.runtime.roots.pin(yielded);
                 drop(result_guard);
                 if done {
-                    return resolve_promise(self, promise, yielded);
+                    let result = resolve_promise(self, promise, yielded);
+                    drop(yielded_guard);
+                    drop(promise_guard);
+                    drop(value_guard);
+                    drop(generator_guard);
+                    return result;
                 }
                 let awaited = to_promise(self, yielded)?;
                 let awaited_guard = self.runtime.roots.pin(awaited);
-                let generator_guard = self.runtime.roots.pin(generator);
                 let on_fulfilled = self.make_async_resume(generator, ResumeKind::Next)?;
+                let on_fulfilled_guard = self.runtime.roots.pin(on_fulfilled);
                 let on_rejected = self.make_async_resume(generator, ResumeKind::Throw)?;
+                let on_rejected_guard = self.runtime.roots.pin(on_rejected);
                 let result = promise_then(self, awaited, on_fulfilled, on_rejected);
-                drop(generator_guard);
+                drop(on_rejected_guard);
+                drop(on_fulfilled_guard);
                 drop(awaited_guard);
+                drop(yielded_guard);
+                drop(promise_guard);
+                drop(value_guard);
+                drop(generator_guard);
                 result?;
                 Ok(())
             }

@@ -110,6 +110,30 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     sha256(&o_key)
 }
 
+pub fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((data.len() + 2) / 3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -231,6 +255,18 @@ pub fn install_nd15_19(ctx: &mut VmContext) -> Result<(), VmError> {
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         host.intern_utf8(&hex)
     })?;
+    ctx.register_global_fn("__atom_sha256_encoded", 2, |host, _this, args| {
+        let data = str_arg(host, args, 0)?;
+        let enc = str_arg(host, args, 1)?;
+        let digest = sha256(data.as_bytes());
+        match enc.as_str() {
+            "base64" => host.intern_utf8(&base64_encode(&digest)),
+            _ => {
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                host.intern_utf8(&hex)
+            }
+        }
+    })?;
     ctx.register_global_fn("__atom_hmac_sha256_hex", 2, |host, _this, args| {
         let key = str_arg(host, args, 0)?;
         let data = str_arg(host, args, 1)?;
@@ -342,8 +378,10 @@ pub fn install_nd15_19(ctx: &mut VmContext) -> Result<(), VmError> {
                 return {
                     update(data) { acc += Buffer.isBuffer(data) ? data.toString("utf8") : String(data); return this; },
                     digest(enc) {
+                        if (enc === "base64" || enc === "hex") return __atom_sha256_encoded(acc, enc);
                         const hex = __atom_sha256_hex(acc);
-                        return enc === "hex" ? hex : Buffer.from(hex, "hex");
+                        if (!enc) return Buffer.from(hex, "hex");
+                        return Buffer.from(hex, "hex").toString(enc);
                     },
                 };
             },
@@ -354,7 +392,9 @@ pub fn install_nd15_19(ctx: &mut VmContext) -> Result<(), VmError> {
                     update(data) { acc += Buffer.isBuffer(data) ? data.toString("utf8") : String(data); return this; },
                     digest(enc) {
                         const hex = __atom_hmac_sha256_hex(k, acc);
-                        return enc === "hex" ? hex : Buffer.from(hex, "hex");
+                        if (!enc) return Buffer.from(hex, "hex");
+                        if (enc === "hex") return hex;
+                        return Buffer.from(hex, "hex").toString(enc);
                     },
                 };
             },

@@ -26,8 +26,8 @@ Atualizado em: 2026-12-25.
 | 5 — Runtime | [tasks/fase-5-runtime.md](tasks/fase-5-runtime.md) | 10 | 10 |
 | 6 — Compatibilidade com Node | [tasks/fase-6-compatibilidade-node.md](tasks/fase-6-compatibilidade-node.md) | 19 | 19 |
 | 7 — Node-API | [tasks/fase-7-node-api.md](tasks/fase-7-node-api.md) | 5 | 5 |
-| 8 — Performance | [tasks/fase-8-performance.md](tasks/fase-8-performance.md) | 0 | 11 |
-| 9 — Robustez | [tasks/fase-9-robustez.md](tasks/fase-9-robustez.md) | 0 | 5 |
+| 8 — Performance | [tasks/fase-8-performance.md](tasks/fase-8-performance.md) | 11 | 11 |
+| 9 — Robustez | [tasks/fase-9-robustez.md](tasks/fase-9-robustez.md) | 5 | 5 |
 
 ## O que a Fase 0 entregou
 

@@ -2,6 +2,7 @@
 //! interpretador (BC-03 em diante).
 
 use std::collections::HashMap;
+use std::io::{BufWriter, Stdout, Write};
 use std::rc::Rc;
 
 use atom_bytecode::FunctionInfo;
@@ -65,6 +66,8 @@ pub(crate) struct Runtime {
     pub(crate) functions: HashMap<CellId, Rc<FunctionInfo>>,
     pub(crate) generators: HashMap<CellId, crate::generator::GeneratorState>,
     pub(crate) microtasks: std::collections::VecDeque<crate::promise::Microtask>,
+    pub(crate) profiler: crate::profile::Profiler,
+    pub(crate) ic_table: crate::ic::IcTable,
     pub(crate) module_functions: HashMap<String, Rc<FunctionInfo>>,
     pub(crate) module_cache: HashMap<String, Value>,
     pub(crate) module_base: Option<std::path::PathBuf>,
@@ -75,6 +78,7 @@ pub(crate) struct Runtime {
     pub(crate) next_symbol_id: u64,
     pub(crate) global_object: Value,
     pub(crate) global_env: Option<CellId>,
+    pub(crate) stdout_buf: BufWriter<Stdout>,
     pins: Vec<RootGuard>,
 }
 
@@ -85,6 +89,12 @@ impl std::fmt::Debug for Runtime {
             .field("global", &self.global_object)
             .field("functions", &self.functions.len())
             .finish()
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let _ = self.stdout_buf.flush();
     }
 }
 
@@ -101,6 +111,12 @@ impl Runtime {
             functions: HashMap::new(),
             generators: HashMap::new(),
             microtasks: std::collections::VecDeque::new(),
+            profiler: crate::profile::Profiler::new(
+                std::env::var("ATOM_PROFILE")
+                    .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false),
+            ),
+            ic_table: crate::ic::IcTable::new(),
             module_functions: HashMap::new(),
             module_cache: HashMap::new(),
             module_base: None,
@@ -111,10 +127,33 @@ impl Runtime {
             next_symbol_id: 1,
             global_object: Value::UNDEFINED,
             global_env: None,
+            stdout_buf: BufWriter::with_capacity(64 * 1024, std::io::stdout()),
             pins: Vec::new(),
         };
         crate::builtins::init(&mut runtime);
         runtime
+    }
+
+    pub(crate) fn flush_stdout(&mut self) {
+        let _ = self.stdout_buf.flush();
+    }
+
+    /// Devolve o objeto backing de um builtin, se a célula ainda for um
+    /// `Builtin`. O GC pode liberar a célula e reutilizar o mesmo `CellId`
+    /// para outro valor; a entrada antiga de `builtin_props` não pode mais
+    /// redirecionar propriedades desse novo valor.
+    pub(crate) fn builtin_backing(&self, cell: CellId) -> Option<Value> {
+        let backing = *self.builtin_props.get(&cell)?;
+        let still_builtin = matches!(
+            self.heap.get(cell).map(|cell| cell.data()),
+            Some(HeapCell::Builtin(_))
+        );
+        still_builtin.then_some(backing)
+    }
+
+    pub(crate) fn write_stdout_line(&mut self, text: &str) {
+        let _ = self.stdout_buf.write_all(text.as_bytes());
+        let _ = self.stdout_buf.write_all(b"\n");
     }
 
     pub(crate) fn roots(&self) -> &RootSet {
@@ -228,7 +267,7 @@ impl Runtime {
         if let Some(cell) = value.as_cell() {
             return matches!(
                 self.heap.get(cell).map(|cell| cell.data()),
-                Some(HeapCell::Object(_) | HeapCell::Array(_))
+                Some(HeapCell::Object(_) | HeapCell::Array(_) | HeapCell::Builtin(_))
             );
         }
         false

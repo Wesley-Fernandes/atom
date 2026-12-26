@@ -1,20 +1,51 @@
 use std::cell::RefCell;
 use std::time::Duration;
 
-use atom_vm::{BuiltinHost, HostError, PropertyDescriptor, PropertyKey, Value, VmContext, VmError};
+use atom_vm::{
+    BuiltinHost, HostError, PropertyDescriptor, PropertyKey, RootGuard, Value, VmContext, VmError,
+};
 
 use crate::event_loop::EventLoop;
 
-type QueuedTimer = (Duration, Option<Duration>, Value, Vec<Value>, u64);
+type QueuedTimer = (
+    Duration,
+    Option<Duration>,
+    Value,
+    Vec<Value>,
+    u64,
+    Vec<RootGuard>,
+);
+
+struct PendingTimer {
+    id: u64,
+    callback: Value,
+    args: Vec<Value>,
+    guards: Vec<RootGuard>,
+}
 
 #[derive(Default)]
 struct SharedQueues {
     next_id: u64,
-    next_ticks: Vec<(Value, Vec<Value>)>,
+    next_ticks: Vec<PendingTimer>,
     timers: Vec<QueuedTimer>,
     cancelled_timers: Vec<u64>,
-    immediates: Vec<(Value, Vec<Value>, u64)>,
+    immediates: Vec<PendingTimer>,
     cancelled_immediates: Vec<u64>,
+}
+
+/// Fixa o callback e os argumentos extra no conjunto de raízes do GC.
+fn pin_callback(
+    host: &dyn BuiltinHost,
+    callback: Value,
+    args: &[Value],
+) -> Vec<RootGuard> {
+    let roots = host.roots();
+    let mut guards = Vec::with_capacity(args.len() + 1);
+    guards.push(roots.pin(callback));
+    for arg in args {
+        guards.push(roots.pin(*arg));
+    }
+    guards
 }
 
 thread_local! {
@@ -69,10 +100,14 @@ pub fn install_timers(ctx: &mut VmContext) -> Result<(), VmError> {
 pub fn flush_js_queues(ev: &mut EventLoop) {
     QUEUES.with(|q| {
         let mut q = q.borrow_mut();
-        for (cb, args) in q.next_ticks.drain(..) {
-            ev.enqueue_next_tick(cb, args);
+        for pending in q.next_ticks.drain(..) {
+            ev.next_ticks.push_back(crate::event_loop::NextTickEntry {
+                callback: pending.callback,
+                args: pending.args,
+                guards: pending.guards,
+            });
         }
-        for (delay, interval, cb, args, id) in q.timers.drain(..) {
+        for (delay, interval, cb, args, id, guards) in q.timers.drain(..) {
             let deadline = std::time::Instant::now() + delay;
             ev.timers
                 .push(std::cmp::Reverse(crate::event_loop::TimerEntry {
@@ -81,16 +116,18 @@ pub fn flush_js_queues(ev: &mut EventLoop) {
                     interval,
                     callback: cb,
                     args,
+                    guards,
                 }));
         }
         for id in q.cancelled_timers.drain(..) {
             ev.cancel_timer(id);
         }
-        for (cb, args, id) in q.immediates.drain(..) {
+        for pending in q.immediates.drain(..) {
             ev.immediates.push_back(crate::event_loop::ImmediateEntry {
-                id,
-                callback: cb,
-                args,
+                id: pending.id,
+                callback: pending.callback,
+                args: pending.args,
+                guards: pending.guards,
             });
         }
         for id in q.cancelled_immediates.drain(..) {
@@ -103,7 +140,7 @@ pub fn flush_js_queues(ev: &mut EventLoop) {
 pub fn run_event_loop(ev: &mut EventLoop, ctx: &mut VmContext) -> Result<(), VmError> {
     loop {
         flush_js_queues(ev);
-        if ev.is_idle() {
+        if ev.is_idle() && !ev.poll_io(ctx)? {
             break;
         }
         ev.run(ctx)?;
@@ -132,7 +169,15 @@ fn js_next_tick(
     } else {
         Vec::new()
     };
-    QUEUES.with(|q| q.borrow_mut().next_ticks.push((cb, extra)));
+    let guards = pin_callback(host, cb, &extra);
+    QUEUES.with(|q| {
+        q.borrow_mut().next_ticks.push(PendingTimer {
+            id: 0,
+            callback: cb,
+            args: extra,
+            guards,
+        })
+    });
     Ok(Value::UNDEFINED)
 }
 
@@ -167,11 +212,12 @@ fn js_set_timeout(
     } else {
         Vec::new()
     };
+    let guards = pin_callback(host, cb, &extra);
     let id = QUEUES.with(|q| {
         let mut q = q.borrow_mut();
         let id = q.next_id;
         q.next_id += 1;
-        q.timers.push((delay, None, cb, extra, id));
+        q.timers.push((delay, None, cb, extra, id, guards));
         id
     });
     Ok(Value::from_f64(id as f64))
@@ -189,11 +235,13 @@ fn js_set_interval(
     } else {
         Vec::new()
     };
+    let guards = pin_callback(host, cb, &extra);
     let id = QUEUES.with(|q| {
         let mut q = q.borrow_mut();
         let id = q.next_id;
         q.next_id += 1;
-        q.timers.push((interval, Some(interval), cb, extra, id));
+        q.timers
+            .push((interval, Some(interval), cb, extra, id, guards));
         id
     });
     Ok(Value::from_f64(id as f64))
@@ -220,11 +268,17 @@ fn js_set_immediate(
     } else {
         Vec::new()
     };
+    let guards = pin_callback(host, cb, &extra);
     let id = QUEUES.with(|q| {
         let mut q = q.borrow_mut();
         let id = q.next_id;
         q.next_id += 1;
-        q.immediates.push((cb, extra, id));
+        q.immediates.push(PendingTimer {
+            id,
+            callback: cb,
+            args: extra,
+            guards,
+        });
         id
     });
     Ok(Value::from_f64(id as f64))

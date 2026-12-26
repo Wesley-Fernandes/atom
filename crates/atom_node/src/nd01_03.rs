@@ -107,6 +107,17 @@ pub fn install_nd01_03(ctx: &mut VmContext) -> Result<(), VmError> {
                 const cb = args.pop();
                 Promise.resolve(fn(...args)).then((v) => cb(null, v), (e) => cb(e));
             },
+            deprecate: (fn, msg) => {
+                let warned = false;
+                return function(...args) {
+                    if (!warned) {
+                        warned = true;
+                        if (msg) console.warn("DeprecationWarning: " + msg);
+                    }
+                    return fn.apply(this, args);
+                };
+            },
+            debuglog: () => () => {},
             types: {
                 isArrayBuffer: (v) => v instanceof ArrayBuffer,
                 isDate: (v) => v instanceof Date,
@@ -116,6 +127,236 @@ pub fn install_nd01_03(ctx: &mut VmContext) -> Result<(), VmError> {
         };
         globalThis.__nodeModules.util = utilMod;
         globalThis.__nodeModules.console = globalThis.console;
+
+        if (typeof Error.stackTraceLimit !== "number") Error.stackTraceLimit = 10;
+        if (typeof Error.captureStackTrace !== "function") {
+            Error.captureStackTrace = function captureStackTrace(target) {
+                const makeSite = (file, line, col, fnName) => ({
+                    getFileName: () => file,
+                    getLineNumber: () => line,
+                    getColumnNumber: () => col,
+                    isEval: () => false,
+                    getEvalOrigin: () => undefined,
+                    getFunctionName: () => fnName,
+                    getTypeName: () => null,
+                    getMethodName: () => null,
+                    isToplevel: () => true,
+                    isNative: () => false,
+                    isConstructor: () => false,
+                    toString: () => (fnName || "<anonymous>") + " (" + file + ":" + line + ":" + col + ")"
+                });
+                const sites = [
+                    makeSite("index.js", 1, 1, "captureStackTrace"),
+                    makeSite("index.js", 1, 1, "caller"),
+                    makeSite("index.js", 1, 1, "module")
+                ];
+                if (typeof Error.prepareStackTrace === "function") {
+                    target.stack = Error.prepareStackTrace(target, sites);
+                } else {
+                    target.stack = "Error\n" + sites.map((s) => "    at " + s.toString()).join("\n");
+                }
+            };
+        }
+
+        if (typeof Symbol === "function" && Symbol.iterator) {
+            const iterProto = {};
+            iterProto[Symbol.iterator] = function() { return this; };
+            const makeIterFn = (proto, getNext) => function() {
+                let idx = 0;
+                const self = this;
+                const it = Object.create(proto);
+                it.next = () => getNext(self, idx++);
+                return it;
+            };
+            if (typeof Array.prototype[Symbol.iterator] !== "function") {
+                const arrIterProto = Object.create(iterProto);
+                Array.prototype.values = makeIterFn(arrIterProto, (a, i) => i < a.length ? { value: a[i], done: false } : { value: undefined, done: true });
+                Array.prototype[Symbol.iterator] = Array.prototype.values;
+            }
+            if (typeof String.prototype[Symbol.iterator] !== "function") {
+                const strIterProto = Object.create(iterProto);
+                String.prototype[Symbol.iterator] = makeIterFn(strIterProto, (s, i) => i < s.length ? { value: s[i], done: false } : { value: undefined, done: true });
+            }
+            if (typeof Map === "function" && typeof Map.prototype[Symbol.iterator] !== "function") {
+                const mapIterProto = Object.create(iterProto);
+                Map.prototype.entries = function() {
+                    const items = [];
+                    this.forEach((v, k) => items.push([k, v]));
+                    return makeIterFn(mapIterProto, (a, i) => i < a.length ? { value: a[i], done: false } : { value: undefined, done: true }).call(items);
+                };
+                Map.prototype[Symbol.iterator] = Map.prototype.entries;
+            }
+            if (typeof Set === "function" && typeof Set.prototype[Symbol.iterator] !== "function") {
+                const setIterProto = Object.create(iterProto);
+                Set.prototype.values = function() {
+                    const items = [];
+                    this.forEach((v) => items.push(v));
+                    return makeIterFn(setIterProto, (a, i) => i < a.length ? { value: a[i], done: false } : { value: undefined, done: true }).call(items);
+                };
+                Set.prototype[Symbol.iterator] = Set.prototype.values;
+            }
+        }
+
+        const origStrReplace = String.prototype.replace;
+        String.prototype.replace = function replace(search, repl) {
+            const str = String(this);
+            if (!(search instanceof RegExp)) {
+                return origStrReplace.call(str, search, repl);
+            }
+            const isGlobal = Boolean(search.global);
+            if (isGlobal) search.lastIndex = 0;
+            let out = "";
+            let lastEnd = 0;
+            const isFn = typeof repl === "function";
+            while (true) {
+                const m = search.exec(str);
+                if (!m) break;
+                const idx = m.index;
+                out += str.slice(lastEnd, idx);
+                if (isFn) {
+                    const args = [];
+                    for (let i = 0; i < m.length; i++) args.push(m[i]);
+                    args.push(idx, str);
+                    out += String(repl.apply(undefined, args));
+                } else {
+                    const tpl = String(repl);
+                    let res = "";
+                    for (let i = 0; i < tpl.length; i++) {
+                        if (tpl[i] === "$" && i + 1 < tpl.length) {
+                            const nxt = tpl[i + 1];
+                            if (nxt === "$") { res += "$"; i++; continue; }
+                            if (nxt === "&") { res += m[0]; i++; continue; }
+                            if (nxt >= "1" && nxt <= "9") {
+                                const gi = Number(nxt);
+                                if (gi < m.length) { res += m[gi] ?? ""; i++; continue; }
+                            }
+                        }
+                        res += tpl[i];
+                    }
+                    out += res;
+                }
+                lastEnd = idx + m[0].length;
+                if (!isGlobal) break;
+                if (m[0].length === 0) {
+                    if (lastEnd >= str.length) break;
+                    search.lastIndex = lastEnd + 1;
+                }
+            }
+            out += str.slice(lastEnd);
+            return out;
+        };
+
+        if (typeof String.prototype.match !== "function") {
+            String.prototype.match = function match(re) {
+                const str = String(this);
+                const rx = re instanceof RegExp ? re : new RegExp(re === undefined ? "" : String(re));
+                if (!rx.global) return rx.exec(str);
+                rx.lastIndex = 0;
+                const res = [];
+                while (true) {
+                    const m = rx.exec(str);
+                    if (!m) break;
+                    res.push(m[0]);
+                    if (m[0].length === 0) {
+                        if (rx.lastIndex >= str.length) break;
+                        rx.lastIndex += 1;
+                    }
+                }
+                return res.length > 0 ? res : null;
+            };
+        }
+
+        if (typeof String.prototype.search !== "function") {
+            String.prototype.search = function search(re) {
+                const str = String(this);
+                const rx = re instanceof RegExp ? re : new RegExp(re === undefined ? "" : String(re));
+                const prev = rx.lastIndex;
+                rx.lastIndex = 0;
+                const m = rx.exec(str);
+                rx.lastIndex = prev;
+                return m ? m.index : -1;
+            };
+        }
+
+        const origStrSplit = String.prototype.split;
+        String.prototype.split = function split(sep, limit) {
+            const str = String(this);
+            if (!(sep instanceof RegExp)) {
+                return origStrSplit.call(str, sep, limit);
+            }
+            const lim = limit === undefined ? 0xffffffff : (Number(limit) >>> 0);
+            if (lim === 0) return [];
+            const flags = (sep.flags || "").includes("g") ? sep.flags : (sep.flags || "") + "g";
+            const rx = new RegExp(sep.source, flags);
+            const out = [];
+            let lastEnd = 0;
+            while (out.length < lim) {
+                const m = rx.exec(str);
+                if (!m) break;
+                if (m[0].length === 0 && m.index === lastEnd) {
+                    if (lastEnd >= str.length) break;
+                    rx.lastIndex = lastEnd + 1;
+                    continue;
+                }
+                out.push(str.slice(lastEnd, m.index));
+                for (let i = 1; i < m.length && out.length < lim; i++) {
+                    out.push(m[i]);
+                }
+                lastEnd = m.index + m[0].length;
+                if (m[0].length === 0) rx.lastIndex = lastEnd + 1;
+            }
+            if (out.length < lim) out.push(str.slice(lastEnd));
+            return out;
+        };
+
+        Function.prototype.bind = function bind(thisArg) {
+            if (typeof this !== "function") {
+                throw new TypeError("Function.prototype.bind called on non-callable");
+            }
+            const target = this;
+            const boundArgs = [];
+            for (let i = 1; i < arguments.length; i++) boundArgs.push(arguments[i]);
+            return function() {
+                const allArgs = [];
+                for (let i = 0; i < boundArgs.length; i++) allArgs.push(boundArgs[i]);
+                for (let i = 0; i < arguments.length; i++) allArgs.push(arguments[i]);
+                if (new.target) {
+                    const obj = Object.create(target.prototype || Object.prototype);
+                    const res = target.apply(obj, allArgs);
+                    return (res !== null && (typeof res === "object" || typeof res === "function")) ? res : obj;
+                }
+                return target.apply(thisArg, allArgs);
+            };
+        };
+
+        globalThis.__nodeModules.diagnostics_channel = {
+            hasSubscribers: () => false,
+            channel: (name) => ({
+                name,
+                hasSubscribers: false,
+                subscribe: () => {},
+                unsubscribe: () => false,
+                publish: () => {},
+            }),
+            subscribe: () => {},
+            unsubscribe: () => false,
+            tracingChannel: () => {
+                const mk = () => ({ hasSubscribers: false, subscribe: () => {}, unsubscribe: () => false, publish: () => {} });
+                return {
+                    start: mk(),
+                    end: mk(),
+                    asyncStart: mk(),
+                    asyncEnd: mk(),
+                    error: mk(),
+                    hasSubscribers: false,
+                    subscribe: () => {},
+                    unsubscribe: () => false,
+                    traceSync: (fn, ctx, thisArg, ...args) => fn.apply(thisArg, args),
+                    tracePromise: (fn, ctx, thisArg, ...args) => fn.apply(thisArg, args),
+                    traceCallback: (fn, pos, ctx, thisArg, ...args) => fn.apply(thisArg, args),
+                };
+            },
+        };
         "#,
     )?;
 
@@ -191,11 +432,12 @@ pub fn install_nd01_03(ctx: &mut VmContext) -> Result<(), VmError> {
         r#"
         class EventEmitter {
             constructor() {
-                this._events = Object.create(null);
+                this._events = null;
                 this._maxListeners = 10;
             }
             on(event, listener) {
                 if (typeof listener !== "function") throw new TypeError("listener must be a function");
+                if (!this._events) this._events = Object.create(null);
                 if (!this._events[event]) this._events[event] = [];
                 this._events[event].push(listener);
                 return this;
@@ -210,6 +452,7 @@ pub fn install_nd01_03(ctx: &mut VmContext) -> Result<(), VmError> {
                 return this.on(event, wrapper);
             }
             off(event, listener) {
+                if (!this._events) return this;
                 const list = this._events[event];
                 if (!list) return this;
                 this._events[event] = list.filter((fn) => fn !== listener && fn._orig !== listener);
@@ -217,25 +460,32 @@ pub fn install_nd01_03(ctx: &mut VmContext) -> Result<(), VmError> {
             }
             removeListener(event, listener) { return this.off(event, listener); }
             removeAllListeners(event) {
-                if (event === undefined) this._events = Object.create(null);
+                if (event === undefined || !this._events) this._events = Object.create(null);
                 else delete this._events[event];
                 return this;
             }
-            emit(event, ...args) {
+            emit(event) {
+                if (!this._events) return false;
                 const list = this._events[event];
                 if (!list || list.length === 0) return false;
-                for (const fn of [...list]) {
-                    fn.apply(this, args);
+                if (arguments.length === 1) {
+                    const copy0 = list.slice();
+                    for (let i = 0; i < copy0.length; i++) copy0[i].call(this);
+                    return true;
                 }
+                const args = [];
+                for (let i = 1; i < arguments.length; i++) args.push(arguments[i]);
+                const copy = list.slice();
+                for (let i = 0; i < copy.length; i++) copy[i].apply(this, args);
                 return true;
             }
             listenerCount(event) {
-                return this._events[event] ? this._events[event].length : 0;
+                return (this._events && this._events[event]) ? this._events[event].length : 0;
             }
             listeners(event) {
-                return this._events[event] ? [...this._events[event]] : [];
+                return (this._events && this._events[event]) ? [...this._events[event]] : [];
             }
-            eventNames() { return Object.keys(this._events); }
+            eventNames() { return this._events ? Object.keys(this._events) : []; }
             setMaxListeners(n) { this._maxListeners = n; return this; }
             getMaxListeners() { return this._maxListeners; }
         }

@@ -2,8 +2,11 @@ use std::fmt;
 
 use atom_value::{CellId, Value};
 
-use crate::cell::{Cell, CellData, Tracer};
+use crate::cell::{Cell, CellData, FLAG_OLD, FLAG_REMEMBERED, Tracer};
 use crate::roots::RootSet;
+
+/// Piso de células vivas para a coleta automática (amortiza o custo do mark-sweep).
+const MIN_AUTO_COLLECT_LIVE: usize = 16_384;
 
 /// Erro de alocação do heap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +42,16 @@ pub struct CollectionStats {
 pub struct Heap<P: CellData> {
     slots: Vec<Option<Cell<P>>>,
     free: Vec<u32>,
+    remembered: Vec<CellId>,
     roots: RootSet,
     stress: bool,
+    auto_collect: bool,
+    next_collect: usize,
     limit: Option<usize>,
     live: usize,
     allocations: u64,
     collections: u64,
+    minor_collections: u64,
 }
 
 impl<P: CellData> Heap<P> {
@@ -77,13 +84,114 @@ impl<P: CellData> Heap<P> {
         Self {
             slots: vec![None],
             free: Vec::new(),
+            remembered: Vec::new(),
             roots,
             stress,
+            auto_collect: true,
+            next_collect: MIN_AUTO_COLLECT_LIVE,
             limit: None,
             live: 0,
             allocations: 0,
             collections: 0,
+            minor_collections: 0,
         }
+    }
+
+    /// Barreira de escrita geracional (OPT-04): registra `holder` no remembered set
+    /// quando um objeto antigo passa a referenciar um valor jovem.
+    pub fn write_barrier(&mut self, holder: CellId, new_value: Value) {
+        let Some(target) = new_value.as_cell() else {
+            return;
+        };
+        let target_is_young = self
+            .get(target)
+            .is_some_and(|c| (c.flags() & FLAG_OLD) == 0);
+        if !target_is_young {
+            return;
+        }
+        if let Some(cell) = self.get_mut(holder) {
+            let flags = cell.flags();
+            if (flags & FLAG_OLD) != 0 && (flags & FLAG_REMEMBERED) == 0 {
+                cell.set_flags(flags | FLAG_REMEMBERED);
+                self.remembered.push(holder);
+            }
+        }
+    }
+
+    /// Coleta menor geracional (OPT-04): coleta apenas a geração jovem, promovendo
+    /// sobreviventes para `FLAG_OLD`.
+    pub fn collect_minor(&mut self) -> CollectionStats {
+        let roots = self.roots.values();
+        let mut tracer = Tracer::new();
+        for root in roots {
+            tracer.mark_value(root);
+        }
+        for &rem_id in &self.remembered {
+            if let Some(cell) = self.get(rem_id) {
+                cell.data().trace(&mut tracer);
+            }
+        }
+        let mut seen = vec![false; self.slots.len()];
+        let mut ephemerons: Vec<(CellId, Value)> = Vec::new();
+        loop {
+            while let Some(id) = tracer.pop() {
+                let index = id.get() as usize;
+                if index >= self.slots.len() || seen[index] {
+                    continue;
+                }
+                let Some(cell) = self.slots[index].as_ref() else {
+                    continue;
+                };
+                if (cell.flags() & FLAG_OLD) != 0 {
+                    seen[index] = true;
+                    continue;
+                }
+                seen[index] = true;
+                cell.data().trace(&mut tracer);
+                cell.data().trace_ephemerons(&mut ephemerons);
+            }
+            let mut progressed = false;
+            for &(key_id, val) in &ephemerons {
+                let key_idx = key_id.get() as usize;
+                if key_idx < seen.len() && seen[key_idx] {
+                    if let Some(val_id) = val.as_cell() {
+                        let val_idx = val_id.get() as usize;
+                        if val_idx < seen.len() && !seen[val_idx] {
+                            tracer.mark(val_id);
+                            progressed = true;
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        let mut live = 0;
+        let mut freed = 0;
+        for (index, slot) in self.slots.iter_mut().enumerate().skip(1) {
+            if let Some(cell) = slot {
+                let is_old = (cell.flags() & FLAG_OLD) != 0;
+                if is_old || seen[index] {
+                    cell.set_flags((cell.flags() | FLAG_OLD) & !FLAG_REMEMBERED);
+                    live += 1;
+                } else {
+                    *slot = None;
+                    freed += 1;
+                    self.free.push(index as u32);
+                }
+            }
+        }
+        self.remembered.clear();
+        self.live = live;
+        self.next_collect = self.live.saturating_mul(2).max(MIN_AUTO_COLLECT_LIVE);
+        self.minor_collections += 1;
+        CollectionStats { live, freed }
+    }
+
+    pub fn minor_collections(&self) -> u64 {
+        self.minor_collections
     }
 
     /// Conjunto de raízes compartilhado com este heap.
@@ -99,6 +207,16 @@ impl<P: CellData> Heap<P> {
     /// Retorna `true` se o modo stress está ligado.
     pub fn stress(&self) -> bool {
         self.stress
+    }
+
+    /// Liga ou desliga a coleta automática por crescimento do heap.
+    pub fn set_auto_collect(&mut self, enabled: bool) {
+        self.auto_collect = enabled;
+    }
+
+    /// Retorna `true` se a coleta automática está ligada.
+    pub fn auto_collect(&self) -> bool {
+        self.auto_collect
     }
 
     /// Define um limite de células vivas; `None` remove o limite.
@@ -117,7 +235,7 @@ impl<P: CellData> Heap<P> {
     /// acontece antes da alocação. O valor retornado só sobrevive à próxima
     /// alocação se estiver em um handle, `RootGuard` ou outro slot alcançável.
     pub fn alloc(&mut self, data: P) -> Result<Value, GcError> {
-        if self.stress {
+        if self.stress || (self.auto_collect && self.live >= self.next_collect) {
             self.collect();
         }
         if let Some(limit) = self.limit {
@@ -209,6 +327,7 @@ impl<P: CellData> Heap<P> {
             if let Some(cell) = slot {
                 if cell.marked() {
                     cell.set_marked(false);
+                    cell.set_flags((cell.flags() | FLAG_OLD) & !FLAG_REMEMBERED);
                     live += 1;
                 } else {
                     *slot = None;
@@ -217,7 +336,9 @@ impl<P: CellData> Heap<P> {
                 }
             }
         }
+        self.remembered.clear();
         self.live = live;
+        self.next_collect = self.live.saturating_mul(2).max(MIN_AUTO_COLLECT_LIVE);
         self.collections += 1;
         CollectionStats { live, freed }
     }

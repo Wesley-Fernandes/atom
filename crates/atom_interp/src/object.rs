@@ -39,7 +39,7 @@ pub(crate) fn heap_kind(rt: &Runtime, value: Value) -> Option<HeapKind> {
 
 fn resolve_backing(rt: &Runtime, value: Value) -> Value {
     if let Some(cell) = value.as_cell()
-        && let Some(&backing) = rt.builtin_props.get(&cell)
+        && let Some(backing) = rt.builtin_backing(cell)
     {
         return backing;
     }
@@ -79,7 +79,7 @@ pub(crate) fn is_hidden_key(key: &PropertyKey) -> bool {
 
 fn own_named_get(rt: &Runtime, object: Value, key: &PropertyKey) -> Option<Value> {
     if let Some(cell) = object.as_cell()
-        && let Some(&backing) = rt.builtin_props.get(&cell)
+        && let Some(backing) = rt.builtin_backing(cell)
     {
         return object_get(&rt.heap, &rt.shapes, backing, key);
     }
@@ -324,14 +324,23 @@ fn find_setter(rt: &Runtime, object: Value, key: &PropertyKey) -> Option<Value> 
 }
 
 fn clear_accessors(rt: &mut Runtime, object: Value, key: &PropertyKey) -> Result<(), RuntimeError> {
+    let target = resolve_backing(rt, object);
+    if let Some(cell) = target.as_cell()
+        && matches!(
+            rt.heap.get(cell).map(|c| c.data()),
+            Some(HeapCell::Builtin(_))
+        )
+    {
+        return Ok(());
+    }
     for prefix in *b"gs" {
         let hidden = accessor_key(prefix, key.as_utf16());
-        match heap_kind(rt, object) {
+        match heap_kind(rt, target) {
             Some(HeapKind::Object) => {
-                object_delete(&mut rt.heap, &mut rt.shapes, object, &hidden)?;
+                object_delete(&mut rt.heap, &mut rt.shapes, target, &hidden)?;
             }
             Some(HeapKind::Array) => {
-                array_delete_named(&mut rt.heap, &mut rt.shapes, object, &hidden)?;
+                array_delete_named(&mut rt.heap, &mut rt.shapes, target, &hidden)?;
             }
             _ => {}
         }

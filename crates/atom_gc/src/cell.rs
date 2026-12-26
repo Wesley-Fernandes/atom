@@ -64,6 +64,11 @@ impl Tracer {
     }
 }
 
+/// Flag de geração antiga (sobreviveu a uma coleta menor, OPT-04).
+pub const FLAG_OLD: u8 = 0x01;
+/// Flag indicando que a célula antiga já está no remembered set.
+pub const FLAG_REMEMBERED: u8 = 0x02;
+
 /// Célula do heap: cabeçalho (marca, tipo, flags) e payload tipado.
 #[derive(Debug)]
 pub struct Cell<P> {

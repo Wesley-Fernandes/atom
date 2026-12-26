@@ -13,7 +13,7 @@ pub enum ExprNode<'x, 'a> {
     NullLiteral,
     NumericLiteral(&'x NumericLiteral<'a>),
     BigIntLiteral,
-    RegExpLiteral,
+    RegExpLiteral(&'x RegExpLiteral<'a>),
     StringLiteral(&'x StringLiteral<'a>),
     TemplateLiteral(&'x TemplateLiteral<'a>),
     Identifier(&'x IdentifierReference<'a>),
@@ -68,10 +68,7 @@ macro_rules! to_node {
                 let _ = x;
                 ExprNode::BigIntLiteral
             }
-            oxc_ast::ast::$Enum::RegExpLiteral(x) => {
-                let _ = x;
-                ExprNode::RegExpLiteral
-            }
+            oxc_ast::ast::$Enum::RegExpLiteral(x) => ExprNode::RegExpLiteral(x),
             oxc_ast::ast::$Enum::StringLiteral(x) => ExprNode::StringLiteral(x),
             oxc_ast::ast::$Enum::TemplateLiteral(x) => ExprNode::TemplateLiteral(x),
             oxc_ast::ast::$Enum::Identifier(x) => ExprNode::Identifier(x),
@@ -248,8 +245,27 @@ impl<'b, 'a> Compiler<'b, 'a> {
             ExprNode::BigIntLiteral => {
                 return Err(CompileError::new("BigInt literal ainda não suportado"));
             }
-            ExprNode::RegExpLiteral => {
-                return Err(CompileError::new("literal RegExp ainda não suportado"));
+            ExprNode::RegExpLiteral(lit) => {
+                let name_idx = self.name("RegExp");
+                self.emit_at(Op::LoadName, &[name_idx]);
+                let func = self.store_acc();
+                let first = self.builder.alloc_regs(2);
+
+                let pat_units: Vec<u16> = lit.regex.pattern.text.as_str().encode_utf16().collect();
+                let pat_idx = self.builder.units_constant(&pat_units);
+                self.emit_at(Op::LoadConst, &[pat_idx]);
+                self.emit_at(Op::StoreReg, &[u32::from(first)]);
+
+                let flags_str = lit.regex.flags.to_string();
+                let flags_units: Vec<u16> = flags_str.encode_utf16().collect();
+                let flags_idx = self.builder.units_constant(&flags_units);
+                self.emit_at(Op::LoadConst, &[flags_idx]);
+                self.emit_at(Op::StoreReg, &[u32::from(first + 1)]);
+
+                let fb = u32::from(self.builder.alloc_feedback());
+                self.emit_at(Op::Construct, &[u32::from(func), u32::from(first), 2, fb]);
+                self.builder.free_regs(first, 2);
+                self.builder.free_reg(func);
             }
             ExprNode::TemplateLiteral(template) => self.compile_template(template)?,
             ExprNode::Identifier(id) => {

@@ -56,8 +56,16 @@ pub(crate) fn to_primitive_value(
         let units = rt.array_join(value)?;
         return rt.alloc_units(&units);
     }
-    if rt.is_object(value) {
+    if rt.is_object_like(value) {
         return rt.alloc_text("[object Object]");
+    }
+    if let Some(cell) = value.as_cell()
+        && matches!(
+            rt.heap.get(cell).map(|c| c.data()),
+            Some(atom_objects::HeapCell::Symbol(_) | atom_objects::HeapCell::BigInt(_))
+        )
+    {
+        return Ok(value);
     }
     Err(RuntimeError::TypeError(
         "célula desconhecida em ToPrimitive".to_string(),
@@ -134,6 +142,48 @@ pub(crate) fn to_string_value(rt: &mut Runtime, value: Value) -> Result<Value, R
         drop(guard);
         return result;
     }
+    if let Some(cell) = value.as_cell() {
+        match rt.heap.get(cell).map(|c| c.data()) {
+            Some(atom_objects::HeapCell::Symbol(sym)) => {
+                let text = if sym.description.is_undefined() {
+                    "Symbol()".to_string()
+                } else {
+                    let desc = rt.string_text(sym.description).unwrap_or_default();
+                    format!("Symbol({desc})")
+                };
+                return rt.alloc_text(&text);
+            }
+            Some(atom_objects::HeapCell::BigInt(bi)) => {
+                let text = if bi.digits.is_empty() {
+                    "0".to_string()
+                } else if bi.digits.len() == 1 {
+                    let sign = if bi.negative { "-" } else { "" };
+                    format!("{sign}{}", bi.digits[0])
+                } else {
+                    let mut n = bi.digits.clone();
+                    let mut rev = Vec::new();
+                    while !n.is_empty() {
+                        let mut rem = 0u64;
+                        for d in n.iter_mut().rev() {
+                            let cur = (rem << 32) | u64::from(*d);
+                            *d = (cur / 10) as u32;
+                            rem = cur % 10;
+                        }
+                        while n.last() == Some(&0) {
+                            n.pop();
+                        }
+                        rev.push((b'0' + rem as u8) as char);
+                    }
+                    if bi.negative {
+                        rev.push('-');
+                    }
+                    rev.into_iter().rev().collect()
+                };
+                return rt.alloc_text(&text);
+            }
+            _ => {}
+        }
+    }
     Err(RuntimeError::TypeError(
         "valor não pode ser convertido para string".to_string(),
     ))
@@ -166,6 +216,16 @@ pub(crate) fn typeof_value(rt: &mut Runtime, value: Value) -> Result<Value, Runt
         "function"
     } else if rt.is_object_like(value) {
         "object"
+    } else if let Some(cell) = value.as_cell() {
+        match rt.heap.get(cell).map(|c| c.data()) {
+            Some(atom_objects::HeapCell::Symbol(_)) => "symbol",
+            Some(atom_objects::HeapCell::BigInt(_)) => "bigint",
+            _ => {
+                return Err(RuntimeError::TypeError(
+                    "valor sem tipo JavaScript válido".to_string(),
+                ));
+            }
+        }
     } else {
         return Err(RuntimeError::TypeError(
             "valor sem tipo JavaScript válido".to_string(),

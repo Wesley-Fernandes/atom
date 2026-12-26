@@ -35,9 +35,9 @@ pub(crate) fn make_iter_result(
     value: Value,
     done: bool,
 ) -> Result<Value, RuntimeError> {
+    let value_guard = rt.roots.pin(value);
     let object = alloc_object_value(rt)?;
     let guard = rt.roots.pin(object);
-    let value_guard = rt.roots.pin(value);
     define_own_data(
         rt,
         object,
@@ -50,8 +50,8 @@ pub(crate) fn make_iter_result(
         &atom_objects::PropertyKey::from_utf8("done"),
         Value::from_bool(done),
     )?;
-    drop(value_guard);
     drop(guard);
+    drop(value_guard);
     Ok(object)
 }
 

@@ -2,12 +2,41 @@ use atom_vm::{VmContext, VmError};
 
 /// Instala ND-06 (`path`, `url`, `querystring`, `string_decoder`, `assert`) e ND-09 (`TextEncoder`, `TextDecoder`, `Blob`, `structuredClone`).
 pub fn install_nd06_09(ctx: &mut VmContext) -> Result<(), VmError> {
+    ctx.register_global_fn("__atom_path_extname", 2, |host, _this, args| {
+        let v = args.first().copied().unwrap_or(atom_vm::Value::UNDEFINED);
+        let is_win = args.get(1).map(|x| host.to_boolean(*x)).unwrap_or(false);
+        let units = if let Some(u) = host.string_units(v) {
+            u
+        } else {
+            let s = host.to_string(v)?;
+            host.string_units(s).unwrap_or_default()
+        };
+        let mut start = 0usize;
+        let mut dot: isize = -1;
+        for (i, &u) in units.iter().enumerate() {
+            if u == 47 || (is_win && u == 92) {
+                start = i + 1;
+                dot = -1;
+            } else if u == 46 {
+                dot = i as isize;
+            }
+        }
+        if dot > start as isize {
+            host.intern_utf16(&units[dot as usize..])
+        } else {
+            host.intern_utf16(&[])
+        }
+    })?;
     ctx.eval_script(
         r##"
         function __makePath(isWin) {
             const sep = isWin ? "\\" : "/";
             const alt = isWin ? "/" : "\\";
-            function normSlashes(p) { return isWin ? String(p).replaceAll("/", "\\") : String(p); }
+            function normSlashes(p) {
+                const s = typeof p === "string" ? p : String(p);
+                if (!isWin) return s;
+                return s.indexOf("/") >= 0 ? s.replaceAll("/", "\\") : s;
+            }
             function isAbsolute(p) {
                 const s = String(p);
                 if (isWin) return (s.length >= 2 && s[1] === ":") || s.startsWith("\\") || s.startsWith("/");
@@ -58,9 +87,7 @@ pub fn install_nd06_09(ctx: &mut VmContext) -> Result<(), VmError> {
                 return b;
             }
             function extname(p) {
-                const b = basename(p);
-                const idx = b.lastIndexOf(".");
-                return idx > 0 ? b.slice(idx) : "";
+                return __atom_path_extname(p, isWin);
             }
             return {
                 sep,

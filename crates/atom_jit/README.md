@@ -6,7 +6,7 @@ Compilação JIT do ATOM com Cranelift: baseline com stack maps (OPT-05), on-sta
 
 ## API
 
-Ainda sem API pública; será definida na OPT-05.
+`JitCompiler` (`compile_baseline`, `execute`, `analyze_speculation`, `run_inline_and_escape_pass`), `CompiledJitFunction`, `ExecutableCode` (W^X), `StackMap`, `DeoptMetadata`, `OsrEntry`, `JitExecOutcome`.
 
 ## Invariantes
 

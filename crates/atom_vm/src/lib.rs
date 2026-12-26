@@ -4,6 +4,8 @@
 //! nativas, compilar/executar scripts, expressões e módulos, drenar microtasks
 //! e manipular valores e erros JavaScript sem expor o interior do interpretador.
 
+pub mod fuzz;
+
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
@@ -53,6 +55,89 @@ impl From<HostError> for VmError {
 /// Contexto de execução isolado do motor ATOM (um heap por contexto).
 pub struct VmContext {
     interp: Interpreter,
+    stdlib_installed: bool,
+}
+
+/// Snapshot serializável de estado inicial do heap/globais para startup rápido (OPT-11).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeapSnapshot {
+    pub globals: Vec<(String, f64)>,
+    pub string_globals: Vec<(String, String)>,
+}
+
+impl HeapSnapshot {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ATMS");
+        out.extend_from_slice(&(self.globals.len() as u32).to_le_bytes());
+        for (k, v) in &self.globals {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.string_globals.len() as u32).to_le_bytes());
+        for (k, v) in &self.string_globals {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, VmError> {
+        if bytes.len() < 8 || &bytes[0..4] != b"ATMS" {
+            return Err(VmError::Runtime("Snapshot inválido".to_string()));
+        }
+        let mut pos = 4usize;
+        let read_u32 = |pos: &mut usize| -> Result<u32, VmError> {
+            if *pos + 4 > bytes.len() {
+                return Err(VmError::Runtime("Snapshot truncado".to_string()));
+            }
+            let v = u32::from_le_bytes([
+                bytes[*pos],
+                bytes[*pos + 1],
+                bytes[*pos + 2],
+                bytes[*pos + 3],
+            ]);
+            *pos += 4;
+            Ok(v)
+        };
+        let n_num = read_u32(&mut pos)? as usize;
+        let mut globals = Vec::with_capacity(n_num);
+        for _ in 0..n_num {
+            let klen = read_u32(&mut pos)? as usize;
+            if pos + klen + 8 > bytes.len() {
+                return Err(VmError::Runtime("Snapshot truncado".to_string()));
+            }
+            let k = String::from_utf8_lossy(&bytes[pos..pos + klen]).into_owned();
+            pos += klen;
+            let val = f64::from_le_bytes(bytes[pos..pos + 8].try_into().expect("8 bytes"));
+            pos += 8;
+            globals.push((k, val));
+        }
+        let n_str = read_u32(&mut pos)? as usize;
+        let mut string_globals = Vec::with_capacity(n_str);
+        for _ in 0..n_str {
+            let klen = read_u32(&mut pos)? as usize;
+            if pos + klen + 4 > bytes.len() {
+                return Err(VmError::Runtime("Snapshot truncado".to_string()));
+            }
+            let k = String::from_utf8_lossy(&bytes[pos..pos + klen]).into_owned();
+            pos += klen;
+            let vlen = read_u32(&mut pos)? as usize;
+            if pos + vlen > bytes.len() {
+                return Err(VmError::Runtime("Snapshot truncado".to_string()));
+            }
+            let v = String::from_utf8_lossy(&bytes[pos..pos + vlen]).into_owned();
+            pos += vlen;
+            string_globals.push((k, v));
+        }
+        Ok(Self {
+            globals,
+            string_globals,
+        })
+    }
 }
 
 impl VmContext {
@@ -60,7 +145,39 @@ impl VmContext {
     pub fn new() -> Result<Self, VmError> {
         let mut interp = Interpreter::new();
         atom_builtins::install(&mut interp)?;
-        Ok(Self { interp })
+        Ok(Self {
+            interp,
+            stdlib_installed: true,
+        })
+    }
+
+    /// Cria um contexto mínimo sem instalar a biblioteca padrão completa (startup sob demanda, OPT-11).
+    pub fn new_minimal() -> Self {
+        Self {
+            interp: Interpreter::new(),
+            stdlib_installed: false,
+        }
+    }
+
+    /// Instala os intrínsecos da biblioteca padrão sob demanda, se ainda não instalados.
+    pub fn ensure_stdlib(&mut self) -> Result<(), VmError> {
+        if !self.stdlib_installed {
+            atom_builtins::install(&mut self.interp)?;
+            self.stdlib_installed = true;
+        }
+        Ok(())
+    }
+
+    /// Restaura um [`HeapSnapshot`] no contexto atual (OPT-11).
+    pub fn restore_snapshot(&mut self, snap: &HeapSnapshot) -> Result<(), VmError> {
+        for (k, v) in &snap.globals {
+            self.set_global(k, Value::from_f64(*v))?;
+        }
+        for (k, v) in &snap.string_globals {
+            let s = self.interp.intern_utf8(v)?;
+            self.set_global(k, s)?;
+        }
+        Ok(())
     }
 
     /// Acesso à trait [`BuiltinHost`] para manipulação de objetos e valores.
@@ -278,5 +395,41 @@ mod tests {
             .eval_script("throw new TypeError('falha');")
             .unwrap_err();
         assert!(matches!(err, VmError::Runtime(msg) if msg.contains("TypeError")));
+    }
+
+    #[test]
+    fn opt11_lazy_builtins_and_heap_snapshot() {
+        let mut ctx = VmContext::new_minimal();
+        assert_eq!(
+            ctx.eval_expression("10 + 32").unwrap().as_f64().unwrap(),
+            42.0
+        );
+
+        let snap = super::HeapSnapshot {
+            globals: vec![("bootVersion".to_string(), 26.0)],
+            string_globals: vec![("bootMode".to_string(), "fast".to_string())],
+        };
+        let bytes = snap.to_bytes();
+        let decoded = super::HeapSnapshot::from_bytes(&bytes).unwrap();
+        ctx.restore_snapshot(&decoded).unwrap();
+        assert_eq!(
+            ctx.get_global("bootVersion").unwrap().as_f64().unwrap(),
+            26.0
+        );
+
+        ctx.ensure_stdlib().unwrap();
+        assert_eq!(
+            ctx.eval_expression("Math.imul(6, 7)")
+                .unwrap()
+                .as_f64()
+                .unwrap(),
+            42.0
+        );
+    }
+
+    #[test]
+    fn rel01_deterministic_compiler_and_interp_fuzzing() {
+        let count = super::fuzz::fuzz_compiler_and_interp(40, 0xCAFE_BABE_1234_5678);
+        assert_eq!(count, 40);
     }
 }

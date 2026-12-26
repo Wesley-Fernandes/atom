@@ -2,6 +2,107 @@ use atom_vm::{VmContext, VmError};
 
 /// Instala ND-04 (`Buffer`) e ND-05 (`stream` + Web Streams).
 pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
+    ctx.register_global_fn("__atom_utf8_byte_length", 1, |host, _this, args| {
+        let v = args.first().copied().unwrap_or(atom_vm::Value::UNDEFINED);
+        let units = if let Some(u) = host.string_units(v) {
+            u
+        } else {
+            let s = host.to_string(v)?;
+            host.string_units(s).unwrap_or_default()
+        };
+        let mut len = 0usize;
+        let mut i = 0usize;
+        while i < units.len() {
+            let u = units[i];
+            if u < 0x80 {
+                len += 1;
+            } else if u < 0x800 {
+                len += 2;
+            } else if (0xD800..=0xDBFF).contains(&u)
+                && i + 1 < units.len()
+                && (0xDC00..=0xDFFF).contains(&units[i + 1])
+            {
+                len += 4;
+                i += 1;
+            } else {
+                len += 3;
+            }
+            i += 1;
+        }
+        Ok(atom_vm::Value::from_f64(len as f64))
+    })?;
+    ctx.register_global_fn("__atom_utf8_encode_bytes", 1, |host, _this, args| {
+        let v = args.first().copied().unwrap_or(atom_vm::Value::UNDEFINED);
+        let units = if let Some(u) = host.string_units(v) {
+            u
+        } else {
+            let s = host.to_string(v)?;
+            host.string_units(s).unwrap_or_default()
+        };
+        let mut bytes: Vec<u8> = Vec::with_capacity(units.len());
+        let mut i = 0usize;
+        while i < units.len() {
+            let u = units[i];
+            if u < 0x80 {
+                bytes.push(u as u8);
+            } else if u < 0x800 {
+                bytes.push((0xc0 | (u >> 6)) as u8);
+                bytes.push((0x80 | (u & 0x3f)) as u8);
+            } else if (0xD800..=0xDBFF).contains(&u)
+                && i + 1 < units.len()
+                && (0xDC00..=0xDFFF).contains(&units[i + 1])
+            {
+                let lo = units[i + 1];
+                let cp = 0x1_0000u32
+                    + ((u32::from(u - 0xD800)) << 10)
+                    + u32::from(lo - 0xDC00);
+                bytes.push((0xf0 | (cp >> 18)) as u8);
+                bytes.push((0x80 | ((cp >> 12) & 0x3f)) as u8);
+                bytes.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+                bytes.push((0x80 | (cp & 0x3f)) as u8);
+                i += 1;
+            } else {
+                let cp = if (0xD800..=0xDFFF).contains(&u) {
+                    0xFFFDu32
+                } else {
+                    u32::from(u)
+                };
+                bytes.push((0xe0 | (cp >> 12)) as u8);
+                bytes.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+                bytes.push((0x80 | (cp & 0x3f)) as u8);
+            }
+            i += 1;
+        }
+        let arr = host.alloc_array(bytes.len())?;
+        let guard = host.roots().pin(arr);
+        for (idx, &b) in bytes.iter().enumerate() {
+            atom_objects::array_set(
+                host.heap_mut(),
+                arr,
+                idx as u32,
+                atom_vm::Value::from_i32(i32::from(b)),
+            )
+            .map_err(atom_vm::HostError::from)?;
+        }
+        drop(guard);
+        Ok(arr)
+    })?;
+    ctx.register_global_fn("__atom_utf8_decode_bytes", 1, |host, _this, args| {
+        let v = args.first().copied().unwrap_or(atom_vm::Value::UNDEFINED);
+        let mut bytes: Vec<u8> = Vec::new();
+        if let Some(len) = atom_objects::array_length(host.heap(), v) {
+            bytes.reserve(len as usize);
+            for idx in 0..len {
+                let b = atom_objects::array_get(host.heap(), v, idx)
+                    .and_then(|x| x.as_f64().ok())
+                    .map(|n| n as i64 as u8)
+                    .unwrap_or(0);
+                bytes.push(b);
+            }
+        }
+        let units: Vec<u16> = String::from_utf8_lossy(&bytes).encode_utf16().collect();
+        host.intern_utf16(&units)
+    })?;
     ctx.eval_script(
         r#"
         function __hexEncode(bytes) {
@@ -12,9 +113,14 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
             return out;
         }
         function __hexDecode(str) {
-            const out = [];
-            for (let i = 0; i + 1 < str.length; i += 2) {
-                out.push(parseInt(str.slice(i, i + 2), 16) || 0);
+            const n = str.length >> 1;
+            const out = new Array(n);
+            for (let i = 0; i < n; i++) {
+                const hi = str.charCodeAt(i * 2);
+                const lo = str.charCodeAt(i * 2 + 1);
+                const h = hi <= 57 ? hi - 48 : (hi | 32) - 87;
+                const l = lo <= 57 ? lo - 48 : (lo | 32) - 87;
+                out[i] = ((h << 4) | l) & 0xff;
             }
             return out;
         }
@@ -47,46 +153,77 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
             return out;
         }
         function __utf8Encode(str) {
-            const bytes = [];
+            const bytes = new Array(str.length);
+            let n = 0;
             for (let i = 0; i < str.length; i++) {
                 let cp = str.charCodeAt(i);
                 if (cp < 0x80) {
-                    bytes.push(cp);
+                    bytes[n++] = cp;
                 } else if (cp < 0x800) {
-                    bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+                    bytes[n++] = 0xc0 | (cp >> 6);
+                    bytes[n++] = 0x80 | (cp & 0x3f);
                 } else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
                     const lo = str.charCodeAt(++i);
                     cp = 0x10000 + (((cp - 0xd800) << 10) | (lo - 0xdc00));
-                    bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+                    bytes[n++] = 0xf0 | (cp >> 18);
+                    bytes[n++] = 0x80 | ((cp >> 12) & 0x3f);
+                    bytes[n++] = 0x80 | ((cp >> 6) & 0x3f);
+                    bytes[n++] = 0x80 | (cp & 0x3f);
                 } else {
-                    bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+                    bytes[n++] = 0xe0 | (cp >> 12);
+                    bytes[n++] = 0x80 | ((cp >> 6) & 0x3f);
+                    bytes[n++] = 0x80 | (cp & 0x3f);
                 }
             }
+            bytes.length = n;
             return bytes;
         }
         function __utf8Decode(bytes) {
+            if (bytes.length === 0) return "";
+            let ascii = true;
+            for (let i = 0; i < bytes.length; i++) {
+                if (bytes[i] > 127) { ascii = false; break; }
+            }
+            if (ascii && bytes.length <= 4096) return String.fromCharCode.apply(null, bytes);
             let out = "";
+            let chunk = [];
+            let cn = 0;
             for (let i = 0; i < bytes.length;) {
                 const b0 = bytes[i++];
-                if (b0 < 0x80) { out += String.fromCharCode(b0); }
+                if (b0 < 0x80) { chunk[cn++] = b0; }
                 else if (b0 < 0xe0) {
                     const b1 = bytes[i++] & 0x3f;
-                    out += String.fromCharCode(((b0 & 0x1f) << 6) | b1);
+                    chunk[cn++] = ((b0 & 0x1f) << 6) | b1;
                 } else if (b0 < 0xf0) {
                     const b1 = bytes[i++] & 0x3f, b2 = bytes[i++] & 0x3f;
-                    out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
+                    chunk[cn++] = ((b0 & 0x0f) << 12) | (b1 << 6) | b2;
                 } else {
                     const b1 = bytes[i++] & 0x3f, b2 = bytes[i++] & 0x3f, b3 = bytes[i++] & 0x3f;
                     const cp = (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3) - 0x10000;
-                    out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+                    chunk[cn++] = 0xd800 + (cp >> 10);
+                    chunk[cn++] = 0xdc00 + (cp & 0x3ff);
+                }
+                if (cn >= 2048) {
+                    out += String.fromCharCode.apply(null, chunk);
+                    chunk = [];
+                    cn = 0;
                 }
             }
+            if (cn > 0) out += String.fromCharCode.apply(null, chunk);
             return out;
         }
 
         class Buffer {
-            constructor(arr) {
-                this._bytes = Array.isArray(arr) ? arr.map((b) => b & 0xff) : [];
+            constructor(arr, trusted) {
+                if (trusted === true && Array.isArray(arr)) {
+                    this._bytes = arr;
+                } else if (Array.isArray(arr)) {
+                    const bytes = new Array(arr.length);
+                    for (let i = 0; i < arr.length; i++) bytes[i] = arr[i] & 0xff;
+                    this._bytes = bytes;
+                } else {
+                    this._bytes = [];
+                }
                 this.length = this._bytes.length;
                 for (let i = 0; i < this._bytes.length; i++) this[i] = this._bytes[i];
             }
@@ -96,24 +233,24 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                 const f = typeof fill === "number" ? (fill & 0xff) : 0;
                 const arr = new Array(n);
                 for (let i = 0; i < n; i++) arr[i] = f;
-                return new Buffer(arr);
+                return new Buffer(arr, true);
             }
             static allocUnsafe(size) { return Buffer.alloc(size, 0); }
             static from(value, encoding) {
-                if (value instanceof Buffer) return new Buffer([...value._bytes]);
+                if (value instanceof Buffer) return new Buffer([...value._bytes], true);
                 if (Array.isArray(value)) return new Buffer(value);
                 if (typeof value === "string") {
                     const enc = (encoding || "utf8").toLowerCase();
-                    if (enc === "hex") return new Buffer(__hexDecode(value));
-                    if (enc === "base64") return new Buffer(__b64Decode(value));
+                    if (enc === "hex") return new Buffer(__hexDecode(value), true);
+                    if (enc === "base64") return new Buffer(__b64Decode(value), true);
                     if (enc === "latin1" || enc === "binary") {
-                        const a = [];
-                        for (let i = 0; i < value.length; i++) a.push(value.charCodeAt(i) & 0xff);
-                        return new Buffer(a);
+                        const a = new Array(value.length);
+                        for (let i = 0; i < value.length; i++) a[i] = value.charCodeAt(i) & 0xff;
+                        return new Buffer(a, true);
                     }
-                    return new Buffer(__utf8Encode(value));
+                    return new Buffer(__atom_utf8_encode_bytes(value), true);
                 }
-                return new Buffer([]);
+                return new Buffer([], true);
             }
             static concat(list, totalLength) {
                 const out = [];
@@ -121,19 +258,40 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                     const bytes = b instanceof Buffer ? b._bytes : [];
                     for (let i = 0; i < bytes.length; i++) out.push(bytes[i]);
                 }
-                if (typeof totalLength === "number") return new Buffer(out.slice(0, totalLength));
-                return new Buffer(out);
+                if (typeof totalLength === "number") return new Buffer(out.slice(0, totalLength), true);
+                return new Buffer(out, true);
             }
             static byteLength(str, encoding) {
-                return Buffer.from(String(str), encoding).length;
+                if (typeof str === "string") {
+                    const enc = (encoding || "utf8").toLowerCase();
+                    if (enc === "utf8" || enc === "utf-8") return __atom_utf8_byte_length(str);
+                    if (enc === "latin1" || enc === "binary" || enc === "ascii") return str.length;
+                    if (enc === "hex") return str.length >> 1;
+                    if (enc === "base64") {
+                        let pad = 0;
+                        if (str.length > 0 && str[str.length - 1] === "=") pad++;
+                        if (str.length > 1 && str[str.length - 2] === "=") pad++;
+                        return Math.floor((str.length * 3) / 4) - pad;
+                    }
+                    return __atom_utf8_byte_length(str);
+                }
+                if (str && typeof str.length === "number") return str.length;
+                return __atom_utf8_byte_length(String(str));
             }
             toString(encoding, start, end) {
-                const slice = this._bytes.slice(start || 0, end === undefined ? this.length : end);
-                const enc = (encoding || "utf8").toLowerCase();
+                const from = start === undefined ? 0 : start;
+                const to = end === undefined ? this.length : end;
+                const slice = (from === 0 && to === this.length) ? this._bytes : this._bytes.slice(from, to);
+                let enc = encoding === undefined || encoding === null ? "utf8" : (typeof encoding === "string" ? encoding : String(encoding));
+                if (enc !== "utf8" && enc !== "UTF-8" && enc !== "utf-8") enc = enc.toLowerCase();
                 if (enc === "hex") return __hexEncode(slice);
                 if (enc === "base64") return __b64Encode(slice);
-                if (enc === "latin1" || enc === "binary") return slice.map((b) => String.fromCharCode(b)).join("");
-                return __utf8Decode(slice);
+                if (enc === "latin1" || enc === "binary") {
+                    const chunk = new Array(slice.length);
+                    for (let i = 0; i < slice.length; i++) chunk[i] = slice[i] & 0xff;
+                    return String.fromCharCode.apply(null, chunk);
+                }
+                return __atom_utf8_decode_bytes(slice);
             }
             slice(start, end) { return new Buffer(this._bytes.slice(start, end)); }
             subarray(start, end) { return this.slice(start, end); }
@@ -270,7 +428,14 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
             cur.on("error", (e) => cb(e));
             return cur;
         }
-        globalThis.__nodeModules.stream = { Stream, Readable, Writable, Duplex: Transform, Transform, PassThrough, pipeline };
+        Stream.Stream = Stream;
+        Stream.Readable = Readable;
+        Stream.Writable = Writable;
+        Stream.Duplex = Transform;
+        Stream.Transform = Transform;
+        Stream.PassThrough = PassThrough;
+        Stream.pipeline = pipeline;
+        globalThis.__nodeModules.stream = Stream;
 
         class ReadableStream {
             constructor(source) {

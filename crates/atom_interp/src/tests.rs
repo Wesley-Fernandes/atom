@@ -396,3 +396,36 @@ fn frame_slots_keep_heap_values_alive_until_popped() {
     assert_eq!(stats.freed, 1);
     assert!(!heap.is_alive(id));
 }
+
+#[test]
+fn opt01_opt02_opt03_profiler_ic_and_int32_fast_path() {
+    let fn_info = atom_compiler::compile_expression(
+        "(function sum(n) { let s = 0; for (let i = 0; i < n; i++) { s = s + i; } return s; })(100)",
+    )
+    .unwrap();
+    let mut interp = Interpreter::new();
+    interp.profiler_mut().enabled = true;
+    let val = interp.run(fn_info).unwrap();
+    assert_eq!(val.as_f64().unwrap(), 4950.0);
+
+    let hot = interp.profiler().hot_functions(5);
+    assert!(!hot.is_empty());
+    assert!(
+        interp
+            .profiler()
+            .format_report(5)
+            .contains("Hot functions report:")
+    );
+
+    // OPT-02: PropertyIc e CallIc
+    let mut ic = crate::PropertyIc::Uninitialized;
+    let mut shapes = atom_objects::ShapeTable::new();
+    let s1 = atom_objects::ShapeId::ROOT;
+    let (s2, _, _) = shapes
+        .insert_key(s1, &atom_objects::PropertyKey::from_utf8("x"))
+        .unwrap();
+    ic.update(s1, 3);
+    assert_eq!(ic.lookup(s1), Some(3));
+    ic.update(s2, 5);
+    assert_eq!(ic.lookup(s2), Some(5));
+}

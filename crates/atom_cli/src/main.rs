@@ -1,7 +1,9 @@
 //! Binário `atom`: CLI completa (RT-06, RT-08, RT-09, RT-10).
 //!
 //! Suporta `atom <arquivo>`, `atom -e <código>`, `atom -p <código>`,
-//! `atom watch [--hot] <entrada>` e REPL interativo.
+//! `atom init`, `atom i <pkg>`, `atom rm <pkg>`, `atom watch [--hot] <entrada>` e REPL interativo.
+
+mod pkg;
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -14,13 +16,26 @@ use atom_runtime::watch::{ChildSupervisor, WatchState, hot_reload_module};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliAction {
     Repl,
+    Init,
+    Install {
+        packages: Vec<String>,
+    },
+    Remove {
+        packages: Vec<String>,
+    },
+    RunScript {
+        script: Option<String>,
+        args: Vec<String>,
+    },
     Eval {
         code: String,
         print: bool,
+        bench: bool,
     },
     Run {
         entry: String,
         env_files: Vec<PathBuf>,
+        bench: bool,
     },
     Watch {
         entry: String,
@@ -31,11 +46,14 @@ enum CliAction {
 
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut env_files = Vec::new();
+    let mut bench = false;
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if let Some(path) = arg.strip_prefix("--env-file=") {
+        if arg == "--bench" {
+            bench = true;
+        } else if let Some(path) = arg.strip_prefix("--env-file=") {
             env_files.push(PathBuf::from(path));
         } else if arg == "--env-file" {
             i += 1;
@@ -52,13 +70,40 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     match rest[0].as_str() {
+        "init" => Ok(CliAction::Init),
+        "i" | "install" | "add" => Ok(CliAction::Install {
+            packages: rest[1..].to_vec(),
+        }),
+        "rm" | "remove" | "uninstall" => Ok(CliAction::Remove {
+            packages: rest[1..].to_vec(),
+        }),
+        "run" => Ok(CliAction::RunScript {
+            script: rest.get(1).cloned(),
+            args: if rest.len() > 2 {
+                rest[2..].to_vec()
+            } else {
+                Vec::new()
+            },
+        }),
+        "start" | "dev" | "test" => Ok(CliAction::RunScript {
+            script: Some(rest[0].clone()),
+            args: rest[1..].to_vec(),
+        }),
         "-e" | "--eval" => {
             let code = rest.get(1).ok_or("Falta código após -e/--eval")?.clone();
-            Ok(CliAction::Eval { code, print: false })
+            Ok(CliAction::Eval {
+                code,
+                print: false,
+                bench,
+            })
         }
         "-p" | "--print" => {
             let code = rest.get(1).ok_or("Falta código após -p/--print")?.clone();
-            Ok(CliAction::Eval { code, print: true })
+            Ok(CliAction::Eval {
+                code,
+                print: true,
+                bench,
+            })
         }
         "watch" => {
             let mut hot = false;
@@ -80,7 +125,19 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         entry => Ok(CliAction::Run {
             entry: entry.to_string(),
             env_files,
+            bench,
         }),
+    }
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let us = elapsed.as_micros();
+    if us < 1_000 {
+        format!("{us}us")
+    } else if us < 1_000_000 {
+        format!("{:.2}ms", elapsed.as_secs_f64() * 1_000.0)
+    } else {
+        format!("{:.3}s", elapsed.as_secs_f64())
     }
 }
 
@@ -146,6 +203,10 @@ fn run_watch(entry: &str, hot: bool, env_files: Vec<PathBuf>) -> i32 {
                 return 1;
             }
         };
+        if let Err(e) = atom_node::install_node_compat(&mut rt.ctx) {
+            eprintln!("atom: {e}");
+            return 1;
+        }
         let mut current = match resolve_module_path(entry, &cwd) {
             Ok(p) => p,
             Err(e) => {
@@ -157,18 +218,30 @@ fn run_watch(entry: &str, hot: bool, env_files: Vec<PathBuf>) -> i32 {
             eprintln!("Uncaught {e}");
         }
         watch.track_files(&rt.loader.loaded_files);
+        let mut last_poll = std::time::Instant::now();
         loop {
-            std::thread::sleep(watch.debounce);
-            if watch.poll_changes(&current) {
-                if let Ok(next_entry) = resolve_module_path(entry, &cwd) {
-                    current = next_entry;
+            let _ = rt.ctx.eval_script(
+                "if (typeof globalThis.__atom_poll_servers === 'function') globalThis.__atom_poll_servers();",
+            );
+            atom_runtime::timers::flush_js_queues(&mut rt.event_loop);
+            let _ = rt.event_loop.drain_next_ticks_and_microtasks(&mut rt.ctx);
+            std::thread::sleep(Duration::from_millis(1));
+            if last_poll.elapsed() >= watch.debounce {
+                last_poll = std::time::Instant::now();
+                if watch.poll_changes(&current) {
+                    if let Ok(next_entry) = resolve_module_path(entry, &cwd) {
+                        current = next_entry;
+                    }
+                    let _ = rt.ctx.eval_script(
+                        "if (typeof globalThis.__atom_close_all_servers === 'function') globalThis.__atom_close_all_servers();",
+                    );
+                    if let Err(e) =
+                        hot_reload_module(&mut rt.ctx, &mut rt.loader, &mut rt.event_loop, &current)
+                    {
+                        eprintln!("Uncaught {e}");
+                    }
+                    watch.track_files(&rt.loader.loaded_files);
                 }
-                if let Err(e) =
-                    hot_reload_module(&mut rt.ctx, &mut rt.loader, &mut rt.event_loop, &current)
-                {
-                    eprintln!("Uncaught {e}");
-                }
-                watch.track_files(&rt.loader.loaded_files);
             }
         }
     } else {
@@ -207,10 +280,45 @@ fn main() {
     match action {
         CliAction::Repl => {
             let mut rt = AtomRuntime::new(cache_dir).expect("runtime");
+            atom_node::install_node_compat(&mut rt.ctx).expect("node_compat");
             std::process::exit(run_repl(&mut rt));
         }
-        CliAction::Eval { code, print } => {
+        CliAction::Init => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if let Err(err) = pkg::cmd_init(&cwd) {
+                eprintln!("atom init: {err}");
+                std::process::exit(1);
+            }
+        }
+        CliAction::Install { packages } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if let Err(err) = pkg::cmd_install(&cwd, &packages) {
+                eprintln!("atom install: {err}");
+                std::process::exit(1);
+            }
+        }
+        CliAction::Remove { packages } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if let Err(err) = pkg::cmd_remove(&cwd, &packages) {
+                eprintln!("atom remove: {err}");
+                std::process::exit(1);
+            }
+        }
+        CliAction::RunScript { script, args } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            match pkg::cmd_run_script(&cwd, script.as_deref(), &args) {
+                Ok(code) if code != 0 => std::process::exit(code),
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("atom run: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        CliAction::Eval { code, print, bench } => {
+            let started = std::time::Instant::now();
             let mut rt = AtomRuntime::new(cache_dir).expect("runtime");
+            atom_node::install_node_compat(&mut rt.ctx).expect("node_compat");
             match rt.eval_code(&code, print) {
                 Ok(Some(out)) => println!("{out}"),
                 Ok(None) => {}
@@ -219,14 +327,32 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+            if bench {
+                eprintln!(
+                    "[atom bench] eval concluido em {}",
+                    format_elapsed(started.elapsed())
+                );
+            }
         }
-        CliAction::Run { entry, env_files } => {
+        CliAction::Run {
+            entry,
+            env_files,
+            bench,
+        } => {
+            let started = std::time::Instant::now();
             load_env_files(&env_files);
             let mut rt = AtomRuntime::new(cache_dir).expect("runtime");
+            atom_node::install_node_compat(&mut rt.ctx).expect("node_compat");
             let cwd = Path::new(".");
             if let Err(err) = rt.run_entry(&entry, cwd) {
                 eprintln!("Uncaught {err}");
                 std::process::exit(1);
+            }
+            if bench {
+                eprintln!(
+                    "[atom bench] {entry} concluido em {}",
+                    format_elapsed(started.elapsed())
+                );
             }
         }
         CliAction::Watch {
@@ -251,14 +377,16 @@ mod tests {
             parse_args(&["-e".into(), "1+1".into()]).unwrap(),
             CliAction::Eval {
                 code: "1+1".into(),
-                print: false
+                print: false,
+                bench: false
             }
         );
         assert_eq!(
             parse_args(&["-p".into(), "2+2".into()]).unwrap(),
             CliAction::Eval {
                 code: "2+2".into(),
-                print: true
+                print: true,
+                bench: false
             }
         );
         // Subcomando watch tem prioridade sobre arquivo watch, mas ./watch roda arquivo
@@ -274,8 +402,94 @@ mod tests {
             parse_args(&["./watch".into()]).unwrap(),
             CliAction::Run {
                 entry: "./watch".into(),
-                env_files: vec![]
+                env_files: vec![],
+                bench: false
             }
         );
+        assert_eq!(
+            parse_args(&["--bench".into(), "teste.ts".into()]).unwrap(),
+            CliAction::Run {
+                entry: "teste.ts".into(),
+                env_files: vec![],
+                bench: true
+            }
+        );
+        assert_eq!(parse_args(&["init".into()]).unwrap(), CliAction::Init);
+        assert_eq!(
+            parse_args(&["i".into(), "express".into()]).unwrap(),
+            CliAction::Install {
+                packages: vec!["express".into()]
+            }
+        );
+        assert_eq!(
+            parse_args(&["rm".into(), "express".into()]).unwrap(),
+            CliAction::Remove {
+                packages: vec!["express".into()]
+            }
+        );
+        assert_eq!(
+            parse_args(&["run".into(), "dev".into()]).unwrap(),
+            CliAction::RunScript {
+                script: Some("dev".into()),
+                args: vec![]
+            }
+        );
+        assert_eq!(
+            parse_args(&["start".into()]).unwrap(),
+            CliAction::RunScript {
+                script: Some("start".into()),
+                args: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn cli_init_creates_project_files() {
+        let dir = std::env::temp_dir().join("atom_cli_init_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        super::pkg::cmd_init(&dir).unwrap();
+        assert!(dir.join("package.json").is_file());
+        assert!(dir.join("index.ts").is_file());
+        assert!(dir.join(".gitignore").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_esm_imports_cjs_package_with_nested_require() {
+        let dir = std::env::temp_dir().join("atom_cli_esm_cjs_require_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("node_modules/express/lib")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("node_modules/express/package.json"),
+            r#"{"name":"express","main":"index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/express/index.js"),
+            "module.exports = require('./lib/express');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("node_modules/express/lib/express.js"),
+            "const http = require('node:http');\nmodule.exports = function() { return typeof http.createServer; };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/index.ts"),
+            "import express from \"express\";\nglobalThis.__test_express_res = express();\n",
+        )
+        .unwrap();
+
+        let mut rt = super::AtomRuntime::new(None).unwrap();
+        atom_node::install_node_compat(&mut rt.ctx).unwrap();
+        rt.run_entry("src/index.ts", &dir).unwrap();
+        let val = rt
+            .ctx
+            .eval_expression("globalThis.__test_express_res === 'function'")
+            .unwrap();
+        assert_eq!(val.as_bool(), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

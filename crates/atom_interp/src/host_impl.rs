@@ -169,15 +169,10 @@ impl BuiltinHost for Interpreter {
     }
 
     fn get_property(&mut self, object: Value, key: &PropertyKey) -> Result<Value, HostError> {
-        let target = if let Some(cell) = object.as_cell() {
-            if let Some(&backing) = self.runtime.builtin_props.get(&cell) {
-                backing
-            } else {
-                object
-            }
-        } else {
-            object
-        };
+        let target = object
+            .as_cell()
+            .and_then(|cell| self.runtime.builtin_backing(cell))
+            .unwrap_or(object);
         match get_property(&mut self.runtime, target, key) {
             PropertyLookup::Data(v) => Ok(v),
             PropertyLookup::Getter(g) => self.call(g, object, &[]),
@@ -191,15 +186,10 @@ impl BuiltinHost for Interpreter {
         key: &PropertyKey,
         value: Value,
     ) -> Result<bool, HostError> {
-        let target = if let Some(cell) = object.as_cell() {
-            if let Some(&backing) = self.runtime.builtin_props.get(&cell) {
-                backing
-            } else {
-                object
-            }
-        } else {
-            object
-        };
+        let target = object
+            .as_cell()
+            .and_then(|cell| self.runtime.builtin_backing(cell))
+            .unwrap_or(object);
         match set_property(&mut self.runtime, target, key, value, true) {
             Ok(object::SetOutcome::Setter(setter)) => {
                 self.call(setter, object, &[value])?;
@@ -211,15 +201,10 @@ impl BuiltinHost for Interpreter {
     }
 
     fn has_property(&mut self, object: Value, key: &PropertyKey) -> Result<bool, HostError> {
-        let target = if let Some(cell) = object.as_cell() {
-            if let Some(&backing) = self.runtime.builtin_props.get(&cell) {
-                backing
-            } else {
-                object
-            }
-        } else {
-            object
-        };
+        let target = object
+            .as_cell()
+            .and_then(|cell| self.runtime.builtin_backing(cell))
+            .unwrap_or(object);
         Ok(!matches!(
             get_property(&mut self.runtime, target, key),
             PropertyLookup::Missing
@@ -227,41 +212,26 @@ impl BuiltinHost for Interpreter {
     }
 
     fn has_own_property(&self, object: Value, key: &PropertyKey) -> bool {
-        let target = if let Some(cell) = object.as_cell() {
-            if let Some(&backing) = self.runtime.builtin_props.get(&cell) {
-                backing
-            } else {
-                object
-            }
-        } else {
-            object
-        };
+        let target = object
+            .as_cell()
+            .and_then(|cell| self.runtime.builtin_backing(cell))
+            .unwrap_or(object);
         object::has_own_property(&self.runtime, target, key)
     }
 
     fn delete_property(&mut self, object: Value, key: &PropertyKey) -> Result<bool, HostError> {
-        let target = if let Some(cell) = object.as_cell() {
-            if let Some(&backing) = self.runtime.builtin_props.get(&cell) {
-                backing
-            } else {
-                object
-            }
-        } else {
-            object
-        };
+        let target = object
+            .as_cell()
+            .and_then(|cell| self.runtime.builtin_backing(cell))
+            .unwrap_or(object);
         object::delete_property(&mut self.runtime, target, key).map_err(runtime_error_to_host)
     }
 
     fn own_keys(&mut self, object: Value) -> Result<Vec<PropertyKey>, HostError> {
-        let target = if let Some(cell) = object.as_cell() {
-            if let Some(&backing) = self.runtime.builtin_props.get(&cell) {
-                backing
-            } else {
-                object
-            }
-        } else {
-            object
-        };
+        let target = object
+            .as_cell()
+            .and_then(|cell| self.runtime.builtin_backing(cell))
+            .unwrap_or(object);
         own_keys(&self.runtime, target).map_err(runtime_error_to_host)
     }
 
@@ -271,17 +241,18 @@ impl BuiltinHost for Interpreter {
         key: &PropertyKey,
         desc: PropertyDescriptor,
     ) -> Result<bool, HostError> {
-        let target = if let Some(cell) = object.as_cell() {
-            if let Some(&backing) = self.runtime.builtin_props.get(&cell) {
-                backing
-            } else {
-                object
-            }
-        } else {
-            object
-        };
-        if let Some(v) = desc.value {
+        let target = object
+            .as_cell()
+            .and_then(|cell| self.runtime.builtin_backing(cell))
+            .unwrap_or(object);
+        if desc.get.is_some() || desc.set.is_some() {
+            object::define_accessor(&mut self.runtime, target, key, desc.get, desc.set)
+                .map_err(runtime_error_to_host)?;
+        } else if let Some(v) = desc.value {
             define_own_data(&mut self.runtime, target, key, v).map_err(runtime_error_to_host)?;
+        } else if !object::has_own_property(&self.runtime, target, key) {
+            define_own_data(&mut self.runtime, target, key, Value::UNDEFINED)
+                .map_err(runtime_error_to_host)?;
         }
         Ok(true)
     }
@@ -291,15 +262,10 @@ impl BuiltinHost for Interpreter {
         object: Value,
         key: &PropertyKey,
     ) -> Option<PropertyDescriptor> {
-        let target = if let Some(cell) = object.as_cell() {
-            if let Some(&backing) = self.runtime.builtin_props.get(&cell) {
-                backing
-            } else {
-                object
-            }
-        } else {
-            object
-        };
+        let target = object
+            .as_cell()
+            .and_then(|cell| self.runtime.builtin_backing(cell))
+            .unwrap_or(object);
         if !object::has_own_property(&self.runtime, target, key) {
             return None;
         }
@@ -315,15 +281,10 @@ impl BuiltinHost for Interpreter {
     }
 
     fn get_prototype(&self, object: Value) -> Value {
-        let target = if let Some(cell) = object.as_cell() {
-            if let Some(&backing) = self.runtime.builtin_props.get(&cell) {
-                backing
-            } else {
-                object
-            }
-        } else {
-            object
-        };
+        let target = object
+            .as_cell()
+            .and_then(|cell| self.runtime.builtin_backing(cell))
+            .unwrap_or(object);
         object::get_proto(&self.runtime, target)
     }
 
@@ -462,19 +423,23 @@ impl BuiltinHost for Interpreter {
     }
 
     fn enqueue_microtask(&mut self, job: Value, args: Vec<Value>) -> Result<(), HostError> {
-        let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let mut guards = Vec::with_capacity(args.len() + 1);
+        guards.push(self.runtime.roots.pin(job));
+        for arg in &args {
+            guards.push(self.runtime.roots.pin(*arg));
+        }
         self.runtime
             .microtasks
-            .push_back(crate::promise::Microtask::Reaction {
-                reaction: job,
-                fulfilled: true,
-                value: val,
+            .push_back(crate::promise::Microtask::Callback {
+                job,
+                args,
+                _guards: guards,
             });
         Ok(())
     }
 
     fn print(&mut self, text: &str) {
-        println!("{text}");
+        self.runtime.write_stdout_line(text);
     }
 
     fn next_symbol_id(&mut self) -> u64 {

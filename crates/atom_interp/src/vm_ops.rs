@@ -1,6 +1,6 @@
 //! Opcodes de escopos, nomes, argumentos, chamadas e operadores de objeto.
 
-use atom_bytecode::{Constant, Op};
+use atom_bytecode::{Constant, FunctionInfo, Op};
 use atom_objects::PropertyKey;
 use atom_value::{CellId, Value};
 
@@ -12,6 +12,20 @@ use crate::object::{
     is_object_like, set_property,
 };
 use crate::stack::{INTERNAL_PENDING, INTERNAL_RESERVED};
+
+pub(crate) fn constant_units_of<'a>(
+    function: &'a FunctionInfo,
+    pc: usize,
+    index: u32,
+) -> Result<&'a [u16], RuntimeError> {
+    match function.constants.get(index as usize) {
+        Some(Constant::String(units)) => Ok(units),
+        Some(_) => Err(RuntimeError::TypeError(
+            "nome de instrução não é string".to_string(),
+        )),
+        None => Err(RuntimeError::InvalidConstant { pc, index }),
+    }
+}
 
 pub(crate) fn constant_units(
     interp: &Interpreter,
@@ -83,7 +97,6 @@ enum NameResolution {
 }
 
 fn resolve_name(interp: &Interpreter, units: &[u16]) -> Result<NameResolution, RuntimeError> {
-    let key = PropertyKey::from_utf16(units);
     let start = current_env(interp)?;
     let rt = &interp.runtime;
     let mut current = Some(start);
@@ -93,15 +106,19 @@ fn resolve_name(interp: &Interpreter, units: &[u16]) -> Result<NameResolution, R
             break;
         }
         guard += 1;
-        if let Some(with_object) = env::with_object(rt, env_cell)
-            && has_property(rt, with_object, &key)
-        {
-            return Ok(NameResolution::Object {
-                object: with_object,
-                key,
-            });
+        let Some(step) = env::step(rt, env_cell, units) else {
+            break;
+        };
+        if let Some(with_object) = step.with_object {
+            let key = PropertyKey::from_utf16(units);
+            if has_property(rt, with_object, &key) {
+                return Ok(NameResolution::Object {
+                    object: with_object,
+                    key,
+                });
+            }
         }
-        if let Some(snapshot) = env::get_binding(rt, env_cell, units) {
+        if let Some(snapshot) = step.binding {
             if !snapshot.initialized {
                 return Err(RuntimeError::ReferenceError(format!(
                     "Cannot access '{}' before initialization",
@@ -110,8 +127,9 @@ fn resolve_name(interp: &Interpreter, units: &[u16]) -> Result<NameResolution, R
             }
             return Ok(NameResolution::Binding(env_cell, snapshot));
         }
-        current = env::parent_of(rt, env_cell);
+        current = step.parent;
     }
+    let key = PropertyKey::from_utf16(units);
     if object::has_property(rt, rt.global_object, &key) {
         return Ok(NameResolution::Object {
             object: rt.global_object,
@@ -204,9 +222,10 @@ pub(crate) fn execute(
 ) -> Result<(), RuntimeError> {
     match op {
         Op::LoadName | Op::TypeofName => {
-            let units = constant_units(interp, pc, args[0])?;
+            let function = interp.current_function()?;
+            let units = constant_units_of(&function, pc, args[0])?;
             if op == Op::TypeofName {
-                let resolution = resolve_name(interp, &units)?;
+                let resolution = resolve_name(interp, units)?;
                 let value = match resolution {
                     NameResolution::Binding(_, snapshot) => snapshot.value,
                     NameResolution::Object { object, key } => {
@@ -220,7 +239,7 @@ pub(crate) fn execute(
                 let text = interp.runtime.typeof_value(value)?;
                 return set_acc(interp, text);
             }
-            match resolve_name(interp, &units)? {
+            match resolve_name(interp, units)? {
                 NameResolution::Binding(_, snapshot) => set_acc(interp, snapshot.value),
                 NameResolution::Object { object, key } => {
                     let value = get_property_value(interp, object, &key)?;
@@ -228,30 +247,32 @@ pub(crate) fn execute(
                 }
                 NameResolution::Unbound => Err(RuntimeError::ReferenceError(format!(
                     "{} is not defined",
-                    units_text(&units)
+                    units_text(units)
                 ))),
             }
         }
         Op::StoreName => {
-            let units = constant_units(interp, pc, args[0])?;
+            let function = interp.current_function()?;
+            let units = constant_units_of(&function, pc, args[0])?;
             let value = acc(interp)?;
             let strict = current_strict(interp);
-            match resolve_name(interp, &units)? {
+            match resolve_name(interp, units)? {
                 NameResolution::Binding(env_cell, snapshot) => {
                     if !snapshot.initialized {
                         return Err(RuntimeError::ReferenceError(format!(
                             "Cannot access '{}' before initialization",
-                            units_text(&units)
+                            units_text(units)
                         )));
                     }
                     if !snapshot.mutable {
-                        return Err(RuntimeError::TypeError(
-                            "Assignment to constant variable.".to_string(),
-                        ));
+                        return Err(RuntimeError::TypeError(format!(
+                            "Assignment to constant variable '{}'.",
+                            units_text(units)
+                        )));
                     }
-                    env::set_binding_value(&mut interp.runtime, env_cell, &units, value)?;
+                    env::set_binding_value(&mut interp.runtime, env_cell, units, value)?;
                     if Some(env_cell) == interp.runtime.global_env {
-                        bind_global_property(interp, &units, value)?;
+                        bind_global_property(interp, units, value)?;
                     }
                 }
                 NameResolution::Object { object, key } => {
@@ -261,10 +282,10 @@ pub(crate) fn execute(
                     if strict {
                         return Err(RuntimeError::ReferenceError(format!(
                             "{} is not defined",
-                            units_text(&units)
+                            units_text(units)
                         )));
                     }
-                    let key = PropertyKey::from_utf16(&units);
+                    let key = PropertyKey::from_utf16(units);
                     let global = interp.runtime.global_object;
                     set_property_value(interp, global, &key, value, false)?;
                 }
@@ -272,32 +293,34 @@ pub(crate) fn execute(
             Ok(())
         }
         Op::InitName => {
-            let units = constant_units(interp, pc, args[0])?;
+            let function = interp.current_function()?;
+            let units = constant_units_of(&function, pc, args[0])?;
             let value = acc(interp)?;
             let env_cell = current_env(interp)?;
             let rt = &interp.runtime;
-            if let Some((found_env, _)) = env::find_binding(rt, env_cell, &units) {
+            if let Some((found_env, _)) = env::find_binding(rt, env_cell, units) {
                 let is_global = Some(found_env) == rt.global_env;
-                env::set_binding_value(&mut interp.runtime, found_env, &units, value)?;
-                env::mark_initialized(&mut interp.runtime, found_env, &units)?;
+                env::set_binding_value(&mut interp.runtime, found_env, units, value)?;
+                env::mark_initialized(&mut interp.runtime, found_env, units)?;
                 if is_global {
-                    bind_global_property(interp, &units, value)?;
+                    bind_global_property(interp, units, value)?;
                 }
                 return Ok(());
             }
             let var_env = env::var_scope(&interp.runtime, env_cell);
             let is_global = Some(var_env) == interp.runtime.global_env;
-            env::declare_binding(&mut interp.runtime, var_env, &units, true, true, value)?;
-            env::set_binding_value(&mut interp.runtime, var_env, &units, value)?;
+            env::declare_binding(&mut interp.runtime, var_env, units, true, true, value)?;
+            env::set_binding_value(&mut interp.runtime, var_env, units, value)?;
             if is_global {
-                bind_global_property(interp, &units, value)?;
+                bind_global_property(interp, units, value)?;
             }
             Ok(())
         }
         Op::DeleteName => {
-            let units = constant_units(interp, pc, args[0])?;
-            let key = PropertyKey::from_utf16(&units);
-            match resolve_name(interp, &units)? {
+            let function = interp.current_function()?;
+            let units = constant_units_of(&function, pc, args[0])?;
+            let key = PropertyKey::from_utf16(units);
+            match resolve_name(interp, units)? {
                 NameResolution::Binding(_, _) => set_acc(interp, Value::FALSE),
                 NameResolution::Object { object, key } => {
                     let deleted = object::delete_property(&mut interp.runtime, object, &key)?;
@@ -316,19 +339,20 @@ pub(crate) fn execute(
             }
         }
         Op::DeclareVar => {
-            let units = constant_units(interp, pc, args[0])?;
+            let function = interp.current_function()?;
+            let units = constant_units_of(&function, pc, args[0])?;
             let env_cell = current_env(interp)?;
             let var_env = env::var_scope(&interp.runtime, env_cell);
             env::declare_binding(
                 &mut interp.runtime,
                 var_env,
-                &units,
+                units,
                 true,
                 true,
                 Value::UNDEFINED,
             )?;
             if Some(var_env) == interp.runtime.global_env {
-                let key = PropertyKey::from_utf16(&units);
+                let key = PropertyKey::from_utf16(units);
                 let global = interp.runtime.global_object;
                 let exists = {
                     let rt = &interp.runtime;
@@ -336,18 +360,19 @@ pub(crate) fn execute(
                         || object::has_property(rt, global, &key)
                 };
                 if !exists {
-                    bind_global_property(interp, &units, Value::UNDEFINED)?;
+                    bind_global_property(interp, units, Value::UNDEFINED)?;
                 }
             }
             Ok(())
         }
         Op::DeclareLet | Op::DeclareConst => {
-            let units = constant_units(interp, pc, args[0])?;
+            let function = interp.current_function()?;
+            let units = constant_units_of(&function, pc, args[0])?;
             let env_cell = current_env(interp)?;
             env::declare_binding(
                 &mut interp.runtime,
                 env_cell,
-                &units,
+                units,
                 op == Op::DeclareLet,
                 false,
                 Value::UNDEFINED,

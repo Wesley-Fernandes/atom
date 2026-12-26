@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use atom_vm::{Value, VmContext, VmError};
+use atom_vm::{RootGuard, Value, VmContext, VmError};
 
 /// Fases do event loop seguindo a ordem do Node.js.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,13 +17,13 @@ pub enum LoopPhase {
     CloseCallbacks,
 }
 
-#[derive(Debug, Clone)]
 pub(crate) struct TimerEntry {
     pub deadline: Instant,
     pub id: u64,
     pub interval: Option<Duration>,
     pub callback: Value,
     pub args: Vec<Value>,
+    pub guards: Vec<RootGuard>,
 }
 
 impl PartialEq for TimerEntry {
@@ -45,17 +45,19 @@ impl Ord for TimerEntry {
     }
 }
 
-#[derive(Debug, Clone)]
 pub(crate) struct ImmediateEntry {
     pub id: u64,
     pub callback: Value,
     pub args: Vec<Value>,
+    #[allow(dead_code)]
+    pub guards: Vec<RootGuard>,
 }
 
-#[derive(Debug, Clone)]
 pub(crate) struct NextTickEntry {
     pub callback: Value,
     pub args: Vec<Value>,
+    #[allow(dead_code)]
+    pub guards: Vec<RootGuard>,
 }
 
 /// Tarefa executada no threadpool do runtime.
@@ -130,6 +132,8 @@ pub struct EventLoop {
     pub(crate) pool_tx: mpsc::Sender<PoolCompletion>,
     pub(crate) pool_rx: mpsc::Receiver<PoolCompletion>,
     pub(crate) active_pool_tasks: usize,
+    pub(crate) io_poll: Option<Value>,
+    io_poll_guard: Option<RootGuard>,
     pub phase_trace: Vec<LoopPhase>,
 }
 
@@ -153,12 +157,43 @@ impl EventLoop {
             pool_tx,
             pool_rx,
             active_pool_tasks: 0,
+            io_poll: None,
+            io_poll_guard: None,
             phase_trace: Vec::new(),
         }
     }
 
+    /// Registra a função JS que faz polling de I/O (accept, leitura e escrita
+    /// não bloqueantes). Ela retorna `true` enquanto houver handles ativos.
+    pub fn set_io_poll(&mut self, ctx: &mut VmContext, global_name: &str) -> Result<(), VmError> {
+        let func = ctx.get_global(global_name)?;
+        if func.is_undefined() {
+            self.io_poll = None;
+            self.io_poll_guard = None;
+        } else {
+            let guard = ctx.pin(func);
+            self.io_poll = Some(func);
+            self.io_poll_guard = Some(guard);
+        }
+        Ok(())
+    }
+
+    /// Executa um passo de polling de I/O e devolve se ainda há handles ativos.
+    pub fn poll_io(&mut self, ctx: &mut VmContext) -> Result<bool, VmError> {
+        let Some(func) = self.io_poll else {
+            return Ok(false);
+        };
+        let global = ctx.global();
+        let result = ctx.call(func, global, &[])?;
+        Ok(result.as_bool().unwrap_or(false))
+    }
+
     pub fn enqueue_next_tick(&mut self, callback: Value, args: Vec<Value>) {
-        self.next_ticks.push_back(NextTickEntry { callback, args });
+        self.next_ticks.push_back(NextTickEntry {
+            callback,
+            args,
+            guards: Vec::new(),
+        });
     }
 
     pub fn schedule_timer(
@@ -177,6 +212,7 @@ impl EventLoop {
             interval,
             callback,
             args,
+            guards: Vec::new(),
         }));
         id
     }
@@ -188,8 +224,12 @@ impl EventLoop {
     pub fn schedule_immediate(&mut self, callback: Value, args: Vec<Value>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.immediates
-            .push_back(ImmediateEntry { id, callback, args });
+        self.immediates.push_back(ImmediateEntry {
+            id,
+            callback,
+            args,
+            guards: Vec::new(),
+        });
         id
     }
 
@@ -284,10 +324,16 @@ impl EventLoop {
             && self.active_pool_tasks == 0
     }
 
-    /// Executa o event loop até todas as filas e tarefas do threadpool terminarem.
+    /// Executa o event loop até todas as filas, tarefas do threadpool e
+    /// handles de I/O terminarem.
     pub fn run(&mut self, ctx: &mut VmContext) -> Result<(), VmError> {
         self.drain_next_ticks_and_microtasks(ctx)?;
-        while !self.is_idle() {
+        loop {
+            let io_active = self.poll_io(ctx)?;
+            self.drain_next_ticks_and_microtasks(ctx)?;
+            if self.is_idle() && !io_active {
+                break;
+            }
             // 1. Timers
             self.phase_trace.push(LoopPhase::Timers);
             let now = Instant::now();
@@ -301,7 +347,6 @@ impl EventLoop {
                 }
                 let entry = self.timers.pop().expect("peeked").0;
                 let global = ctx.global();
-                let _g = ctx.pin(entry.callback);
                 ctx.call(entry.callback, global, &entry.args)?;
                 if let Some(interval) = entry.interval {
                     if !self.cancelled_timers.contains(&entry.id) {
@@ -311,6 +356,7 @@ impl EventLoop {
                             interval: Some(interval),
                             callback: entry.callback,
                             args: entry.args,
+                            guards: entry.guards,
                         }));
                     }
                 }
@@ -341,12 +387,20 @@ impl EventLoop {
                 && self.pending_callbacks.is_empty()
                 && self.close_callbacks.is_empty()
             {
+                let io_cap = if io_active {
+                    Some(Duration::from_millis(1))
+                } else {
+                    None
+                };
                 if self.active_pool_tasks > 0 {
-                    let wait = self
+                    let mut wait = self
                         .timers
                         .peek()
                         .map(|Reverse(t)| t.deadline.saturating_duration_since(Instant::now()))
                         .unwrap_or(Duration::from_millis(50));
+                    if let Some(cap) = io_cap {
+                        wait = wait.min(cap);
+                    }
                     if let Ok(done) = self.pool_rx.recv_timeout(wait) {
                         self.active_pool_tasks = self.active_pool_tasks.saturating_sub(1);
                         done(ctx)?;
@@ -355,8 +409,14 @@ impl EventLoop {
                 } else if let Some(Reverse(next_timer)) = self.timers.peek() {
                     let now = Instant::now();
                     if next_timer.deadline > now {
-                        thread::sleep(next_timer.deadline - now);
+                        let mut wait = next_timer.deadline - now;
+                        if let Some(cap) = io_cap {
+                            wait = wait.min(cap);
+                        }
+                        thread::sleep(wait);
                     }
+                } else if io_active {
+                    thread::sleep(Duration::from_millis(1));
                 }
             }
 

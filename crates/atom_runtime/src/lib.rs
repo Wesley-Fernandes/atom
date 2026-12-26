@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod event_loop;
+pub mod inspector;
 pub mod loader;
 pub mod timers;
 pub mod watch;
@@ -34,6 +35,7 @@ impl AtomRuntime {
     pub fn new(cache_dir: Option<PathBuf>) -> Result<Self, VmError> {
         let mut ctx = VmContext::new()?;
         install_timers(&mut ctx)?;
+        crate::loader::install_cjs_require(&mut ctx)?;
         Ok(Self {
             ctx,
             event_loop: EventLoop::new(),
@@ -46,6 +48,7 @@ impl AtomRuntime {
     pub fn run_entry(&mut self, entry: &str, base_dir: &Path) -> Result<Value, VmError> {
         let path = resolve_module_path(entry, base_dir)?;
         let res = self.loader.load_file(&mut self.ctx, &path)?;
+        self.event_loop.set_io_poll(&mut self.ctx, "__atom_poll_io")?;
         run_event_loop(&mut self.event_loop, &mut self.ctx)?;
         Ok(res)
     }
@@ -57,6 +60,7 @@ impl AtomRuntime {
         } else {
             self.ctx.eval_script_no_drain(code)?
         };
+        self.event_loop.set_io_poll(&mut self.ctx, "__atom_poll_io")?;
         run_event_loop(&mut self.event_loop, &mut self.ctx)?;
         if print_expr {
             Ok(Some(self.ctx.format_value(val)?))

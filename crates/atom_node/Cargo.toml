@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+atom_objects = { path = "../atom_objects" }
 atom_runtime = { path = "../atom_runtime" }
 atom_vm = { path = "../atom_vm" }
 

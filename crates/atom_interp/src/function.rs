@@ -155,12 +155,18 @@ impl Interpreter {
             this_value = Value::EMPTY;
         }
         let parent_env = self.read_closure_env(function);
-        let env_cell = env::create_env(&mut self.runtime, parent_env, true, None)?;
-        let env_guard = self.runtime.roots.pin(Value::from_cell(env_cell));
-        if info.is_named_expression && !is_arrow {
+        let (outer_env, func_env_guard) = if info.is_named_expression && !is_arrow {
+            let func_env = env::create_env(&mut self.runtime, parent_env, false, None)?;
+            let guard = self.runtime.roots.pin(Value::from_cell(func_env));
             let units: Vec<u16> = info.name.encode_utf16().collect();
-            env::declare_binding(&mut self.runtime, env_cell, &units, false, true, function)?;
-        }
+            env::declare_binding(&mut self.runtime, func_env, &units, false, true, function)?;
+            (Some(func_env), Some(guard))
+        } else {
+            (parent_env, None)
+        };
+        let env_cell = env::create_env(&mut self.runtime, outer_env, true, None)?;
+        let env_guard = self.runtime.roots.pin(Value::from_cell(env_cell));
+        drop(func_env_guard);
         let arguments_array = match args_array {
             Some(array) => array,
             None => self.bind_arguments(env_cell, args, !is_arrow)?,
@@ -407,12 +413,18 @@ impl Interpreter {
             this_value = Value::EMPTY;
         }
         let parent_env = self.read_closure_env(function);
-        let env_cell = env::create_env(&mut self.runtime, parent_env, true, None)?;
-        let env_guard = self.runtime.roots.pin(Value::from_cell(env_cell));
-        if info.is_named_expression && !is_arrow {
+        let (outer_env, func_env_guard) = if info.is_named_expression && !is_arrow {
+            let func_env = env::create_env(&mut self.runtime, parent_env, false, None)?;
+            let guard = self.runtime.roots.pin(Value::from_cell(func_env));
             let units: Vec<u16> = info.name.encode_utf16().collect();
-            env::declare_binding(&mut self.runtime, env_cell, &units, false, true, function)?;
-        }
+            env::declare_binding(&mut self.runtime, func_env, &units, false, true, function)?;
+            (Some(func_env), Some(guard))
+        } else {
+            (parent_env, None)
+        };
+        let env_cell = env::create_env(&mut self.runtime, outer_env, true, None)?;
+        let env_guard = self.runtime.roots.pin(Value::from_cell(env_cell));
+        drop(func_env_guard);
         let arguments_array = self.bind_arguments(env_cell, args, !is_arrow)?;
         let arguments_guard = self.runtime.roots.pin(arguments_array);
         let state = FrameState {

@@ -76,10 +76,32 @@ impl Interpreter {
         &mut self.stack
     }
 
+    /// Coletor de perfil e contadores de funções quentes (OPT-01).
+    pub(crate) fn current_function(&self) -> Result<Rc<FunctionInfo>, RuntimeError> {
+        Ok(self.frame()?.function().clone())
+    }
+
+    pub fn profiler(&self) -> &crate::profile::Profiler {
+        &self.runtime.profiler
+    }
+
+    /// Coletor de perfil mutável (para habilitar/limpar medições explícitas).
+    pub fn profiler_mut(&mut self) -> &mut crate::profile::Profiler {
+        &mut self.runtime.profiler
+    }
+
+    /// Tabela de inline caches (OPT-02).
+    pub fn ic_table(&self) -> &crate::ic::IcTable {
+        &self.runtime.ic_table
+    }
+
     /// Executa uma função compilada até o frame raiz retornar e drena microtasks.
     pub fn run(&mut self, function: Rc<FunctionInfo>) -> Result<Value, RuntimeError> {
         let value = self.run_no_drain(function)?;
+        let value_guard = self.runtime.roots.pin(value);
         self.drain_microtasks()?;
+        drop(value_guard);
+        self.runtime.flush_stdout();
         Ok(value)
     }
 
@@ -88,13 +110,15 @@ impl Interpreter {
         if !self.stack.is_empty() {
             return Err(RuntimeError::StackNotEmpty);
         }
-        match self.run_root_no_drain(function) {
+        let res = match self.run_root_no_drain(function) {
             Ok(value) => Ok(value),
             Err(error) => {
                 self.stack.clear();
                 Err(error)
             }
-        }
+        };
+        self.runtime.flush_stdout();
+        res
     }
 
     fn run_root_no_drain(&mut self, function: Rc<FunctionInfo>) -> Result<Value, RuntimeError> {
@@ -118,8 +142,25 @@ impl Interpreter {
             arguments: Value::UNDEFINED,
             is_construct: false,
         };
+        let profile = self.runtime.profiler.enabled;
+        let fn_name = if profile {
+            let name = function.name.clone();
+            self.runtime.profiler.record_call(&name);
+            Some(name)
+        } else {
+            None
+        };
+        let start = if profile {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         self.stack.push_call(function, None, state, true)?;
-        self.run_loop()
+        let res = self.run_loop();
+        if let (Some(name), Some(start)) = (fn_name.as_deref(), start) {
+            self.runtime.profiler.record_duration(name, start);
+        }
+        res
     }
 
     /// Executa o loop até um frame `nested_root` retornar ou um erro sair.
@@ -182,13 +223,10 @@ impl Interpreter {
             Op::LoadFalse => self.set_acc(Value::FALSE)?,
             Op::LoadConst => {
                 let index = args[0];
-                let constant = {
-                    let frame = self.frame()?;
-                    frame.function().constants.get(index as usize).cloned()
-                };
-                let value = match constant {
-                    Some(Constant::Number(number)) => Value::from_f64(number),
-                    Some(Constant::String(units)) => self.runtime.intern_units(&units)?,
+                let function = self.current_function()?;
+                let value = match function.constants.get(index as usize) {
+                    Some(Constant::Number(number)) => Value::from_f64(*number),
+                    Some(Constant::String(units)) => self.runtime.intern_units(units)?,
                     None => return Err(RuntimeError::InvalidConstant { pc, index }),
                 };
                 self.set_acc(value)?;
@@ -239,14 +277,34 @@ impl Interpreter {
             | Op::Ge => {
                 self.binary_op(pc, op, args[0])?;
             }
+            Op::Inc => {
+                let value = self.acc()?;
+                if let Some(n) = value.as_int32()
+                    && let Some(next) = n.checked_add(1)
+                {
+                    self.set_acc(Value::from_i32(next))?;
+                } else {
+                    let result = ops::unary(&mut self.runtime, op, value)?;
+                    self.set_acc(result)?;
+                }
+            }
+            Op::Dec => {
+                let value = self.acc()?;
+                if let Some(n) = value.as_int32()
+                    && let Some(next) = n.checked_sub(1)
+                {
+                    self.set_acc(Value::from_i32(next))?;
+                } else {
+                    let result = ops::unary(&mut self.runtime, op, value)?;
+                    self.set_acc(result)?;
+                }
+            }
             Op::Neg
             | Op::Pos
             | Op::Not
             | Op::BitNot
             | Op::Typeof
             | Op::Void
-            | Op::Inc
-            | Op::Dec
             | Op::ToNumber
             | Op::ToString
             | Op::ToPropertyKey => {
@@ -354,11 +412,13 @@ impl Interpreter {
             return Err(RuntimeError::MissingFrame);
         };
         let mut value = value;
+        let mut value_guard = self.runtime.roots.pin(value);
         if crate::object::is_object_like(&self.runtime, frame.module_placeholder)
             && !frame.module_placeholder.is_undefined()
         {
             crate::module::merge_exports(&mut self.runtime, value, frame.module_placeholder)?;
             value = frame.module_placeholder;
+            value_guard = self.runtime.roots.pin(value);
         }
         let nested_root = frame.nested_root;
         if nested_root {
@@ -375,8 +435,10 @@ impl Interpreter {
                     state.running = false;
                 }
                 let result = crate::generator::make_iter_result(&mut self.runtime, value, true)?;
+                drop(value_guard);
                 return Ok(Some(result));
             }
+            drop(value_guard);
             return Ok(Some(value));
         }
         let mut derived_fields = Value::UNDEFINED;
@@ -401,6 +463,7 @@ impl Interpreter {
             caller.set_accumulator(value);
         }
         drop(frame);
+        drop(value_guard);
         Ok(None)
     }
 
@@ -568,6 +631,28 @@ impl Interpreter {
                 .ok_or(RuntimeError::InvalidRegister { pc, register })?;
             (left, frame.accumulator())
         };
+        // OPT-03: Caminho rápido para inteiros de 32 bits sem coerção/boxing.
+        if let (Some(a), Some(b)) = (left.as_int32(), right.as_int32()) {
+            let fast = match op {
+                Op::Add => a.checked_add(b).map(Value::from_i32),
+                Op::Sub => a.checked_sub(b).map(Value::from_i32),
+                Op::Mul => a.checked_mul(b).map(Value::from_i32),
+                Op::Lt => Some(Value::from_bool(a < b)),
+                Op::Le => Some(Value::from_bool(a <= b)),
+                Op::Gt => Some(Value::from_bool(a > b)),
+                Op::Ge => Some(Value::from_bool(a >= b)),
+                Op::StrictEq | Op::Eq => Some(Value::from_bool(a == b)),
+                Op::StrictNe | Op::Ne => Some(Value::from_bool(a != b)),
+                Op::BitOr => Some(Value::from_i32(a | b)),
+                Op::BitXor => Some(Value::from_i32(a ^ b)),
+                Op::BitAnd => Some(Value::from_i32(a & b)),
+                _ => None,
+            };
+            if let Some(val) = fast {
+                self.set_acc(val)?;
+                return Ok(());
+            }
+        }
         let result = ops::binary(&mut self.runtime, op, left, right)?;
         self.set_acc(result)?;
         Ok(())
@@ -575,6 +660,10 @@ impl Interpreter {
 
     fn jump(&mut self, pc: usize, target: u32) -> Result<(), RuntimeError> {
         let target = target as usize;
+        if target <= pc && self.runtime.profiler.enabled {
+            let name = self.frame()?.function().name.clone();
+            self.runtime.profiler.record_back_edge(&name);
+        }
         let frame = self.frame_mut()?;
         if target > frame.function().code.len() {
             return Err(RuntimeError::InvalidBytecode(format!(

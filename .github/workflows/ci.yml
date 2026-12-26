@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -54,3 +54,22 @@ jobs:
 
       - name: Testes (workspace + test262 mapeado)
         run: cargo xtask test --all
+
+  miri-gc-stress:
+    name: Miri e GC stress (REL-02)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Toolchain Rust (nightly + miri)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Miri em atom_value
+        run: cargo +nightly miri test -p atom_value
+      - name: GC stress
+        env:
+          ATOM_GC_STRESS: "1"
+        run: cargo test -p atom_gc -p atom_objects -p atom_builtins -p atom_napi

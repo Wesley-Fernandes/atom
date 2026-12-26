@@ -199,6 +199,8 @@ impl<'b, 'a> Compiler<'b, 'a> {
         let value = self.builder.alloc_reg();
         if is_in {
             let keys = self.builder.alloc_reg();
+            self.emit_at(Op::NewArray, &[]);
+            self.emit_at(Op::StoreReg, &[u32::from(keys)]);
             self.emit_at(Op::ForInKeys, &[u32::from(source), u32::from(keys)]);
             self.emit_at(Op::GetIterator, &[u32::from(keys), u32::from(iter)]);
             self.builder.free_reg(keys);
@@ -321,21 +323,21 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 self.patch(jump, case_start);
             }
             if case.test.is_none() {
-                default_jump = Some(dispatch_end);
+                default_jump = Some(case_start);
             }
             for statement in &case.consequent {
                 self.compile_stmt(statement)?;
             }
         }
+        let fallthrough_end = self.here();
+        self.patch(dispatch_end, default_jump.unwrap_or(fallthrough_end));
+        self.emit_at(Op::PopScope, &[]);
         let end = self.here();
-        self.patch(dispatch_end, default_jump.unwrap_or(end));
         let context = self.controls.pop().expect("contexto de switch");
         for jump in context.break_patches {
             self.patch(jump, end);
         }
         self.builder.free_reg(discriminant);
-        self.pops_to(outer_depth);
-        self.emit_at(Op::PopScope, &[]);
         self.depth -= 1;
         Ok(())
     }

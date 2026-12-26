@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 
@@ -9,6 +10,59 @@ struct NetTables {
     listeners: Vec<Option<TcpListener>>,
     streams: Vec<Option<TcpStream>>,
     udps: Vec<Option<UdpSocket>>,
+    outbox: HashMap<usize, Vec<u8>>,
+    ending: HashSet<usize>,
+    read_buf: Vec<u8>,
+}
+
+fn close_stream(tables: &mut NetTables, id: usize) {
+    if let Some(slot) = tables.streams.get_mut(id) {
+        *slot = None;
+    }
+    tables.outbox.remove(&id);
+    tables.ending.remove(&id);
+}
+
+/// Tenta esvaziar o buffer de escrita sem bloquear. Retorna `true` se tudo
+/// foi escrito (ou se não há nada pendente).
+fn flush_stream(tables: &mut NetTables, id: usize) -> Result<bool, std::io::Error> {
+    let empty = match tables.outbox.get_mut(&id) {
+        None => true,
+        Some(buf) if buf.is_empty() => true,
+        Some(buf) => {
+            let mut written = 0usize;
+            let mut error: Option<std::io::Error> = None;
+            {
+                let Some(stream) = tables.streams.get_mut(id).and_then(|slot| slot.as_mut()) else {
+                    buf.clear();
+                    return Ok(true);
+                };
+                while written < buf.len() {
+                    match stream.write(&buf[written..]) {
+                        Ok(0) => break,
+                        Ok(n) => written += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            error = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if written > 0 {
+                buf.drain(..written);
+            }
+            if let Some(err) = error {
+                return Err(err);
+            }
+            buf.is_empty()
+        }
+    };
+    if empty {
+        tables.outbox.remove(&id);
+    }
+    Ok(empty)
 }
 
 thread_local! {
@@ -26,30 +80,48 @@ fn str_arg(host: &mut dyn BuiltinHost, args: &[Value], idx: usize) -> Result<Str
 /// Requisição HTTP/1.1 validada: `(método, caminho, cabeçalhos, corpo)`.
 pub type ParsedHttpRequest = (String, String, Vec<(String, String)>, String);
 
-/// Valida cabeçalhos HTTP/1.1 rejeitando request smuggling (TE+CL ou múltiplos CL).
-pub fn parse_http_request_strict(raw: &str) -> Result<ParsedHttpRequest, String> {
-    let (head, body) = raw
-        .split_once("\r\n\r\n")
-        .or_else(|| raw.split_once("\n\n"))
-        .ok_or_else(|| "400 Bad Request: incomplete headers".to_string())?;
+/// Resultado do parser incremental usado pelo servidor HTTP assíncrono.
+pub enum HttpParseOutcome {
+    Incomplete,
+    Error(String),
+    Complete {
+        method: String,
+        path: String,
+        version: String,
+        headers: Vec<(String, String)>,
+        body: String,
+        consumed: usize,
+    },
+}
+
+/// Tenta interpretar uma requisição HTTP/1.1 sem exigir o corpo completo.
+/// Rejeita request smuggling (TE+CL ou múltiplos CL).
+pub fn parse_http_incremental(raw: &str) -> HttpParseOutcome {
+    let (head_end, sep_len) = if let Some(pos) = raw.find("\r\n\r\n") {
+        (pos, 4usize)
+    } else if let Some(pos) = raw.find("\n\n") {
+        (pos, 2usize)
+    } else {
+        return HttpParseOutcome::Incomplete;
+    };
+    let head = &raw[..head_end];
+    let body_start = head_end + sep_len;
     let mut lines = head.lines();
-    let req_line = lines
-        .next()
-        .ok_or_else(|| "400 Bad Request: missing request line".to_string())?;
+    let Some(req_line) = lines.next() else {
+        return HttpParseOutcome::Error("400 Bad Request: missing request line".to_string());
+    };
     let mut parts = req_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| "400 Bad Request: missing method".to_string())?
-        .to_string();
-    let path = parts
-        .next()
-        .ok_or_else(|| "400 Bad Request: missing path".to_string())?
-        .to_string();
-    let version = parts
-        .next()
-        .ok_or_else(|| "400 Bad Request: missing version".to_string())?;
+    let Some(method) = parts.next() else {
+        return HttpParseOutcome::Error("400 Bad Request: missing method".to_string());
+    };
+    let Some(path) = parts.next() else {
+        return HttpParseOutcome::Error("400 Bad Request: missing path".to_string());
+    };
+    let Some(version) = parts.next() else {
+        return HttpParseOutcome::Error("400 Bad Request: missing version".to_string());
+    };
     if !version.starts_with("HTTP/1.") {
-        return Err("400 Bad Request: invalid HTTP version".to_string());
+        return HttpParseOutcome::Error("400 Bad Request: invalid HTTP version".to_string());
     }
 
     let mut headers = Vec::new();
@@ -59,22 +131,26 @@ pub fn parse_http_request_strict(raw: &str) -> Result<ParsedHttpRequest, String>
 
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
-            return Err("400 Bad Request: malformed header".to_string());
+            return HttpParseOutcome::Error("400 Bad Request: malformed header".to_string());
         };
         if k.chars().any(char::is_whitespace) {
-            return Err("400 Bad Request: whitespace in header name".to_string());
+            return HttpParseOutcome::Error(
+                "400 Bad Request: whitespace in header name".to_string(),
+            );
         }
         let kl = k.to_ascii_lowercase();
         let vt = v.trim().to_string();
         if kl == "content-length" {
             if has_cl {
-                return Err(
+                return HttpParseOutcome::Error(
                     "400 Bad Request: duplicate Content-Length (smuggling rejected)".to_string(),
                 );
             }
-            let parsed = vt
-                .parse::<usize>()
-                .map_err(|_| "400 Bad Request: invalid Content-Length".to_string())?;
+            let Ok(parsed) = vt.parse::<usize>() else {
+                return HttpParseOutcome::Error(
+                    "400 Bad Request: invalid Content-Length".to_string(),
+                );
+            };
             has_cl = true;
             cl_val = Some(parsed);
         } else if kl == "transfer-encoding" {
@@ -84,14 +160,49 @@ pub fn parse_http_request_strict(raw: &str) -> Result<ParsedHttpRequest, String>
     }
 
     if has_cl && has_te {
-        return Err("400 Bad Request: Transfer-Encoding and Content-Length both present (smuggling rejected)".to_string());
+        return HttpParseOutcome::Error(
+            "400 Bad Request: Transfer-Encoding and Content-Length both present (smuggling rejected)"
+                .to_string(),
+        );
     }
-    if let Some(len) = cl_val {
-        if body.len() < len {
-            return Err("400 Bad Request: truncated body".to_string());
+    if has_te {
+        return HttpParseOutcome::Error(
+            "400 Bad Request: Transfer-Encoding not supported".to_string(),
+        );
+    }
+    let body_len = cl_val.unwrap_or(0);
+    let body_end = body_start.saturating_add(body_len);
+    if raw.len() < body_end {
+        return HttpParseOutcome::Incomplete;
+    }
+    let Some(body) = raw.get(body_start..body_end) else {
+        return HttpParseOutcome::Error("400 Bad Request: invalid body boundary".to_string());
+    };
+    HttpParseOutcome::Complete {
+        method: method.to_string(),
+        path: path.to_string(),
+        version: version.to_string(),
+        headers,
+        body: body.to_string(),
+        consumed: body_end,
+    }
+}
+
+/// Valida uma requisição completa rejeitando request smuggling.
+pub fn parse_http_request_strict(raw: &str) -> Result<ParsedHttpRequest, String> {
+    match parse_http_incremental(raw) {
+        HttpParseOutcome::Complete {
+            method,
+            path,
+            headers,
+            body,
+            ..
+        } => Ok((method, path, headers, body)),
+        HttpParseOutcome::Error(msg) => Err(msg),
+        HttpParseOutcome::Incomplete => {
+            Err("400 Bad Request: incomplete headers or body".to_string())
         }
     }
-    Ok((method, path, headers, body.to_string()))
 }
 
 /// Instala ND-10 (`net`), ND-11 (`dns`, `tls`), ND-12 (`http`, `https`, `fetch`) e ND-13 (`http2`, `WebSocket`, `dgram`).
@@ -127,14 +238,59 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         let listener = TcpListener::bind((addr_host.as_str(), port))
             .map_err(|e| HostError::Error(format!("EADDRINUSE: {e}")))?;
         let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-        let id = NET.with(|n| {
+        let v6_listener = if addr_host == "127.0.0.1" || addr_host == "localhost" {
+            TcpListener::bind(("::1", local_port)).ok()
+        } else {
+            None
+        };
+        let (id, v6_id) = NET.with(|n| {
             let mut t = n.borrow_mut();
             let id = t.listeners.len();
             t.listeners.push(Some(listener));
-            id
+            let v6_id = if let Some(l6) = v6_listener {
+                let vid = t.listeners.len() as isize;
+                t.listeners.push(Some(l6));
+                vid
+            } else {
+                -1
+            };
+            (id, v6_id)
         });
-        let json = format!("{{\"id\":{id},\"port\":{local_port}}}");
+        let json = format!("{{\"id\":{id},\"v6_id\":{v6_id},\"port\":{local_port}}}");
         host.intern_utf8(&json)
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_try_accept_one", 1, |_host, _this, args| {
+        let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(-1.0) as isize;
+        if id < 0 {
+            return Ok(Value::from_i32(-1));
+        }
+        let listener = NET.with(|n| {
+            n.borrow()
+                .listeners
+                .get(id as usize)
+                .and_then(|o| o.as_ref())
+                .and_then(|l| l.try_clone().ok())
+        });
+        let Some(listener) = listener else {
+            return Ok(Value::from_i32(-1));
+        };
+        let _ = listener.set_nonblocking(true);
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // Sockets aceitos pelo caminho assíncrono continuam não
+                // bloqueantes; o event loop faz o polling de leitura/escrita.
+                let sid = NET.with(|n| {
+                    let mut t = n.borrow_mut();
+                    let sid = t.streams.len();
+                    t.streams.push(Some(stream));
+                    sid
+                });
+                Ok(Value::from_f64(sid as f64))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(Value::from_i32(-1)),
+            Err(_) => Ok(Value::from_i32(-1)),
+        }
     })?;
 
     ctx.register_global_fn("__atom_tcp_accept_one", 1, |_host, _this, args| {
@@ -190,43 +346,178 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
     ctx.register_global_fn("__atom_tcp_write", 2, |host, _this, args| {
         let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
         let text = str_arg(host, args, 1)?;
-        NET.with(|n| {
+        let bytes = text.as_bytes();
+        let status = NET.with(|n| {
             let mut t = n.borrow_mut();
-            let stream = t
-                .streams
-                .get_mut(id)
-                .and_then(|o| o.as_mut())
-                .ok_or_else(|| HostError::Error("Invalid stream".to_string()))?;
-            stream
-                .write_all(text.as_bytes())
-                .map_err(|e| HostError::Error(format!("write error: {e}")))
+            if t.streams.get(id).and_then(|o| o.as_ref()).is_none() {
+                return Err(HostError::Error("Invalid stream".to_string()));
+            }
+            let mut written = 0usize;
+            let has_pending = t.outbox.get(&id).is_some_and(|b| !b.is_empty());
+            if !has_pending {
+                let mut error: Option<std::io::Error> = None;
+                {
+                    let stream = t
+                        .streams
+                        .get_mut(id)
+                        .and_then(|o| o.as_mut())
+                        .expect("stream checked");
+                    while written < bytes.len() {
+                        match stream.write(&bytes[written..]) {
+                            Ok(0) => break,
+                            Ok(n) => written += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = error {
+                    close_stream(&mut t, id);
+                    return Err(HostError::Error(format!("write error: {err}")));
+                }
+                if written == bytes.len() {
+                    t.outbox.remove(&id);
+                    return Ok(1);
+                }
+            }
+            t.outbox
+                .entry(id)
+                .or_default()
+                .extend_from_slice(&bytes[written..]);
+            match flush_stream(&mut t, id) {
+                Ok(true) => Ok(1),
+                Ok(false) => Ok(0),
+                Err(e) => {
+                    close_stream(&mut t, id);
+                    Err(HostError::Error(format!("write error: {e}")))
+                }
+            }
         })?;
-        Ok(Value::UNDEFINED)
+        Ok(Value::from_i32(status))
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_try_flush", 1, |_host, _this, args| {
+        let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
+        let status = NET.with(|n| {
+            let mut t = n.borrow_mut();
+            match flush_stream(&mut t, id) {
+                Ok(true) => {
+                    if t.ending.remove(&id) {
+                        close_stream(&mut t, id);
+                    }
+                    1
+                }
+                Ok(false) => 0,
+                Err(_) => {
+                    close_stream(&mut t, id);
+                    -1
+                }
+            }
+        });
+        Ok(Value::from_i32(status))
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_end", 1, |_host, _this, args| {
+        let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
+        let status = NET.with(|n| {
+            let mut t = n.borrow_mut();
+            match flush_stream(&mut t, id) {
+                Ok(true) => {
+                    close_stream(&mut t, id);
+                    1
+                }
+                Ok(false) => {
+                    t.ending.insert(id);
+                    0
+                }
+                Err(_) => {
+                    close_stream(&mut t, id);
+                    -1
+                }
+            }
+        });
+        Ok(Value::from_i32(status))
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_try_read", 1, |host, _this, args| {
+        let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
+        const MAX: usize = 65536;
+        let outcome: Result<Option<String>, String> = NET.with(|n| {
+            let mut t = n.borrow_mut();
+            if t.streams.get(id).and_then(|o| o.as_ref()).is_none() {
+                return Ok(Some(String::new()));
+            }
+            let mut buf = std::mem::take(&mut t.read_buf);
+            if buf.len() < MAX {
+                buf.resize(MAX, 0);
+            }
+            let read = {
+                let stream = t
+                    .streams
+                    .get_mut(id)
+                    .and_then(|o| o.as_mut())
+                    .expect("stream checked");
+                loop {
+                    match stream.read(&mut buf[..MAX]) {
+                        Ok(0) => break Ok(Some(String::new())),
+                        Ok(n) => {
+                            break Ok(Some(String::from_utf8_lossy(&buf[..n]).into_owned()));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(None),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => break Err(format!("read error: {e}")),
+                    }
+                }
+            };
+            t.read_buf = buf;
+            read
+        });
+        match outcome {
+            Ok(Some(text)) => host.intern_utf8(&text),
+            Ok(None) => Ok(Value::NULL),
+            Err(e) => Err(HostError::Error(e)),
+        }
     })?;
 
     ctx.register_global_fn("__atom_tcp_read", 1, |host, _this, args| {
         let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
-        let mut buf = vec![0u8; 8192];
-        let n = NET.with(|n| {
+        const MAX: usize = 8192;
+        let outcome: Result<String, String> = NET.with(|n| {
             let mut t = n.borrow_mut();
-            let stream = t
-                .streams
-                .get_mut(id)
-                .and_then(|o| o.as_mut())
-                .ok_or_else(|| HostError::Error("Invalid stream".to_string()))?;
-            stream
-                .read(&mut buf)
-                .map_err(|e| HostError::Error(format!("read error: {e}")))
-        })?;
-        host.intern_utf8(&String::from_utf8_lossy(&buf[..n]))
+            if t.streams.get(id).and_then(|o| o.as_ref()).is_none() {
+                return Err("Invalid stream".to_string());
+            }
+            let mut buf = std::mem::take(&mut t.read_buf);
+            if buf.len() < MAX {
+                buf.resize(MAX, 0);
+            }
+            let read = {
+                let stream = t
+                    .streams
+                    .get_mut(id)
+                    .and_then(|o| o.as_mut())
+                    .expect("stream checked");
+                stream.read(&mut buf[..MAX])
+            };
+            let text = match read {
+                Ok(n) => Ok(String::from_utf8_lossy(&buf[..n]).into_owned()),
+                Err(e) => Err(format!("read error: {e}")),
+            };
+            t.read_buf = buf;
+            text
+        });
+        let text = outcome.map_err(HostError::Error)?;
+        host.intern_utf8(&text)
     })?;
 
     ctx.register_global_fn("__atom_tcp_close", 1, |_host, _this, args| {
         let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
         NET.with(|n| {
-            if let Some(slot) = n.borrow_mut().streams.get_mut(id) {
-                *slot = None;
-            }
+            close_stream(&mut n.borrow_mut(), id);
         });
         Ok(Value::UNDEFINED)
     })?;
@@ -248,6 +539,34 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             }
             Err(err) => Err(HostError::Error(err)),
         }
+    })?;
+
+    ctx.register_global_fn("__atom_http_try_parse", 1, |host, _this, args| {
+        let raw = str_arg(host, args, 0)?;
+        let json = match parse_http_incremental(&raw) {
+            HttpParseOutcome::Incomplete => "{\"status\":\"incomplete\"}".to_string(),
+            HttpParseOutcome::Error(message) => {
+                format!("{{\"status\":\"error\",\"message\":{message:?}}}")
+            }
+            HttpParseOutcome::Complete {
+                method,
+                path,
+                version,
+                headers,
+                body,
+                consumed,
+            } => {
+                let hdrs = headers
+                    .iter()
+                    .map(|(k, v)| format!("{:?}:{:?}", k, v))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{{\"status\":\"complete\",\"method\":{method:?},\"url\":{path:?},\"version\":{version:?},\"headers\":{{{hdrs}}},\"body\":{body:?},\"consumed\":{consumed}}}"
+                )
+            }
+        };
+        host.intern_utf8(&json)
     })?;
 
     // UDP dgram
@@ -319,51 +638,181 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         const EventEmitter = globalThis.__nodeModules.events;
 
         // ND-10: net
+        function socketText(data) {
+            return Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
+        }
         class NetSocket extends EventEmitter {
-            constructor(id) {
+            constructor(id, blocking) {
                 super();
                 this._id = id;
+                this._blocking = !!blocking;
+                this._closed = false;
+                this._ending = false;
+                this._needsFlush = false;
+                this._dataHandler = null;
+                this._eofHandler = null;
             }
             write(data) {
-                __atom_tcp_write(this._id, Buffer.isBuffer(data) ? data.toString("utf8") : String(data));
-                return true;
+                if (this._closed) return false;
+                try {
+                    const status = __atom_tcp_write(this._id, socketText(data));
+                    this._needsFlush = status === 0;
+                    return true;
+                } catch (e) {
+                    this._forceClose();
+                    return false;
+                }
             }
             readOnce() {
                 const txt = __atom_tcp_read(this._id);
                 if (txt.length > 0) this.emit("data", Buffer.from(txt, "utf8"));
                 return txt;
             }
-            end(data) {
-                if (data !== undefined) this.write(data);
-                __atom_tcp_close(this._id);
-                this.emit("close");
+            _pump() {
+                while (!this._closed) {
+                    let chunk;
+                    try { chunk = __atom_tcp_try_read(this._id); }
+                    catch (e) { this._forceClose(); return; }
+                    if (chunk === null) break;
+                    if (chunk === "") { this._forceClose(); return; }
+                    if (this._dataHandler) {
+                        try { this._dataHandler(chunk); }
+                        catch (e) { this._forceClose(); return; }
+                    } else {
+                        this.emit("data", Buffer.from(chunk, "utf8"));
+                    }
+                }
+                if (!this._closed && (this._needsFlush || this._ending)) this._flush();
             }
-            destroy() { this.end(); }
+            _flush() {
+                if (this._closed || (!this._needsFlush && !this._ending)) return;
+                let status;
+                try { status = __atom_tcp_try_flush(this._id); }
+                catch (e) { this._forceClose(); return; }
+                if (status === 1) {
+                    this._needsFlush = false;
+                    if (this._ending) this._finishClose();
+                } else if (status < 0) {
+                    this._forceClose();
+                }
+            }
+            _pumpBlockingOnce() {
+                if (this._closed) return;
+                let txt;
+                try { txt = __atom_tcp_read(this._id); }
+                catch (e) { this._forceClose(); return; }
+                if (!txt || txt.length === 0) { this._forceClose(); return; }
+                if (this._dataHandler) {
+                    try { this._dataHandler(txt); }
+                    catch (e) { this._forceClose(); }
+                }
+            }
+            _notifyClose() {
+                const h = this._eofHandler;
+                this._eofHandler = null;
+                this._dataHandler = null;
+                if (h) { try { h(); } catch (e) {} }
+            }
+            _finishClose() {
+                if (this._closed) return;
+                this._closed = true;
+                __atom_tcp_close(this._id);
+                if (this._events && this._events.close) this.emit("close");
+                this._notifyClose();
+            }
+            _forceClose() {
+                if (this._closed) return;
+                this._closed = true;
+                __atom_tcp_close(this._id);
+                if (this._events && this._events.close) this.emit("close");
+                this._notifyClose();
+            }
+            end(data) {
+                if (this._closed) return;
+                if (data !== undefined && data !== null) this.write(data);
+                if (this._closed) return;
+                this._ending = true;
+                let status;
+                try { status = __atom_tcp_end(this._id); }
+                catch (e) { this._forceClose(); return; }
+                if (status === 1) this._finishClose();
+                else if (status < 0) this._forceClose();
+            }
+            destroy() { this._forceClose(); }
         }
+        globalThis.__atom_active_servers = globalThis.__atom_active_servers || [];
+        globalThis.__atom_active_sockets = globalThis.__atom_active_sockets || [];
+        globalThis.__atom_poll_io = () => {
+            for (const s of globalThis.__atom_active_servers.slice()) {
+                try { s._pollAccepts(); } catch (e) {}
+            }
+            const socks = globalThis.__atom_active_sockets;
+            for (let i = 0; i < socks.length; i++) {
+                const sock = socks[i];
+                if (!sock._closed) {
+                    try { sock._pump(); } catch (e) { sock._forceClose(); }
+                }
+            }
+            let w = 0;
+            for (let i = 0; i < socks.length; i++) {
+                if (!socks[i]._closed) socks[w++] = socks[i];
+            }
+            socks.length = w;
+            return globalThis.__atom_active_servers.length > 0 || socks.length > 0;
+        };
+        globalThis.__atom_poll_servers = () => { globalThis.__atom_poll_io(); };
+        globalThis.__atom_close_all_servers = () => {
+            for (const s of globalThis.__atom_active_servers.splice(0)) {
+                try { s.close(); } catch (e) {}
+            }
+            for (const sock of globalThis.__atom_active_sockets.splice(0)) {
+                try { sock._forceClose(); } catch (e) {}
+            }
+        };
         class NetServer extends EventEmitter {
             constructor(onConn) {
                 super();
                 if (typeof onConn === "function") this.on("connection", onConn);
                 this._id = -1;
+                this._v6_id = -1;
                 this._port = 0;
             }
             listen(port, host, cb) {
                 if (typeof host === "function") { cb = host; host = "127.0.0.1"; }
                 const info = JSON.parse(__atom_tcp_listen(host || "127.0.0.1", port || 0));
                 this._id = info.id;
+                this._v6_id = info.v6_id ?? -1;
                 this._port = info.port;
+                globalThis.__atom_active_servers.push(this);
                 if (typeof cb === "function") cb();
                 return this;
+            }
+            _pollAccepts() {
+                for (const lid of [this._id, this._v6_id]) {
+                    if (lid < 0) continue;
+                    while (true) {
+                        const sid = __atom_tcp_try_accept_one(lid);
+                        if (sid < 0) break;
+                        const sock = new NetSocket(sid, false);
+                        globalThis.__atom_active_sockets.push(sock);
+                        this.emit("connection", sock);
+                    }
+                }
             }
             address() { return { port: this._port, family: "IPv4", address: "127.0.0.1" }; }
             acceptOne() {
                 const sid = __atom_tcp_accept_one(this._id);
-                const sock = new NetSocket(sid);
+                const sock = new NetSocket(sid, true);
                 this.emit("connection", sock);
                 return sock;
             }
             close(cb) {
+                const idx = globalThis.__atom_active_servers.indexOf(this);
+                if (idx >= 0) globalThis.__atom_active_servers.splice(idx, 1);
                 if (this._id >= 0) __atom_tcp_close_listener(this._id);
+                if (this._v6_id >= 0) __atom_tcp_close_listener(this._v6_id);
+                this._id = -1;
+                this._v6_id = -1;
                 this.emit("close");
                 if (typeof cb === "function") cb();
             }
@@ -378,8 +827,8 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             Socket: NetSocket,
             Server: NetServer,
             createServer: (opts, cb) => new NetServer(typeof opts === "function" ? opts : cb),
-            connect: (port, host) => new NetSocket(__atom_tcp_connect(host || "127.0.0.1", port)),
-            createConnection: (port, host) => new NetSocket(__atom_tcp_connect(host || "127.0.0.1", port)),
+            connect: (port, host) => new NetSocket(__atom_tcp_connect(host || "127.0.0.1", port), true),
+            createConnection: (port, host) => new NetSocket(__atom_tcp_connect(host || "127.0.0.1", port), true),
             isIP,
             isIPv4,
             isIPv6,
@@ -402,45 +851,102 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         globalThis.__nodeModules["dns/promises"] = dnsMod.promises;
         globalThis.__nodeModules.tls = {
             createServer: (opts, cb) => new NetServer(cb),
-            connect: (opts) => new NetSocket(__atom_tcp_connect((opts && opts.host) || "127.0.0.1", opts && opts.port)),
+            connect: (opts) => new NetSocket(__atom_tcp_connect((opts && opts.host) || "127.0.0.1", opts && opts.port), true),
             TLSSocket: NetSocket,
         };
 
         // ND-12: http, https, fetch
         class IncomingMessage extends EventEmitter {
-            constructor(parsed) {
+            constructor(parsed, sock) {
                 super();
                 this.method = parsed.method;
                 this.url = parsed.url;
-                this.headers = parsed.headers;
+                this.headers = parsed.headers || {};
                 this.body = parsed.body;
                 this.statusCode = 200;
+                this.httpVersion = "1.1";
+                this.httpVersionMajor = 1;
+                this.httpVersionMinor = 1;
+                this.complete = true;
+                this.socket = sock || null;
+                this.connection = sock || null;
             }
+            resume() { return this; }
+            pause() { return this; }
+            pipe(dest) { return dest; }
         }
         class ServerResponse extends EventEmitter {
-            constructor(sock) {
+            constructor(sock, keepAlive) {
                 super();
                 this._sock = sock;
+                this._keepAlive = keepAlive !== false;
                 this.statusCode = 200;
+                this.statusMessage = undefined;
                 this._headers = { "content-type": "text/plain" };
-                this._sent = false;
+                this._chunks = null;
+                this.headersSent = false;
+                this.finished = false;
+                this.writableEnded = false;
             }
-            setHeader(k, v) { this._headers[String(k).toLowerCase()] = String(v); }
-            getHeader(k) { return this._headers[String(k).toLowerCase()]; }
-            writeHead(code, headers) {
+            setHeader(k, v) {
+                const name = typeof k === "string" ? k.toLowerCase() : String(k).toLowerCase();
+                this._headers[name] = typeof v === "string" ? v : String(v);
+            }
+            getHeader(k) { return this._headers[typeof k === "string" ? k.toLowerCase() : String(k).toLowerCase()]; }
+            getHeaders() { return Object.assign({}, this._headers); }
+            hasHeader(k) { return Object.prototype.hasOwnProperty.call(this._headers, typeof k === "string" ? k.toLowerCase() : String(k).toLowerCase()); }
+            removeHeader(k) { delete this._headers[typeof k === "string" ? k.toLowerCase() : String(k).toLowerCase()]; }
+            setTimeout() { return this; }
+            writeHead(code, msg, headers) {
                 this.statusCode = code;
+                if (typeof msg === "string") {
+                    this.statusMessage = msg;
+                } else if (msg && typeof msg === "object") {
+                    headers = msg;
+                }
                 if (headers) for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
                 return this;
             }
-            end(body) {
-                const payload = body === undefined ? "" : String(body);
-                if (!this._headers["content-length"]) this._headers["content-length"] = String(payload.length);
-                let raw = "HTTP/1.1 " + this.statusCode + " OK\r\n";
-                for (const k of Object.keys(this._headers)) raw += k + ": " + this._headers[k] + "\r\n";
+            write(chunk) {
+                if (chunk !== undefined && chunk !== null) {
+                    if (!this._chunks) this._chunks = [];
+                    this._chunks.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+                }
+                return true;
+            }
+            end(body, encoding, cb) {
+                if (typeof body === "function") { cb = body; body = undefined; }
+                else if (typeof encoding === "function") { cb = encoding; }
+                let payload = !this._chunks || this._chunks.length === 0 ? "" : this._chunks.join("");
+                if (body !== undefined && body !== null) {
+                    if (typeof body === "string") payload += body;
+                    else if (Buffer.isBuffer(body)) payload += body.toString("utf8");
+                    else if (body instanceof Uint8Array) payload += Buffer.from(body).toString("utf8");
+                    else payload += String(body);
+                }
+                const headers = this._headers;
+                if (!headers["content-length"]) {
+                    headers["content-length"] = typeof payload === "string" && payload.length < 128
+                        ? String(__atom_utf8_byte_length(payload))
+                        : String(Buffer.byteLength(payload, "utf8"));
+                }
+                const requestedConn = headers["connection"] ? String(headers["connection"]).toLowerCase() : "";
+                const keepAlive = this._keepAlive && requestedConn !== "close";
+                if (!headers["connection"]) {
+                    headers["connection"] = keepAlive ? "keep-alive" : "close";
+                }
+                let raw = "HTTP/1.1 " + this.statusCode + " " + (this.statusMessage || "OK") + "\r\n";
+                for (const k of Object.keys(headers)) raw += k + ": " + headers[k] + "\r\n";
                 raw += "\r\n" + payload;
-                if (this._sock) this._sock.end(raw);
-                this._sent = true;
-                this.emit("finish");
+                this.headersSent = true;
+                this.finished = true;
+                this.writableEnded = true;
+                if (this._sock) {
+                    if (keepAlive) this._sock.write(raw);
+                    else this._sock.end(raw);
+                }
+                if (this._events && this._events.finish) this.emit("finish");
+                if (typeof cb === "function") cb();
                 return this;
             }
         }
@@ -450,15 +956,49 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             parseRequestStrict: (raw) => JSON.parse(__atom_http_parse_strict(String(raw))),
             createServer: (handler) => {
                 const srv = new NetServer((sock) => {
-                    const raw = __atom_tcp_read(sock._id);
-                    try {
-                        const parsed = JSON.parse(__atom_http_parse_strict(raw));
-                        const req = new IncomingMessage(parsed);
-                        const res = new ServerResponse(sock);
-                        if (typeof handler === "function") handler(req, res);
-                    } catch (e) {
-                        sock.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
-                    }
+                    const conn = {
+                        buffer: "",
+                        closed: false,
+                        onData(chunk) {
+                            if (this.closed) return;
+                            this.buffer += chunk;
+                            this.process();
+                        },
+                        onClose() {
+                            this.closed = true;
+                            this.buffer = "";
+                        },
+                        process() {
+                            while (!this.closed) {
+                                const outcome = JSON.parse(__atom_http_try_parse(this.buffer));
+                                if (outcome.status === "incomplete") return;
+                                if (outcome.status === "error") {
+                                    this.closed = true;
+                                    try { sock.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"); } catch (e) {}
+                                    return;
+                                }
+                                this.buffer = this.buffer.slice(outcome.consumed);
+                                const connHeader = outcome.headers && outcome.headers.connection ? String(outcome.headers.connection).toLowerCase() : "";
+                                const keepAlive = outcome.version === "HTTP/1.1" ? !connHeader.includes("close") : connHeader.includes("keep-alive");
+                                const req = new IncomingMessage(outcome, sock);
+                                const res = new ServerResponse(sock, keepAlive);
+                                req.res = res;
+                                res.req = req;
+                                try {
+                                    if (typeof handler === "function") handler(req, res);
+                                    else { res.statusCode = 404; res.end(); }
+                                } catch (e) {
+                                    try { res.statusCode = 500; res.end("Internal Server Error"); } catch (e2) {}
+                                    return;
+                                }
+                                if (!res.finished) return;
+                                if (!keepAlive) { this.closed = true; return; }
+                            }
+                        },
+                    };
+                    sock._dataHandler = (chunk) => conn.onData(chunk);
+                    sock._eofHandler = () => conn.onClose();
+                    if (sock._blocking) sock._pumpBlockingOnce();
                 });
                 return srv;
             },

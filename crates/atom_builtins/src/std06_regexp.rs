@@ -736,7 +736,7 @@ pub fn alloc_regexp(
     let data = RegExpData {
         source: pattern.to_vec(),
         flags_str: canon.clone(),
-        flags,
+        flags: flags.clone(),
         ast,
         group_count,
         group_names,
@@ -749,6 +749,69 @@ pub fn alloc_regexp(
     let fg = host.roots().pin(fl_val);
     set_data_prop(host, obj, "source", src_val, false, false, true)?;
     set_data_prop(host, obj, "flags", fl_val, false, false, true)?;
+    set_data_prop(
+        host,
+        obj,
+        "global",
+        Value::from_bool(flags.global),
+        false,
+        false,
+        true,
+    )?;
+    set_data_prop(
+        host,
+        obj,
+        "ignoreCase",
+        Value::from_bool(flags.ignore_case),
+        false,
+        false,
+        true,
+    )?;
+    set_data_prop(
+        host,
+        obj,
+        "multiline",
+        Value::from_bool(flags.multiline),
+        false,
+        false,
+        true,
+    )?;
+    set_data_prop(
+        host,
+        obj,
+        "dotAll",
+        Value::from_bool(flags.dot_all),
+        false,
+        false,
+        true,
+    )?;
+    set_data_prop(
+        host,
+        obj,
+        "unicode",
+        Value::from_bool(flags.unicode),
+        false,
+        false,
+        true,
+    )?;
+    set_data_prop(
+        host,
+        obj,
+        "sticky",
+        Value::from_bool(flags.sticky),
+        false,
+        false,
+        true,
+    )?;
+    set_data_prop(
+        host,
+        obj,
+        "hasIndices",
+        Value::from_bool(flags.has_indices),
+        false,
+        false,
+        true,
+    )?;
     set_data_prop(
         host,
         obj,
@@ -798,18 +861,13 @@ fn exec_internal(
     let id = get_regexp_id(host, re_val)?;
     let last_idx_val = host.get_property(re_val, &key("lastIndex"))?;
     let mut last_idx = to_length(host, last_idx_val)?;
-    let (flags, ast, group_count, group_names) = {
+    let flags = {
         let cell = host.heap().get(id).expect("alive");
         let HeapCell::Builtin(b) = cell.data() else {
             unreachable!()
         };
         let re = b.as_any().downcast_ref::<RegExpData>().expect("RegExpData");
-        (
-            re.flags.clone(),
-            re.ast.clone(),
-            re.group_count,
-            re.group_names.clone(),
-        )
+        re.flags.clone()
     };
     if !flags.global && !flags.sticky {
         last_idx = 0;
@@ -821,17 +879,34 @@ fn exec_internal(
         return Ok(None);
     }
     let max_start = if flags.sticky { last_idx } else { input.len() };
-    for start in last_idx..=max_start {
-        for alt in &ast {
-            let mut caps = vec![None; group_count + 1];
-            if let Some(end) = match_seq(alt, input, start, &flags, &mut caps) {
-                caps[0] = Some((start, end));
-                if flags.global || flags.sticky {
-                    host.set_property(re_val, &key("lastIndex"), Value::from_f64(end as f64))?;
+    let mut found: Option<(usize, usize, Vec<Option<(usize, usize)>>, Vec<(usize, String)>)> = None;
+    {
+        let cell = host.heap().get(id).expect("alive");
+        let HeapCell::Builtin(b) = cell.data() else {
+            unreachable!()
+        };
+        let re = b.as_any().downcast_ref::<RegExpData>().expect("RegExpData");
+        'search: for start in last_idx..=max_start {
+            for alt in &re.ast {
+                let mut caps = vec![None; re.group_count + 1];
+                if let Some(end) = match_seq(alt, input, start, &flags, &mut caps) {
+                    caps[0] = Some((start, end));
+                    let names = if re.group_names.is_empty() {
+                        Vec::new()
+                    } else {
+                        re.group_names.clone()
+                    };
+                    found = Some((start, end, caps, names));
+                    break 'search;
                 }
-                return Ok(Some((start, end, caps, group_names)));
             }
         }
+    }
+    if let Some((start, end, caps, names)) = found {
+        if flags.global || flags.sticky {
+            host.set_property(re_val, &key("lastIndex"), Value::from_f64(end as f64))?;
+        }
+        return Ok(Some((start, end, caps, names)));
     }
     if flags.global || flags.sticky {
         host.set_property(re_val, &key("lastIndex"), Value::from_i32(0))?;

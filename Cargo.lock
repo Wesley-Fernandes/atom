@@ -36,6 +36,7 @@ dependencies = [
 name = "atom_cli"
 version = "0.1.15"
 dependencies = [
+ "atom_node",
  "atom_runtime",
  "atom_vm",
 ]
@@ -89,6 +90,7 @@ dependencies = [
 name = "atom_node"
 version = "0.1.15"
 dependencies = [
+ "atom_objects",
  "atom_runtime",
  "atom_vm",
 ]
