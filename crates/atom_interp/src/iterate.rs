@@ -2,7 +2,7 @@
 //! `IteratorRest` e coleta de iteráveis.
 
 use atom_bytecode::Op;
-use atom_objects::PropertyKey;
+use atom_objects::{BuiltinIterable, HeapCell, PropertyKey};
 use atom_value::Value;
 
 use crate::RuntimeError;
@@ -33,7 +33,52 @@ fn create_iterator(
     Ok(object)
 }
 
-/// Obtém um iterador para `source` (arrays, strings, geradores e objetos com `next`).
+fn builtin_iterable_snapshot(
+    rt: &crate::runtime::Runtime,
+    value: Value,
+) -> Option<BuiltinIterable> {
+    let cell = value.as_cell()?;
+    match rt.heap.get(cell).map(|cell| cell.data()) {
+        Some(HeapCell::Builtin(payload)) => payload.iterable_snapshot(),
+        _ => None,
+    }
+}
+
+fn snapshot_to_array(
+    interp: &mut Interpreter,
+    snapshot: BuiltinIterable,
+) -> Result<Value, RuntimeError> {
+    let rt = &mut interp.runtime;
+    let array = alloc_array_value(rt)?;
+    let array_guard = rt.roots.pin(array);
+    match snapshot {
+        BuiltinIterable::Values(values) => {
+            for (index, value) in values.into_iter().enumerate() {
+                let value_guard = rt.roots.pin(value);
+                atom_objects::array_set(&mut rt.heap, array, index as u32, value)?;
+                drop(value_guard);
+            }
+        }
+        BuiltinIterable::Entries(entries) => {
+            for (index, (key, value)) in entries.into_iter().enumerate() {
+                let key_guard = rt.roots.pin(key);
+                let value_guard = rt.roots.pin(value);
+                let pair = alloc_array_value(rt)?;
+                let pair_guard = rt.roots.pin(pair);
+                atom_objects::array_set(&mut rt.heap, pair, 0, key)?;
+                atom_objects::array_set(&mut rt.heap, pair, 1, value)?;
+                atom_objects::array_set(&mut rt.heap, array, index as u32, pair)?;
+                drop(pair_guard);
+                drop(value_guard);
+                drop(key_guard);
+            }
+        }
+    }
+    drop(array_guard);
+    Ok(array)
+}
+
+/// Obtém um iterador para `source` (arrays, strings, geradores, Map/Set e objetos com `next`).
 pub(crate) fn get_iterator(interp: &mut Interpreter, source: Value) -> Result<Value, RuntimeError> {
     if source.is_null() || source.is_undefined() {
         return Err(RuntimeError::TypeError(format!(
@@ -53,6 +98,13 @@ pub(crate) fn get_iterator(interp: &mut Interpreter, source: Value) -> Result<Va
     }
     if hidden_get(&interp.runtime, source, "gen") == Some(Value::TRUE) {
         return create_iterator(interp, source, KIND_NEXT);
+    }
+    if let Some(snapshot) = builtin_iterable_snapshot(&interp.runtime, source) {
+        let array = snapshot_to_array(interp, snapshot)?;
+        let array_guard = interp.runtime.roots.pin(array);
+        let iterator = create_iterator(interp, array, KIND_ARRAY)?;
+        drop(array_guard);
+        return Ok(iterator);
     }
     if is_object_like(&interp.runtime, source) {
         let next_key = PropertyKey::from_utf8("next");

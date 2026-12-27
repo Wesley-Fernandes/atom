@@ -93,6 +93,7 @@ impl Value {
         Self(TAG_REGION_MASK | (tag << TAG_SHIFT))
     }
 
+    #[inline]
     const fn is_tagged_bits(bits: u64) -> bool {
         bits & TAG_REGION_MASK == TAG_REGION_MASK
     }
@@ -113,16 +114,19 @@ impl Value {
     }
 
     /// Cria um booleano.
+    #[inline]
     pub const fn from_bool(value: bool) -> Self {
         if value { Self::TRUE } else { Self::FALSE }
     }
 
     /// Cria um imediato `int32`.
+    #[inline]
     pub const fn from_i32(value: i32) -> Self {
         Self(Self::immediate(TAG_INT32).0 | value as u32 as u64)
     }
 
     /// Cria uma referência a célula do heap.
+    #[inline]
     pub const fn from_cell(cell: CellId) -> Self {
         Self(Self::immediate(TAG_CELL).0 | cell.get() as u64)
     }
@@ -132,6 +136,7 @@ impl Value {
     /// NaNs viram o NaN quieto canônico positivo; `-0.0` é preservado como
     /// double; inteiros exatos em `[-2^31, 2^31-1]` viram `int32`; os demais
     /// valores guardam os bits IEEE-754 originais.
+    #[inline]
     pub fn from_f64(value: f64) -> Self {
         if value.is_nan() {
             return Self(CANONICAL_NAN_BITS);
@@ -188,6 +193,7 @@ impl Value {
         self.0
     }
 
+    #[inline]
     const fn tag(self) -> Option<u64> {
         if !Self::is_tagged_bits(self.0) || self.0 & RESERVED_GAP_MASK != 0 {
             return None;
@@ -212,46 +218,55 @@ impl Value {
     }
 
     /// Retorna `true` se o valor é `undefined`.
+    #[inline]
     pub const fn is_undefined(self) -> bool {
         self.0 == Self::UNDEFINED.0
     }
 
     /// Retorna `true` se o valor é `null`.
+    #[inline]
     pub const fn is_null(self) -> bool {
         self.0 == Self::NULL.0
     }
 
     /// Retorna `true` se o valor é booleano.
+    #[inline]
     pub const fn is_boolean(self) -> bool {
         self.0 == Self::TRUE.0 || self.0 == Self::FALSE.0
     }
 
     /// Retorna `true` se o valor é o buraco de array (`empty`).
+    #[inline]
     pub const fn is_empty(self) -> bool {
         self.0 == Self::EMPTY.0
     }
 
     /// Retorna `true` se o valor é um imediato `int32`.
+    #[inline]
     pub const fn is_int32(self) -> bool {
         matches!(self.tag(), Some(TAG_INT32))
     }
 
     /// Retorna `true` se o valor é um double (inclusive `-0.0` e NaN).
+    #[inline]
     pub const fn is_double(self) -> bool {
         !Self::is_tagged_bits(self.0)
     }
 
     /// Retorna `true` se o valor é numérico (`int32` ou double).
+    #[inline]
     pub const fn is_number(self) -> bool {
         self.is_int32() || self.is_double()
     }
 
     /// Retorna `true` se o valor referencia uma célula do heap.
+    #[inline]
     pub const fn is_cell(self) -> bool {
         matches!(self.tag(), Some(TAG_CELL))
     }
 
     /// Retorna o booleano representado, se houver.
+    #[inline]
     pub const fn as_bool(self) -> Option<bool> {
         if self.0 == Self::TRUE.0 {
             Some(true)
@@ -263,6 +278,7 @@ impl Value {
     }
 
     /// Retorna o `int32` representado, se houver (não converte doubles).
+    #[inline]
     pub const fn as_int32(self) -> Option<i32> {
         if self.is_int32() {
             Some((self.0 & PAYLOAD_MASK) as u32 as i32)
@@ -272,6 +288,7 @@ impl Value {
     }
 
     /// Retorna a célula referenciada, se houver.
+    #[inline]
     pub const fn as_cell(self) -> Option<CellId> {
         if self.is_cell() {
             CellId::new((self.0 & PAYLOAD_MASK) as u32)
@@ -285,6 +302,7 @@ impl Value {
     /// Fora da região de tags os bits são interpretados como IEEE-754; um
     /// `int32` é convertido exatamente. Valores não numéricos e qualquer
     /// padrão tagueado desconhecido retornam erro (nunca um NaN silencioso).
+    #[inline]
     pub fn as_f64(self) -> Result<f64, ValueError> {
         if !Self::is_tagged_bits(self.0) {
             return Ok(f64::from_bits(self.0));

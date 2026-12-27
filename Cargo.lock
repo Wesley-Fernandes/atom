@@ -65,8 +65,10 @@ dependencies = [
  "atom_bytecode",
  "atom_compiler",
  "atom_gc",
+ "atom_jit",
  "atom_objects",
  "atom_value",
+ "num-bigint",
 ]
 
 [[package]]

@@ -6,6 +6,31 @@ use atom_value::{CellId, Value};
 
 use crate::{JsHeap, ObjectError, PropertyKey, ShapeTable};
 
+/// Instantâneo de um objeto iterável nativo (`Map`/`Set`) para o protocolo de iteração.
+#[derive(Debug, Clone)]
+pub enum BuiltinIterable {
+    /// Coleção de valores (iteração de `Set`).
+    Values(Vec<Value>),
+    /// Coleção de pares chave/valor (iteração de `Map`).
+    Entries(Vec<(Value, Value)>),
+}
+
+/// Plano de escrita indexada devolvido por um payload exótico (ex.: `TypedArray`).
+///
+/// A escrita acontece em duas fases para evitar empréstimo duplo do heap: o
+/// payload do objeto calcula o plano; o buffer grava os bytes depois.
+#[derive(Debug, Clone, Copy)]
+pub struct IndexedWrite {
+    /// Célula do buffer alvo.
+    pub buffer: CellId,
+    /// Deslocamento em bytes dentro do buffer.
+    pub offset: usize,
+    /// Quantidade de bytes válidos em `bytes` (`0` = escrita ignorada).
+    pub len: u8,
+    /// Bytes codificados conforme o tipo do elemento.
+    pub bytes: [u8; 8],
+}
+
 /// Payload extensível de objetos nativos da biblioteca padrão (`Map`, `Set`,
 /// `RegExp`, `Date`, `ArrayBuffer`, `TypedArray`, `Proxy`, etc.).
 pub trait BuiltinPayload: fmt::Debug + Any {
@@ -14,6 +39,31 @@ pub trait BuiltinPayload: fmt::Debug + Any {
     fn trace_ephemerons(&self, _out: &mut Vec<(CellId, Value)>) {}
 
     fn sweep_weak(&mut self, _alive: &dyn Fn(CellId) -> bool) {}
+
+    /// Itens iteráveis da coleção (`None` quando o payload não é iterável).
+    fn iterable_snapshot(&self) -> Option<BuiltinIterable> {
+        None
+    }
+
+    /// `true` se o payload trata acesso por índice inteiro (ex.: `TypedArray`).
+    fn supports_indexed(&self) -> bool {
+        false
+    }
+
+    /// Leitura de índice canônico. `None` = payload não trata índices.
+    fn indexed_get(&self, _heap: &JsHeap, _index: u32) -> Option<Result<Value, HostError>> {
+        None
+    }
+
+    /// Prepara uma escrita indexada. `None` = payload não trata índices.
+    fn indexed_write(&self, _index: u32, _value: f64) -> Option<Result<IndexedWrite, HostError>> {
+        None
+    }
+
+    /// Grava bytes em um armazenamento (ex.: `ArrayBuffer`). `Ok(true)` se tratado.
+    fn write_bytes_at(&mut self, _offset: usize, _bytes: &[u8]) -> Result<bool, HostError> {
+        Ok(false)
+    }
 
     fn as_any(&self) -> &dyn Any;
 

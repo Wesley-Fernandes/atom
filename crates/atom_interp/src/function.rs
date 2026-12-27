@@ -103,15 +103,15 @@ impl Interpreter {
         Ok(function)
     }
 
-    fn read_closure_env(&self, function: Value) -> Option<atom_value::CellId> {
-        hidden_get(&self.runtime, function, "env")
+    pub(crate) fn read_closure_env(&self, function: Value) -> Option<atom_value::CellId> {
+        crate::object::hidden_get_key(&self.runtime, function, &self.runtime.hidden_keys.env)
             .and_then(|value| value.as_cell())
             .or(self.runtime.global_env)
     }
 
     fn bind_arguments(
         &mut self,
-        env_cell: atom_value::CellId,
+        env_cell: Option<atom_value::CellId>,
         args: &[Value],
         declare: bool,
     ) -> Result<Value, RuntimeError> {
@@ -121,8 +121,8 @@ impl Interpreter {
         for (index, value) in args.iter().enumerate() {
             atom_objects::array_set(&mut rt.heap, array, index as u32, *value)?;
         }
-        if declare {
-            env::declare_binding(rt, env_cell, &units_of("arguments"), true, true, array)?;
+        if declare && let Some(cell) = env_cell {
+            env::declare_binding(rt, cell, &units_of("arguments"), true, true, array)?;
         }
         drop(guard);
         Ok(array)
@@ -164,16 +164,36 @@ impl Interpreter {
         } else {
             (parent_env, None)
         };
-        let env_cell = env::create_env(&mut self.runtime, outer_env, true, None)?;
-        let env_guard = self.runtime.roots.pin(Value::from_cell(env_cell));
-        drop(func_env_guard);
+        let (env_cell, env_guard) = if info.has_env {
+            let cell = env::create_env_slots(
+                &mut self.runtime,
+                outer_env,
+                true,
+                None,
+                info.env_key,
+                usize::from(info.env_slots),
+            )?;
+            let guard = self.runtime.roots.pin(Value::from_cell(cell));
+            (Some(cell), Some(guard))
+        } else {
+            (outer_env, None)
+        };
+        let need_arguments = info.uses_arguments;
         let arguments_array = match args_array {
             Some(array) => array,
-            None => self.bind_arguments(env_cell, args, !is_arrow)?,
+            None if need_arguments => {
+                let declare = info.uses_arguments && !is_arrow && info.has_env;
+                self.bind_arguments(env_cell, args, declare)?
+            }
+            None => Value::UNDEFINED,
         };
         let arguments_guard = self.runtime.roots.pin(arguments_array);
+        let env_value = match env_cell {
+            Some(cell) => Value::from_cell(cell),
+            None => Value::UNDEFINED,
+        };
         let state = FrameState {
-            env: Value::from_cell(env_cell),
+            env: env_value,
             callee: function,
             this: this_value,
             new_target: new_target_value,
@@ -186,13 +206,14 @@ impl Interpreter {
         } else {
             Value::UNDEFINED
         };
-        self.stack.push_call(info, caller_index, state, false)?;
+        self.stack.push_call(info, caller_index, state, false, args)?;
         if let Some(frame) = self.stack.top() {
             frame.set_generator(Value::UNDEFINED);
             frame.set_internal(crate::stack::INTERNAL_RESERVED, derived_fields);
         }
         drop(arguments_guard);
         drop(env_guard);
+        drop(func_env_guard);
         Ok(())
     }
 
@@ -308,6 +329,28 @@ impl Interpreter {
         args: &[Value],
         construct: bool,
     ) -> Result<Value, RuntimeError> {
+        self.invoke_callable_inner(function, this, args, construct, true)
+    }
+
+    /// Chamada feita pelo helper de `Call` do JIT: é uma chamada JS comum,
+    /// então não conta no limite de aninhamento nativo (recursão legítima).
+    pub(crate) fn invoke_callable_from_jit(
+        &mut self,
+        function: Value,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, RuntimeError> {
+        self.invoke_callable_inner(function, this, args, false, false)
+    }
+
+    fn invoke_callable_inner(
+        &mut self,
+        function: Value,
+        this: Value,
+        args: &[Value],
+        construct: bool,
+        limit_depth: bool,
+    ) -> Result<Value, RuntimeError> {
         if let Some(host_idx) = object::host_native_id(&self.runtime, function) {
             let func = self.runtime.host_natives[host_idx];
             if construct {
@@ -340,7 +383,7 @@ impl Interpreter {
                 "valor não é uma função".to_string(),
             ));
         };
-        if self.native_depth >= MAX_NATIVE_DEPTH {
+        if limit_depth && self.native_depth >= MAX_NATIVE_DEPTH {
             return Err(RuntimeError::RangeError(
                 "limite de aninhamento de chamadas nativas excedido".to_string(),
             ));
@@ -370,9 +413,13 @@ impl Interpreter {
         } else {
             self.push_nested(function, info, this, args, false, Value::UNDEFINED)?;
         }
-        self.native_depth += 1;
+        if limit_depth {
+            self.native_depth += 1;
+        }
         let result = self.run_until_nested_root();
-        self.native_depth -= 1;
+        if limit_depth {
+            self.native_depth -= 1;
+        }
         match result {
             Ok(value) => {
                 while self.stack.depth() > base_depth {
@@ -389,7 +436,7 @@ impl Interpreter {
         }
     }
 
-    fn push_nested(
+    pub(crate) fn push_nested(
         &mut self,
         function: Value,
         info: Rc<FunctionInfo>,
@@ -422,13 +469,34 @@ impl Interpreter {
         } else {
             (parent_env, None)
         };
-        let env_cell = env::create_env(&mut self.runtime, outer_env, true, None)?;
-        let env_guard = self.runtime.roots.pin(Value::from_cell(env_cell));
-        drop(func_env_guard);
-        let arguments_array = self.bind_arguments(env_cell, args, !is_arrow)?;
+        let (env_cell, env_guard) = if info.has_env {
+            let cell = env::create_env_slots(
+                &mut self.runtime,
+                outer_env,
+                true,
+                None,
+                info.env_key,
+                usize::from(info.env_slots),
+            )?;
+            let guard = self.runtime.roots.pin(Value::from_cell(cell));
+            (Some(cell), Some(guard))
+        } else {
+            (outer_env, None)
+        };
+        let need_arguments = info.uses_arguments;
+        let arguments_array = if need_arguments {
+            let declare = info.uses_arguments && !is_arrow && info.has_env;
+            self.bind_arguments(env_cell, args, declare)?
+        } else {
+            Value::UNDEFINED
+        };
         let arguments_guard = self.runtime.roots.pin(arguments_array);
+        let env_value = match env_cell {
+            Some(cell) => Value::from_cell(cell),
+            None => Value::UNDEFINED,
+        };
         let state = FrameState {
-            env: Value::from_cell(env_cell),
+            env: env_value,
             callee: function,
             this: this_value,
             new_target: new_target_value,
@@ -436,44 +504,30 @@ impl Interpreter {
             is_construct: construct,
         };
         let caller_index = self.stack.depth().checked_sub(1);
-        self.stack.push_call(info, caller_index, state, true)?;
+        self.stack.push_call(info, caller_index, state, true, args)?;
         drop(arguments_guard);
         drop(env_guard);
+        drop(func_env_guard);
         Ok(())
     }
 
-    /// Lê o argumento `index` do array de `arguments` do frame atual.
+    /// Lê o argumento `index` passado ao frame atual.
     pub(crate) fn load_argument(&self, index: u32) -> Result<Value, RuntimeError> {
         let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
-        let arguments = frame.arguments();
-        if !self.runtime.is_array(arguments) {
-            return Ok(Value::UNDEFINED);
-        }
-        Ok(
-            atom_objects::array_get(&self.runtime.heap, arguments, index)
-                .unwrap_or(Value::UNDEFINED),
-        )
+        Ok(frame.arg(index))
     }
 
     /// Cria um array com os argumentos a partir de `start`.
     pub(crate) fn rest_arguments(&mut self, start: u32) -> Result<Value, RuntimeError> {
-        let length = {
+        let values = {
             let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
-            let arguments = frame.arguments();
-            atom_objects::array_length(&self.runtime.heap, arguments).unwrap_or(0)
+            frame.args_from(start)
         };
         let rt = &mut self.runtime;
         let result = alloc_array_value(rt)?;
         let guard = rt.roots.pin(result);
-        let arguments = self
-            .stack
-            .top()
-            .ok_or(RuntimeError::MissingFrame)?
-            .arguments();
-        for index in start..length {
-            let value =
-                atom_objects::array_get(&rt.heap, arguments, index).unwrap_or(Value::UNDEFINED);
-            atom_objects::array_set(&mut rt.heap, result, index - start, value)?;
+        for (offset, value) in values.into_iter().enumerate() {
+            atom_objects::array_set(&mut rt.heap, result, offset as u32, value)?;
         }
         drop(guard);
         Ok(result)

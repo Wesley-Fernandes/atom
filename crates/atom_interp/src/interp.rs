@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use atom_bytecode::{Constant, FunctionInfo, Op, decode_instruction, verify};
+use atom_bytecode::{Constant, FunctionInfo, Op, decode_verified, verify};
 use atom_gc::RootSet;
 use atom_objects::JsHeap;
 use atom_value::Value;
@@ -11,13 +11,14 @@ use crate::RuntimeError;
 use crate::builtins::ErrorKind;
 use crate::ops;
 use crate::runtime::Runtime;
-use crate::stack::{DEFAULT_SLOT_LIMIT, DEFAULT_STACK_LIMIT, Frame, FrameState, VmStack};
+use crate::stack::{DEFAULT_SLOT_LIMIT, DEFAULT_STACK_LIMIT, Frame, FrameKind, FrameState, VmStack};
 
 /// Máquina virtual de bytecode do ATOM.
 pub struct Interpreter {
     pub(crate) stack: VmStack,
     pub(crate) runtime: Runtime,
     pub(crate) native_depth: usize,
+    pub(crate) jit: crate::jit::JitCache,
 }
 
 impl std::fmt::Debug for Interpreter {
@@ -48,6 +49,7 @@ impl Interpreter {
             stack,
             runtime,
             native_depth: 0,
+            jit: crate::jit::JitCache::new(),
         }
     }
 
@@ -155,7 +157,7 @@ impl Interpreter {
         } else {
             None
         };
-        self.stack.push_call(function, None, state, true)?;
+        self.stack.push_call(function, None, state, true, &[])?;
         let res = self.run_loop();
         if let (Some(name), Some(start)) = (fn_name.as_deref(), start) {
             self.runtime.profiler.record_duration(name, start);
@@ -166,29 +168,51 @@ impl Interpreter {
     /// Executa o loop até um frame `nested_root` retornar ou um erro sair.
     pub(crate) fn run_loop(&mut self) -> Result<Value, RuntimeError> {
         loop {
-            if self.stack.is_empty() {
-                return Err(RuntimeError::MissingFrame);
-            }
             let fetched = {
-                let frame = self.frame()?;
+                let frame = self.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
                 let pc = frame.pc();
-                let code = &frame.function().code;
-                if pc >= code.len() {
+                if pc >= frame.function().code.len() {
                     None
                 } else {
-                    let (op, args, len) = decode_instruction(code, pc).ok_or_else(|| {
-                        RuntimeError::InvalidBytecode(format!("opcode inválido em pc {pc}"))
-                    })?;
-                    Some((pc, op, args, len))
+                    let is_first =
+                        pc == 0 && frame.kind() == FrameKind::Interpreter && frame.entry_pending;
+                    let (op, args, len) = {
+                        let code = &frame.function().code;
+                        decode_verified(code, pc)
+                    };
+                    if !is_first {
+                        frame.fault_pc = pc;
+                        frame.set_pc(pc + len);
+                    }
+                    Some((pc, is_first, op, args, len))
                 }
             };
-            let Some((pc, op, args, len)) = fetched else {
+            let Some((pc, is_first, op, args, len)) = fetched else {
                 if let Some(result) = self.finish_frame(Value::UNDEFINED)? {
                     return Ok(result);
                 }
                 continue;
             };
-            {
+            if is_first {
+                if let Some(frame) = self.stack.top_mut() {
+                    frame.entry_pending = false;
+                }
+                match self.try_jit_top_frame() {
+                    Ok(Some(outcome)) => match outcome {
+                        Some(result) => return Ok(result),
+                        None => continue,
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        if let Some(frame) = self.stack.top_mut() {
+                            frame.fault_pc = pc;
+                        }
+                        if let Some(result) = self.handle_error(error)? {
+                            return Ok(result);
+                        }
+                        continue;
+                    }
+                }
                 let frame = self.frame_mut()?;
                 frame.fault_pc = pc;
                 frame.set_pc(pc + len);
@@ -227,6 +251,10 @@ impl Interpreter {
                 let value = match function.constants.get(index as usize) {
                     Some(Constant::Number(number)) => Value::from_f64(*number),
                     Some(Constant::String(units)) => self.runtime.intern_units(units)?,
+                    Some(Constant::BigInt(units)) => {
+                        let bi = crate::bigint::parse_bigint_units(units)?;
+                        crate::bigint::alloc_bigint(&mut self.runtime, &bi)?
+                    }
                     None => return Err(RuntimeError::InvalidConstant { pc, index }),
                 };
                 self.set_acc(value)?;
@@ -241,6 +269,29 @@ impl Interpreter {
                 if !self.frame()?.set_register(register, value) {
                     return Err(RuntimeError::InvalidRegister { pc, register });
                 }
+            }
+            Op::LoadTdz => {
+                let register = args[0] as u16;
+                if !self.frame()?.set_register(register, Value::EMPTY) {
+                    return Err(RuntimeError::InvalidRegister { pc, register });
+                }
+            }
+            Op::LoadRegTdz => {
+                let value = self.read_register(pc, args[0])?;
+                if value.is_empty() {
+                    let function = self.current_function()?;
+                    let units = crate::vm_ops::constant_units_of(&function, pc, args[1])?;
+                    return Err(RuntimeError::ReferenceError(format!(
+                        "Cannot access '{}' before initialization",
+                        String::from_utf16_lossy(units)
+                    )));
+                }
+                self.set_acc(value)?;
+            }
+            Op::ThrowTypeError => {
+                let function = self.current_function()?;
+                let units = crate::vm_ops::constant_units_of(&function, pc, args[0])?;
+                return Err(RuntimeError::TypeError(String::from_utf16_lossy(units)));
             }
             Op::LoadThis => {
                 let this = self.frame()?.this();
@@ -309,8 +360,29 @@ impl Interpreter {
             | Op::ToString
             | Op::ToPropertyKey => {
                 let value = self.acc()?;
-                let result = ops::unary(&mut self.runtime, op, value)?;
-                self.set_acc(result)?;
+                // OPT-03: caminho rápido para inteiros/booleanos imediatos.
+                let fast = match op {
+                    Op::BitNot => value.as_int32().map(|n| Value::from_i32(!n)),
+                    Op::Neg => match value.as_int32() {
+                        Some(0) => Some(Value::from_f64(-0.0)),
+                        Some(n) => n.checked_neg().map(Value::from_i32),
+                        None => None,
+                    },
+                    Op::Not => {
+                        if let Some(b) = value.as_bool() {
+                            Some(Value::from_bool(!b))
+                        } else {
+                            value.as_int32().map(|n| Value::from_bool(n == 0))
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(result) = fast {
+                    self.set_acc(result)?;
+                } else {
+                    let result = ops::unary(&mut self.runtime, op, value)?;
+                    self.set_acc(result)?;
+                }
             }
             Op::Jump => self.jump(pc, args[0])?,
             Op::JumpIfFalse => {
@@ -637,6 +709,14 @@ impl Interpreter {
                 Op::Add => a.checked_add(b).map(Value::from_i32),
                 Op::Sub => a.checked_sub(b).map(Value::from_i32),
                 Op::Mul => a.checked_mul(b).map(Value::from_i32),
+                Op::Div => match a.checked_rem(b) {
+                    Some(0) => a.checked_div(b).map(Value::from_i32),
+                    _ => None,
+                },
+                Op::Mod => a.checked_rem(b).map(Value::from_i32),
+                Op::Shl => Some(Value::from_i32(a << (b & 31))),
+                Op::Shr => Some(Value::from_i32(a >> (b & 31))),
+                Op::Ushr => Some(Value::from_f64(f64::from((a as u32) >> (b & 31)))),
                 Op::Lt => Some(Value::from_bool(a < b)),
                 Op::Le => Some(Value::from_bool(a <= b)),
                 Op::Gt => Some(Value::from_bool(a > b)),
@@ -671,6 +751,9 @@ impl Interpreter {
             )));
         }
         frame.set_pc(target);
+        if target <= pc {
+            self.maybe_enter_osr(target as u32)?;
+        }
         Ok(())
     }
 }

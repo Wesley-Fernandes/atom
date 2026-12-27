@@ -144,8 +144,12 @@ impl<'b, 'a> Compiler<'b, 'a> {
         if class.r#type == ClassType::ClassDeclaration {
             if let Some(id) = &class.id {
                 self.emit_at(Op::LoadReg, &[u32::from(constructor)]);
-                let name = self.name(id.name.as_str());
-                self.emit_at(Op::InitName, &[name]);
+                if let Some(loc) = self.binding_decl_loc(id.span) {
+                    self.emit_init_binding(loc);
+                } else {
+                    let name = self.name(id.name.as_str());
+                    self.emit_at(Op::InitName, &[name]);
+                }
             }
         }
         self.emit_at(Op::LoadReg, &[u32::from(constructor)]);
@@ -211,6 +215,8 @@ impl<'b, 'a> Compiler<'b, 'a> {
     ) -> CResult<Rc<FunctionInfo>> {
         let mut inner = Compiler::new("<fields>", self.source, true);
         inner.in_function = true;
+        inner.scope_ctx = self.scope_ctx.clone();
+        inner.slot_excluded = self.slot_excluded;
         for field in fields {
             let obj = inner.builder.alloc_reg();
             inner.emit_at(Op::LoadThis, &[]);

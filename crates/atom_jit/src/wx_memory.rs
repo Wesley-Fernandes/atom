@@ -96,13 +96,26 @@ impl ExecutableCode {
         self.len == 0
     }
 
-    /// Executa a função nativa seguindo a convenção Win64 `extern "C" fn(*mut i64) -> i64`.
-    pub fn call_win64_regs(&self, regs: &mut [i64]) -> i64 {
-        type JitFn = unsafe extern "C" fn(*mut i64) -> i64;
+    /// Executa a função nativa seguindo a convenção Win64
+    /// `extern "C" fn(*mut i64, *const JitRuntime, *mut i64, u64) -> i64`.
+    pub fn call_win64_regs(
+        &self,
+        regs: &mut [i64],
+        runtime: *const crate::JitRuntime,
+        data: *mut i64,
+        fn_ctx: u64,
+    ) -> i64 {
+        type JitFn =
+            unsafe extern "C" fn(*mut i64, *const crate::JitRuntime, *mut i64, u64) -> i64;
         // SAFETY: `self.ptr` aponta para código x64 válido em página `PAGE_EXECUTE_READ`.
         let func: JitFn = unsafe { std::mem::transmute(self.ptr) };
         // SAFETY: `regs.as_mut_ptr()` é válido para o frame inteiro durante a chamada.
-        unsafe { func(regs.as_mut_ptr()) }
+        unsafe { func(regs.as_mut_ptr(), runtime, data, fn_ctx) }
+    }
+
+    /// Endereço de entrada do código nativo.
+    pub fn entry_ptr(&self) -> u64 {
+        self.ptr as u64
     }
 }
 

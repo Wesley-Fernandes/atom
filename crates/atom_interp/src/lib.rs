@@ -23,6 +23,7 @@
     clippy::let_and_return
 )]
 
+mod bigint;
 mod builtins;
 mod convert;
 mod env;
@@ -34,6 +35,7 @@ mod host_impl;
 mod ic;
 mod interp;
 mod iterate;
+mod jit;
 mod module;
 mod number;
 mod object;
@@ -58,6 +60,7 @@ mod vm_ops;
 pub use error::RuntimeError;
 pub use ic::{CallIc, IcTable, PropertyIc};
 pub use interp::Interpreter;
+pub use jit::JitStats;
 pub use profile::{FunctionProfile, Profiler};
 pub use stack::{
     ACCUMULATOR_SLOT, DEFAULT_SLOT_LIMIT, DEFAULT_STACK_LIMIT, Frame, FrameIndex, FrameKind,

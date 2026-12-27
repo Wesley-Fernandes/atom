@@ -1,7 +1,7 @@
 use std::any::Any;
 
 use atom_gc::Tracer;
-use atom_objects::{BuiltinHost, BuiltinPayload, HeapCell, HostError, PropertyKey};
+use atom_objects::{BuiltinHost, BuiltinPayload, HeapCell, HostError, IndexedWrite, JsHeap, PropertyKey};
 use atom_value::{CellId, Value};
 
 use crate::helpers::{
@@ -19,6 +19,19 @@ pub struct ArrayBufferData {
 
 impl BuiltinPayload for ArrayBufferData {
     fn trace(&self, _tracer: &mut Tracer) {}
+    fn write_bytes_at(&mut self, offset: usize, bytes: &[u8]) -> Result<bool, HostError> {
+        if self.detached {
+            return Err(HostError::TypeError("ArrayBuffer is detached".to_string()));
+        }
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return Ok(false);
+        };
+        if end > self.bytes.len() {
+            return Ok(false);
+        }
+        self.bytes[offset..end].copy_from_slice(bytes);
+        Ok(true)
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -76,6 +89,82 @@ pub struct TypedArrayData {
 impl BuiltinPayload for TypedArrayData {
     fn trace(&self, tracer: &mut Tracer) {
         tracer.mark(self.buffer);
+    }
+    fn supports_indexed(&self) -> bool {
+        true
+    }
+    fn indexed_get(&self, heap: &JsHeap, index: u32) -> Option<Result<Value, HostError>> {
+        let index = index as usize;
+        if index >= self.length {
+            return Some(Ok(Value::UNDEFINED));
+        }
+        let Some(c) = heap.get(self.buffer) else {
+            return Some(Ok(Value::UNDEFINED));
+        };
+        let HeapCell::Builtin(b) = c.data() else {
+            return Some(Ok(Value::UNDEFINED));
+        };
+        let Some(ab) = b.as_any().downcast_ref::<ArrayBufferData>() else {
+            return Some(Ok(Value::UNDEFINED));
+        };
+        if ab.detached {
+            return Some(Ok(Value::UNDEFINED));
+        }
+        let es = self.kind.elem_size();
+        let p = self.byte_offset + index * es;
+        if p + es > ab.bytes.len() {
+            return Some(Ok(Value::UNDEFINED));
+        }
+        let s = &ab.bytes[p..p + es];
+        let number = match self.kind {
+            TypedArrayKind::Int8 => f64::from(s[0] as i8),
+            TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => f64::from(s[0]),
+            TypedArrayKind::Int16 => f64::from(i16::from_le_bytes([s[0], s[1]])),
+            TypedArrayKind::Uint16 => f64::from(u16::from_le_bytes([s[0], s[1]])),
+            TypedArrayKind::Int32 => f64::from(i32::from_le_bytes([s[0], s[1], s[2], s[3]])),
+            TypedArrayKind::Uint32 => f64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])),
+            TypedArrayKind::Float32 => f64::from(f32::from_le_bytes([s[0], s[1], s[2], s[3]])),
+            TypedArrayKind::Float64 => {
+                f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+            }
+        };
+        Some(Ok(Value::from_f64(number)))
+    }
+    fn indexed_write(&self, index: u32, val: f64) -> Option<Result<IndexedWrite, HostError>> {
+        let index = index as usize;
+        if index >= self.length {
+            return Some(Ok(IndexedWrite {
+                buffer: self.buffer,
+                offset: 0,
+                len: 0,
+                bytes: [0; 8],
+            }));
+        }
+        let es = self.kind.elem_size();
+        let mut bytes = [0u8; 8];
+        match self.kind {
+            TypedArrayKind::Int8 => bytes[0] = wrap_int8(val) as u8,
+            TypedArrayKind::Uint8 => bytes[0] = wrap_uint8(val),
+            TypedArrayKind::Uint8Clamped => {
+                bytes[0] = if val.is_nan() {
+                    0
+                } else {
+                    val.round().clamp(0.0, 255.0) as u8
+                };
+            }
+            TypedArrayKind::Int16 => bytes[..2].copy_from_slice(&wrap_int16(val).to_le_bytes()),
+            TypedArrayKind::Uint16 => bytes[..2].copy_from_slice(&wrap_uint16(val).to_le_bytes()),
+            TypedArrayKind::Int32 => bytes[..4].copy_from_slice(&wrap_int32(val).to_le_bytes()),
+            TypedArrayKind::Uint32 => bytes[..4].copy_from_slice(&wrap_uint32(val).to_le_bytes()),
+            TypedArrayKind::Float32 => bytes[..4].copy_from_slice(&(val as f32).to_le_bytes()),
+            TypedArrayKind::Float64 => bytes[..8].copy_from_slice(&val.to_le_bytes()),
+        }
+        Some(Ok(IndexedWrite {
+            buffer: self.buffer,
+            offset: self.byte_offset + index * es,
+            len: es as u8,
+            bytes,
+        }))
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -910,8 +999,8 @@ pub fn write_ta_elem(
     let p = off + index * kind.elem_size();
     let s = &mut ab.bytes[p..p + kind.elem_size()];
     match kind {
-        TypedArrayKind::Int8 => s[0] = (val.trunc() as i8) as u8,
-        TypedArrayKind::Uint8 => s[0] = val.trunc() as u8,
+        TypedArrayKind::Int8 => s[0] = wrap_int8(val) as u8,
+        TypedArrayKind::Uint8 => s[0] = wrap_uint8(val),
         TypedArrayKind::Uint8Clamped => {
             s[0] = if val.is_nan() {
                 0
@@ -919,14 +1008,54 @@ pub fn write_ta_elem(
                 val.round().clamp(0.0, 255.0) as u8
             }
         }
-        TypedArrayKind::Int16 => s.copy_from_slice(&(val.trunc() as i16).to_le_bytes()),
-        TypedArrayKind::Uint16 => s.copy_from_slice(&(val.trunc() as u16).to_le_bytes()),
-        TypedArrayKind::Int32 => s.copy_from_slice(&(val.trunc() as i32).to_le_bytes()),
-        TypedArrayKind::Uint32 => s.copy_from_slice(&(val.trunc() as u32).to_le_bytes()),
+        TypedArrayKind::Int16 => s.copy_from_slice(&wrap_int16(val).to_le_bytes()),
+        TypedArrayKind::Uint16 => s.copy_from_slice(&wrap_uint16(val).to_le_bytes()),
+        TypedArrayKind::Int32 => s.copy_from_slice(&wrap_int32(val).to_le_bytes()),
+        TypedArrayKind::Uint32 => s.copy_from_slice(&wrap_uint32(val).to_le_bytes()),
         TypedArrayKind::Float32 => s.copy_from_slice(&(val as f32).to_le_bytes()),
         TypedArrayKind::Float64 => s.copy_from_slice(&val.to_le_bytes()),
     }
     Ok(())
+}
+
+// Conversões inteiras do JS (wrap módulo 2^N) usadas ao gravar em TypedArray.
+fn norm_int(val: f64, modulus: f64) -> f64 {
+    if !val.is_finite() || val == 0.0 {
+        0.0
+    } else {
+        val.trunc().rem_euclid(modulus)
+    }
+}
+
+fn wrap_int8(val: f64) -> i8 {
+    let m = norm_int(val, 256.0);
+    (if m >= 128.0 { m - 256.0 } else { m }) as i8
+}
+
+fn wrap_uint8(val: f64) -> u8 {
+    norm_int(val, 256.0) as u8
+}
+
+fn wrap_int16(val: f64) -> i16 {
+    let m = norm_int(val, 65536.0);
+    (if m >= 32768.0 { m - 65536.0 } else { m }) as i16
+}
+
+fn wrap_uint16(val: f64) -> u16 {
+    norm_int(val, 65536.0) as u16
+}
+
+fn wrap_int32(val: f64) -> i32 {
+    let m = norm_int(val, 4_294_967_296.0);
+    (if m >= 2_147_483_648.0 {
+        m - 4_294_967_296.0
+    } else {
+        m
+    }) as i32
+}
+
+fn wrap_uint32(val: f64) -> u32 {
+    norm_int(val, 4_294_967_296.0) as u32
 }
 
 macro_rules! ta_ctor {

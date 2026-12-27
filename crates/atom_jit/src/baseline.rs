@@ -1,7 +1,14 @@
+use std::cell::UnsafeCell;
+
 use atom_bytecode::{Constant, FunctionInfo, Op, decode_instruction};
 
-use crate::stackmap::{DeoptMetadata, JitExecOutcome, OsrEntry, SlotKind, StackMap};
+use crate::codegen::CompileMode;
+use crate::stackmap::{DeoptMetadata, ExitValueKind, JitExecOutcome, OsrEntry, OsrMeta, StackMap};
 use crate::wx_memory::ExecutableCode;
+use crate::{
+    JIT_EXIT_DEOPT_BIT, JIT_EXIT_KIND_BOOL, JIT_EXIT_KIND_INT, JIT_EXIT_KIND_MASK,
+    JIT_EXIT_KIND_NONE, JIT_EXIT_MAGIC, JIT_EXIT_VARIANT_MASK,
+};
 
 /// Plano especulativo gerado pelo otimizador com base em feedback (OPT-09).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +30,14 @@ pub struct OptPassSummary {
 pub struct CompiledJitFunction {
     pub code: ExecutableCode,
     pub register_count: usize,
+    pub arg_slots: usize,
+    pub acc_slot: usize,
+    pub is_osr: bool,
+    /// Usa helpers de runtime (`LoadName`/`Call`); exige `JitRuntime` não nulo.
+    pub uses_runtime: bool,
+    /// Cache persistente: dois slots por `LoadName`, cinco por `Call`.
+    pub(crate) data: UnsafeCell<Box<[i64]>>,
+    pub osr_meta: Option<OsrMeta>,
     pub stack_maps: Vec<StackMap>,
     pub deopt_points: Vec<DeoptMetadata>,
     pub osr_entries: Vec<OsrEntry>,
@@ -34,6 +49,19 @@ pub struct CompiledJitFunction {
 #[derive(Debug, Default)]
 pub struct JitCompiler {
     pub force_deopt: bool,
+}
+
+impl CompiledJitFunction {
+    /// Ponteiro mutável para o bloco de cache persistente.
+    pub fn data_ptr(&self) -> *mut i64 {
+        // SAFETY: o cache só é acessado pelo código JIT em execução single-thread.
+        unsafe { (*self.data.get()).as_mut_ptr() }
+    }
+
+    /// Endereço de entrada do código nativo.
+    pub fn entry_ptr(&self) -> u64 {
+        self.code.entry_ptr()
+    }
 }
 
 impl JitCompiler {
@@ -68,9 +96,6 @@ impl JitCompiler {
                 | Op::Ge => {
                     guards += 1;
                     eliminated += 1;
-                }
-                Op::LoadConst => {
-                    // Verifica se há constantes não-inteiras
                 }
                 Op::Call | Op::Construct | Op::NewObject | Op::NewArray => {
                     all_int32 = false;
@@ -121,138 +146,93 @@ impl JitCompiler {
         }
     }
 
-    /// Compila um subconjunto de bytecode inteiro (`LoadConst`, `LoadReg`, `StoreReg`,
-    /// `Add`, `Sub`, `Mul`, `Inc`, `Dec`, `Return`) diretamente para código nativo x64 Win64.
+    /// Compila a função inteira quando todos os opcodes cabem no subset inteiro.
     ///
-    /// Convenção Win64: `rcx` = `*mut i64` (slot 0 = acumulador, slots 1.. = registradores),
-    /// retorno em `rax`.
+    /// Convenção Win64: `rcx` = `*mut i64` (`regs[0]` = flag de deopt/overflow,
+    /// slots `1..=reg_count` = registradores, depois os argumentos e, por fim,
+    /// o slot do acumulador), retorno em `rax`.
     pub fn compile_baseline(&self, func: &FunctionInfo) -> Result<CompiledJitFunction, String> {
         let speculation = self.analyze_speculation(func);
         let opt_summary = self.run_inline_and_escape_pass(func);
-        let mut mc: Vec<u8> = Vec::new();
-        let mut stack_maps = Vec::new();
-        let mut deopt_points = Vec::new();
-        let mut osr_entries = Vec::new();
-
-        // x64 Win64: `rcx` contém ponteiro base do frame (`regs: *mut i64`).
-        // Mantemos `rax` como acumulador em máquina e sincronizamos no slot 0 nos safepoints.
-        let mut pc = 0usize;
-        while pc < func.code.len() {
-            let Some((op, args, len)) = decode_instruction(&func.code, pc) else {
-                return Err(format!("Bytecode inválido em pc {pc}"));
-            };
-            match op {
-                Op::LoadConst => {
-                    let Some(Constant::Number(n)) = func.constants.get(args[0] as usize) else {
-                        return Err("Constante não numérica no JIT baseline".to_string());
-                    };
-                    if n.fract() != 0.0 || *n < f64::from(i32::MIN) || *n > f64::from(i32::MAX) {
-                        return Err("Constante fora da faixa int32".to_string());
-                    }
-                    let imm = *n as i32;
-                    // mov eax, imm32 (sign-extended? use mov rax, sign-extended imm32: 48 C7 C0 imm32)
-                    mc.extend_from_slice(&[0x48, 0xC7, 0xC0]);
-                    mc.extend_from_slice(&imm.to_le_bytes());
-                }
-                Op::LoadReg => {
-                    let slot = (args[0] as i32 + 1) * 8;
-                    // mov rax, qword ptr [rcx + slot] -> 48 8B 81 <disp32>
-                    mc.extend_from_slice(&[0x48, 0x8B, 0x81]);
-                    mc.extend_from_slice(&slot.to_le_bytes());
-                }
-                Op::StoreReg => {
-                    let slot = (args[0] as i32 + 1) * 8;
-                    // mov qword ptr [rcx + slot], rax -> 48 89 81 <disp32>
-                    mc.extend_from_slice(&[0x48, 0x89, 0x81]);
-                    mc.extend_from_slice(&slot.to_le_bytes());
-                    stack_maps.push(StackMap {
-                        bytecode_pc: pc as u32,
-                        live_slots: vec![(args[0] as u16, SlotKind::Int32)],
-                    });
-                }
-                Op::Add => {
-                    let slot = (args[0] as i32 + 1) * 8;
-                    // add rax, qword ptr [rcx + slot] -> 48 03 81 <disp32>
-                    mc.extend_from_slice(&[0x48, 0x03, 0x81]);
-                    mc.extend_from_slice(&slot.to_le_bytes());
-                    deopt_points.push(DeoptMetadata {
-                        guard_id: deopt_points.len() as u32,
-                        resume_pc: pc as u32,
-                        stack_map: StackMap {
-                            bytecode_pc: pc as u32,
-                            live_slots: vec![(args[0] as u16, SlotKind::Int32)],
-                        },
-                    });
-                }
-                Op::Sub => {
-                    let slot = (args[0] as i32 + 1) * 8;
-                    // rdx = left = [rcx + slot]; sub rdx, rax; mov rax, rdx
-                    // 48 8B 91 <disp32>; 48 29 C2; 48 89 D0
-                    mc.extend_from_slice(&[0x48, 0x8B, 0x91]);
-                    mc.extend_from_slice(&slot.to_le_bytes());
-                    mc.extend_from_slice(&[0x48, 0x29, 0xC2, 0x48, 0x89, 0xD0]);
-                }
-                Op::Mul => {
-                    let slot = (args[0] as i32 + 1) * 8;
-                    // imul rax, qword ptr [rcx + slot] -> 48 0F AF 81 <disp32>
-                    mc.extend_from_slice(&[0x48, 0x0F, 0xAF, 0x81]);
-                    mc.extend_from_slice(&slot.to_le_bytes());
-                }
-                Op::Inc => {
-                    // add rax, 1 -> 48 83 C0 01
-                    mc.extend_from_slice(&[0x48, 0x83, 0xC0, 0x01]);
-                }
-                Op::Dec => {
-                    // sub rax, 1 -> 48 83 E8 01
-                    mc.extend_from_slice(&[0x48, 0x83, 0xE8, 0x01]);
-                }
-                Op::Jump => {
-                    let target = args[0] as usize;
-                    if target <= pc {
-                        osr_entries.push(OsrEntry {
-                            loop_header_pc: target as u32,
-                            native_offset: mc.len(),
-                            live_regs: vec![0],
-                        });
-                    }
-                    // Para laços gerais no baseline sem relocação, emitimos fallback limpo se houver salto
-                    return Err("Jump no JIT baseline delega para OSR/interpretador".to_string());
-                }
-                Op::Return => {
-                    // ret -> C3
-                    mc.push(0xC3);
-                }
-                other => {
-                    return Err(format!("Opcode {other:?} usa fallback do interpretador"));
-                }
-            }
-            pc += len;
-        }
-        if mc.last() != Some(&0xC3) {
-            mc.push(0xC3);
-        }
-        let code = ExecutableCode::from_bytes(&mc)?;
-        Ok(CompiledJitFunction {
-            code,
-            register_count: usize::from(func.reg_count) + 1,
-            stack_maps,
-            deopt_points,
-            osr_entries,
-            speculation,
-            opt_summary,
-        })
+        crate::codegen::compile(func, CompileMode::Whole, speculation, opt_summary)
     }
 
-    /// Executa uma função compilada pelo JIT (respeitando `force_deopt` da OPT-08).
+    /// Compila uma região OSR a partir do cabeçalho de um laço (`header_pc`).
+    pub fn compile_osr(
+        &self,
+        func: &FunctionInfo,
+        header_pc: usize,
+    ) -> Result<CompiledJitFunction, String> {
+        let speculation = self.analyze_speculation(func);
+        let opt_summary = self.run_inline_and_escape_pass(func);
+        crate::codegen::compile(
+            func,
+            CompileMode::Osr { header_pc },
+            speculation,
+            opt_summary,
+        )
+    }
+
+    /// Executa uma função ou região compilada pelo JIT (respeitando `force_deopt`).
     pub fn execute(&self, compiled: &CompiledJitFunction, regs: &mut [i64]) -> JitExecOutcome {
+        self.execute_with_runtime(compiled, regs, std::ptr::null())
+    }
+
+    /// Como `execute`, passando a tabela de helpers de runtime para funções
+    /// que usam `LoadName`/`Call`.
+    pub fn execute_with_runtime(
+        &self,
+        compiled: &CompiledJitFunction,
+        regs: &mut [i64],
+        runtime: *const crate::JitRuntime,
+    ) -> JitExecOutcome {
+        self.execute_with_runtime_ctx(compiled, regs, runtime, 0)
+    }
+
+    /// Variante com handle de contexto de nome (`0` = frame do interpretador).
+    pub fn execute_with_runtime_ctx(
+        &self,
+        compiled: &CompiledJitFunction,
+        regs: &mut [i64],
+        runtime: *const crate::JitRuntime,
+        fn_ctx: u64,
+    ) -> JitExecOutcome {
         if self.force_deopt {
-            let resume_pc = compiled.deopt_points.first().map_or(0, |d| d.resume_pc);
+            let resume_pc = if compiled.is_osr {
+                compiled.osr_meta.as_ref().map_or(0, |meta| meta.header_pc)
+            } else {
+                compiled.deopt_points.first().map_or(0, |d| d.resume_pc)
+            };
             return JitExecOutcome::Deopt { resume_pc };
         }
         if regs.len() < compiled.register_count {
             return JitExecOutcome::Unsupported("Frame menor que register_count".to_string());
         }
-        let ret = compiled.code.call_win64_regs(regs);
-        JitExecOutcome::Returned(ret)
+        if compiled.uses_runtime && runtime.is_null() {
+            return JitExecOutcome::Unsupported("JIT com chamadas exige runtime".to_string());
+        }
+        let ret = compiled
+            .code
+            .call_win64_regs(regs, runtime, compiled.data_ptr(), fn_ctx);
+        if !compiled.is_osr {
+            return JitExecOutcome::Returned(ret);
+        }
+        let status = regs[0] as u64;
+        if status & !JIT_EXIT_VARIANT_MASK != u64::from(JIT_EXIT_MAGIC) {
+            return JitExecOutcome::Unsupported("Status OSR inválido".to_string());
+        }
+        let kind = (status as u32 & JIT_EXIT_KIND_MASK) as u8;
+        let value_kind = match kind {
+            JIT_EXIT_KIND_INT => ExitValueKind::Int32,
+            JIT_EXIT_KIND_BOOL => ExitValueKind::Bool,
+            JIT_EXIT_KIND_NONE => ExitValueKind::None,
+            _ => return JitExecOutcome::Unsupported("Tipo de saída OSR inválido".to_string()),
+        };
+        let deoptimized = (status as u32 & JIT_EXIT_DEOPT_BIT) != 0;
+        JitExecOutcome::OsrExit {
+            resume_pc: ret as u32,
+            value_kind,
+            deoptimized,
+        }
     }
 }

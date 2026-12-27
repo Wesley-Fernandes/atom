@@ -192,18 +192,20 @@ pub(crate) fn set_proto(rt: &mut Runtime, object: Value, proto: Value) -> Result
 
 pub(crate) fn function_info(rt: &Runtime, value: Value) -> Option<Rc<FunctionInfo>> {
     let cell = value.as_cell()?;
-    if hidden_get(rt, value, "fun")? != Value::TRUE {
+    if own_named_get(rt, value, &rt.hidden_keys.fun)? != Value::TRUE {
         return None;
     }
     rt.functions.get(&cell).cloned()
 }
 
 pub(crate) fn native_id(rt: &Runtime, value: Value) -> Option<i32> {
-    hidden_get(rt, value, "native")?.as_int32()
+    value.as_cell()?;
+    own_named_get(rt, value, &rt.hidden_keys.native)?.as_int32()
 }
 
 pub(crate) fn host_native_id(rt: &Runtime, value: Value) -> Option<usize> {
-    hidden_get(rt, value, "host_native")?
+    value.as_cell()?;
+    own_named_get(rt, value, &rt.hidden_keys.host_native)?
         .as_int32()
         .and_then(|v| usize::try_from(v).ok())
 }
@@ -272,8 +274,98 @@ fn string_index(units: &[u16], key: &PropertyKey) -> Option<usize> {
     (index < units.len()).then_some(index)
 }
 
+/// Leitura indexada direta em payload exótico (`TypedArray`).
+///
+/// Devolve `Ok(None)` quando o valor não é um builtin com índices, para que o
+/// caminho comum de propriedades continue.
+pub(crate) fn builtin_indexed_get(
+    rt: &Runtime,
+    object: Value,
+    index: u32,
+) -> Result<Option<Value>, RuntimeError> {
+    let Some(cell) = object.as_cell() else {
+        return Ok(None);
+    };
+    let Some(cell_ref) = rt.heap.get(cell) else {
+        return Ok(None);
+    };
+    let HeapCell::Builtin(payload) = cell_ref.data() else {
+        return Ok(None);
+    };
+    if !payload.supports_indexed() {
+        return Ok(None);
+    }
+    match payload.indexed_get(&rt.heap, index) {
+        Some(Ok(value)) => Ok(Some(value)),
+        Some(Err(error)) => Err(crate::host_impl::host_error_to_runtime(error)),
+        None => Ok(None),
+    }
+}
+
+/// Escrita indexada direta em payload exótico (`TypedArray`).
+///
+/// `Ok(false)` significa que o valor não trata índices e o caminho comum deve
+/// continuar.
+pub(crate) fn builtin_indexed_set(
+    rt: &mut Runtime,
+    object: Value,
+    index: u32,
+    value: Value,
+) -> Result<bool, RuntimeError> {
+    let Some(cell) = object.as_cell() else {
+        return Ok(false);
+    };
+    let supported = {
+        let Some(cell_ref) = rt.heap.get(cell) else {
+            return Ok(false);
+        };
+        match cell_ref.data() {
+            HeapCell::Builtin(payload) => payload.supports_indexed(),
+            _ => false,
+        }
+    };
+    if !supported {
+        return Ok(false);
+    }
+    let number = match value.as_f64() {
+        Ok(number) => number,
+        Err(_) => rt.coerce_number(value)?,
+    };
+    let plan = {
+        let Some(cell_ref) = rt.heap.get(cell) else {
+            return Ok(false);
+        };
+        let HeapCell::Builtin(payload) = cell_ref.data() else {
+            return Ok(false);
+        };
+        match payload.indexed_write(index, number) {
+            Some(Ok(plan)) => plan,
+            Some(Err(error)) => return Err(crate::host_impl::host_error_to_runtime(error)),
+            None => return Ok(false),
+        }
+    };
+    if plan.len == 0 {
+        return Ok(true);
+    }
+    let Some(buffer_ref) = rt.heap.get_mut(plan.buffer) else {
+        return Ok(true);
+    };
+    let HeapCell::Builtin(buffer) = buffer_ref.data_mut() else {
+        return Ok(true);
+    };
+    buffer
+        .write_bytes_at(plan.offset, &plan.bytes[..usize::from(plan.len)])
+        .map_err(crate::host_impl::host_error_to_runtime)?;
+    Ok(true)
+}
+
 /// Busca uma propriedade em um valor qualquer (inclusive primitivos).
 pub(crate) fn get_property(rt: &mut Runtime, object: Value, key: &PropertyKey) -> PropertyLookup {
+    if let Some(index) = key.array_index()
+        && let Ok(Some(value)) = builtin_indexed_get(rt, object, index)
+    {
+        return PropertyLookup::Data(value);
+    }
     if is_object_like(rt, object) {
         return lookup_object_property(rt, object, key);
     }
@@ -297,6 +389,12 @@ pub(crate) fn get_property(rt: &mut Runtime, object: Value, key: &PropertyKey) -
         }
         let proto = rt.intrinsics.string_proto;
         return lookup_object_property(rt, proto, key);
+    }
+    if crate::bigint::is_bigint(rt, object) {
+        let proto = rt.host_intrinsics.bigint_proto;
+        if !proto.is_undefined() {
+            return lookup_object_property(rt, proto, key);
+        }
     }
     PropertyLookup::Missing
 }
@@ -401,6 +499,11 @@ pub(crate) fn set_property(
         }
         return Ok(SetOutcome::Done);
     }
+    if let Some(index) = key.array_index()
+        && builtin_indexed_set(rt, object, index, value)?
+    {
+        return Ok(SetOutcome::Done);
+    }
     if let Some(setter) = find_setter(rt, object, key) {
         return Ok(SetOutcome::Setter(setter));
     }
@@ -485,6 +588,10 @@ pub(crate) fn has_property(rt: &Runtime, object: Value, key: &PropertyKey) -> bo
             }
             if current.is_boolean() {
                 return has_property(rt, rt.intrinsics.boolean_proto, key);
+            }
+            if crate::bigint::is_bigint(rt, current) {
+                let proto = rt.host_intrinsics.bigint_proto;
+                return !proto.is_undefined() && has_property(rt, proto, key);
             }
             return false;
         }

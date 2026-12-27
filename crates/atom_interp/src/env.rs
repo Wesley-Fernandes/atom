@@ -36,6 +36,10 @@ pub(crate) struct EnvData {
     parent: Option<CellId>,
     with_object: Option<Value>,
     is_var: bool,
+    /// Chave do escopo compilado (0 = ambiente só por nome).
+    pub(crate) scope_key: u16,
+    /// Slots indexados de ligações estáticas (A.2), iniciados com `EMPTY` (TDZ).
+    pub(crate) slots: Vec<Value>,
     bindings: HashMap<Vec<u16>, Binding>,
 }
 
@@ -46,6 +50,9 @@ impl BuiltinPayload for EnvData {
         }
         if let Some(with_object) = self.with_object {
             tracer.mark_value(with_object);
+        }
+        for value in &self.slots {
+            tracer.mark_value(*value);
         }
         for binding in self.bindings.values() {
             tracer.mark_value(binding.value);
@@ -86,12 +93,76 @@ pub(crate) fn create_env(
         parent,
         with_object,
         is_var,
+        scope_key: 0,
+        slots: Vec::new(),
         bindings: HashMap::new(),
     };
     let value = rt.heap.alloc(HeapCell::Builtin(Box::new(data)))?;
     value.as_cell().ok_or_else(|| {
         RuntimeError::TypeError("registro de ambiente inv�lido".to_string())
     })
+}
+
+/// Cria um registro de ambiente com chave de escopo e tabela de slots
+/// indexada (A.2), além do mapa de nomes para o que ficou dinâmico.
+pub(crate) fn create_env_slots(
+    rt: &mut Runtime,
+    parent: Option<CellId>,
+    is_var: bool,
+    with_object: Option<Value>,
+    scope_key: u16,
+    slot_count: usize,
+) -> Result<CellId, RuntimeError> {
+    let data = EnvData {
+        parent,
+        with_object,
+        is_var,
+        scope_key,
+        slots: if slot_count == 0 {
+            Vec::new()
+        } else {
+            vec![Value::EMPTY; slot_count]
+        },
+        bindings: HashMap::new(),
+    };
+    let value = rt.heap.alloc(HeapCell::Builtin(Box::new(data)))?;
+    value.as_cell().ok_or_else(|| {
+        RuntimeError::TypeError("registro de ambiente invalido".to_string())
+    })
+}
+
+/// Procura o ambiente com a chave de escopo dada subindo a cadeia de pais.
+pub(crate) fn find_slot_env(rt: &Runtime, start: CellId, key: u16) -> Option<CellId> {
+    let mut current = Some(start);
+    let mut guard = 0;
+    while let Some(env) = current {
+        if guard > 4096 {
+            break;
+        }
+        guard += 1;
+        let data = env_data(rt, env)?;
+        if data.scope_key == key && !data.slots.is_empty() {
+            return Some(env);
+        }
+        current = data.parent;
+    }
+    None
+}
+
+/// Le o slot indexado do ambiente dado (sem checar TDZ).
+pub(crate) fn slot_get(rt: &Runtime, env: CellId, slot: u16) -> Option<Value> {
+    env_data(rt, env)?.slots.get(usize::from(slot)).copied()
+}
+
+/// Grava o slot indexado do ambiente dado.
+pub(crate) fn slot_set(rt: &mut Runtime, env: CellId, slot: u16, value: Value) -> bool {
+    if let Some(data) = env_data_mut(rt, env)
+        && let Some(entry) = data.slots.get_mut(usize::from(slot))
+    {
+        *entry = value;
+        return true;
+    }
+    false
 }
 
 pub(crate) fn parent_of(rt: &Runtime, env: CellId) -> Option<CellId> {

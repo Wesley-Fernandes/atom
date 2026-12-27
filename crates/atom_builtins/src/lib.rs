@@ -18,6 +18,7 @@ mod std02_number_math_bigint;
 mod std03_string;
 mod std04_array;
 mod std05_collections;
+mod std05_iter;
 mod std06_regexp;
 mod std07_json;
 mod std08_date_temporal;

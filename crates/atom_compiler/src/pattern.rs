@@ -4,6 +4,7 @@ use atom_bytecode::Op;
 use oxc_ast::ast::*;
 
 use crate::context::{CResult, CompileError, Compiler};
+use crate::scope_info::BindingLoc;
 
 /// Tipo de ligação declarada em padrões.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,22 +29,40 @@ impl<'b, 'a> Compiler<'b, 'a> {
         pattern: &'b BindingPattern<'a>,
         kind: DeclKind,
     ) -> CResult<()> {
-        let mut names = Vec::new();
-        crate::context::collect_binding_names(pattern, &mut names);
-        for name in names {
-            let index = self.name(&name);
-            self.emit_at(kind.op(), &[index]);
+        let mut idents = Vec::new();
+        crate::context::collect_binding_idents(pattern, &mut idents);
+        for (name, span) in idents {
+            match self.binding_decl_loc(span) {
+                Some(BindingLoc::Reg(local)) => {
+                    // TDZ inicializado no começo da unidade; só o escopo raiz
+                    // mantém a declaração no ambiente (compatibilidade).
+                    if local.root_scope {
+                        let index = self.name(&name);
+                        self.emit_at(kind.op(), &[index]);
+                    }
+                    continue;
+                }
+                Some(BindingLoc::Slot(_)) => continue,
+                None => {
+                    let index = self.name(&name);
+                    self.emit_at(kind.op(), &[index]);
+                }
+            }
         }
         Ok(())
     }
 
-    /// Liga o valor no acumulador ao padrão (`InitName` nos identificadores).
+    /// Liga o valor no acumulador ao padrão (registrador/slot locais, `InitName` no ambiente).
     pub fn bind_pattern(&mut self, pattern: &'b BindingPattern<'a>) -> CResult<()> {
         use BindingPatternKind::*;
         match &pattern.kind {
             BindingIdentifier(id) => {
-                let index = self.name(id.name.as_str());
-                self.emit_at(Op::InitName, &[index]);
+                if let Some(loc) = self.binding_decl_loc(id.span) {
+                    self.emit_init_binding(loc);
+                } else {
+                    let index = self.name(id.name.as_str());
+                    self.emit_at(Op::InitName, &[index]);
+                }
             }
             AssignmentPattern(assign) => {
                 let reg = self.builder.alloc_reg();
@@ -155,8 +174,12 @@ impl<'b, 'a> Compiler<'b, 'a> {
         use AssignmentTarget::*;
         match target {
             AssignmentTargetIdentifier(id) => {
-                let index = self.name(id.name.as_str());
-                self.emit_at(Op::StoreName, &[index]);
+                if let Some(loc) = self.binding_ref_loc(id.span) {
+                    self.emit_assign_binding(loc, id.name.as_str());
+                } else {
+                    let index = self.name(id.name.as_str());
+                    self.emit_at(Op::StoreName, &[index]);
+                }
             }
             TSAsExpression(_)
             | TSSatisfiesExpression(_)
@@ -258,8 +281,12 @@ impl<'b, 'a> Compiler<'b, 'a> {
                         self.emit_at(Op::LoadReg, &[u32::from(reg)]);
                         self.builder.free_reg(reg);
                     }
-                    let index = self.name(&name);
-                    self.emit_at(Op::StoreName, &[index]);
+                    if let Some(loc) = self.binding_ref_loc(ident.binding.span) {
+                        self.emit_assign_binding(loc, &name);
+                    } else {
+                        let index = self.name(&name);
+                        self.emit_at(Op::StoreName, &[index]);
+                    }
                 }
                 AssignmentTargetProperty::AssignmentTargetPropertyProperty(prop) => {
                     let computed = prop.computed;
@@ -330,8 +357,12 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 self.assign_target(&with_default.binding)?;
             }
             AssignmentTargetIdentifier(id) => {
-                let index = self.name(id.name.as_str());
-                self.emit_at(Op::StoreName, &[index]);
+                if let Some(loc) = self.binding_ref_loc(id.span) {
+                    self.emit_assign_binding(loc, id.name.as_str());
+                } else {
+                    let index = self.name(id.name.as_str());
+                    self.emit_at(Op::StoreName, &[index]);
+                }
             }
             TSAsExpression(_)
             | TSSatisfiesExpression(_)

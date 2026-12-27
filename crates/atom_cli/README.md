@@ -4,6 +4,11 @@
 
 Binário `atom` do ATOM: execução de arquivos `.ts`/`.js`, `-e`, `-p`, REPL (RT-06), resolução sem extensão (RT-08), `atom watch` (RT-09) e `atom watch --hot` (RT-10).
 
+## Ajuda
+
+Execute `atom help`, `atom -h` ou `atom --help` para listar os comandos e opções
+disponíveis.
+
 ## API
 
 Ainda sem API pública; será definida na RT-06.

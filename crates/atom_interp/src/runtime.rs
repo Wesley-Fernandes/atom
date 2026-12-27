@@ -19,6 +19,15 @@ use crate::convert::{
     to_string_value, typeof_value,
 };
 
+/// Chaves internas ("hidden", prefixo U+0000) pré-internadas para o caminho
+/// de chamada e de objetos, evitando alocar `PropertyKey` a cada consulta.
+pub(crate) struct HiddenKeys {
+    pub(crate) fun: PropertyKey,
+    pub(crate) native: PropertyKey,
+    pub(crate) host_native: PropertyKey,
+    pub(crate) env: PropertyKey,
+}
+
 /// Prótótipos e construtores fundamentais criados uma vez por runtime.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Intrinsics {
@@ -75,6 +84,7 @@ pub(crate) struct Runtime {
     pub(crate) host_intrinsics: atom_objects::BuiltinIntrinsics,
     pub(crate) host_natives: Vec<atom_objects::NativeFn>,
     pub(crate) builtin_props: HashMap<CellId, Value>,
+    pub(crate) hidden_keys: HiddenKeys,
     pub(crate) next_symbol_id: u64,
     pub(crate) global_object: Value,
     pub(crate) global_env: Option<CellId>,
@@ -124,6 +134,12 @@ impl Runtime {
             host_intrinsics: atom_objects::BuiltinIntrinsics::default(),
             host_natives: Vec::new(),
             builtin_props: HashMap::new(),
+            hidden_keys: HiddenKeys {
+                fun: crate::object::hidden_key("fun"),
+                native: crate::object::hidden_key("native"),
+                host_native: crate::object::hidden_key("host_native"),
+                env: crate::object::hidden_key("env"),
+            },
             next_symbol_id: 1,
             global_object: Value::UNDEFINED,
             global_env: None,

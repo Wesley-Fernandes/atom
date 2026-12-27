@@ -33,8 +33,8 @@ pub use bigint::BigIntData;
 pub use cell::{HeapCell, JsHeap};
 pub use error::ObjectError;
 pub use host::{
-    BuiltinHost, BuiltinIntrinsics, BuiltinPayload, HostError, NativeFn, PrimitiveHint,
-    PropertyDescriptor,
+    BuiltinHost, BuiltinIntrinsics, BuiltinIterable, BuiltinPayload, HostError, IndexedWrite, NativeFn,
+    PrimitiveHint, PropertyDescriptor,
 };
 pub use interner::StringInterner;
 pub use key::PropertyKey;

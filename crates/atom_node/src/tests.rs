@@ -218,6 +218,8 @@ fn nd15_19_workers_crypto_zlib_vm_sqlite_wasm_express() {
             // ND-16: Vetor SHA-256 conhecido ("abc")
             const h = crypto.createHash("sha256").update("abc").digest("hex");
             assert.strictEqual(h, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+            const h1 = crypto.createHash("sha1").update("abc").digest("hex");
+            assert.strictEqual(h1, "a9993e364706816aba3e25717850c26c9cd0d89d");
 
             // ND-16: gzip/gunzip roundtrip
             const gz = zlib.gzipSync("hello-atom-zlib");
@@ -272,8 +274,20 @@ fn nd15_19_workers_crypto_zlib_vm_sqlite_wasm_express() {
             srv.acceptOne();
             const rawResp = cli.readOnce();
             assert.ok(rawResp.includes("{\"ok\":true}"));
+            assert.ok(rawResp.toLowerCase().includes("date: "));
+            assert.ok(rawResp.includes("keep-alive: timeout=5"));
             cli.end();
             srv.close();
+
+            const plainSrv = http.createServer((req, res) => res.end("ok"));
+            plainSrv.listen(0, "127.0.0.1");
+            const cli2 = net.connect(plainSrv.address().port, "127.0.0.1");
+            cli2.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            plainSrv.acceptOne();
+            const plainResp = cli2.readOnce();
+            assert.ok(!plainResp.toLowerCase().includes("content-type:"));
+            cli2.end();
+            plainSrv.close();
 
             globalThis.__nd_b5 = true;
             "#,
@@ -281,4 +295,43 @@ fn nd15_19_workers_crypto_zlib_vm_sqlite_wasm_express() {
         .and_then(|_| ctx.get_global("__nd_b5"))
         .unwrap();
     assert_eq!(res.as_bool(), Some(true));
+}
+
+#[test]
+fn nd10_13_http_date_formats_rfc_7231() {
+    assert_eq!(
+        crate::nd10_13_net_http::http_date_from_secs(0),
+        "Thu, 01 Jan 1970 00:00:00 GMT"
+    );
+    assert_eq!(
+        crate::nd10_13_net_http::http_date_from_secs(784111777),
+        "Sun, 06 Nov 1994 08:49:37 GMT"
+    );
+}
+
+#[test]
+fn esm_imports_node_builtin_specifiers() {
+    let tmp = std::env::temp_dir().join("atom_nd_esm_node_builtin");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("main.mjs"),
+        r#"
+        import path from "node:path";
+        import { basename } from "node:path";
+        import { EventEmitter } from "node:events";
+        globalThis.__esmNodeBuiltin =
+            typeof path.basename === "function" &&
+            basename("q.js") === "q.js" &&
+            typeof EventEmitter === "function";
+        "#,
+    )
+    .unwrap();
+
+    let mut rt = atom_runtime::AtomRuntime::new(None).unwrap();
+    install_node_compat(&mut rt.ctx).unwrap();
+    rt.run_entry("./main.mjs", &tmp).unwrap();
+    let value = rt.ctx.get_global("__esmNodeBuiltin").unwrap();
+    assert_eq!(value.as_bool(), Some(true));
+    let _ = std::fs::remove_dir_all(&tmp);
 }

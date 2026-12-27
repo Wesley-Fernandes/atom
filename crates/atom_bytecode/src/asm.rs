@@ -25,6 +25,14 @@ pub struct BytecodeBuilder {
     pub source_positions: Vec<SourcePosition>,
     /// Modo estrito.
     pub strict: bool,
+    /// A função precisa do array de `arguments`.
+    pub uses_arguments: bool,
+    /// A função precisa de célula de ambiente própria.
+    pub has_env: bool,
+    /// Chave do escopo da função para slots indexados (0 = sem).
+    pub env_key: u16,
+    /// Quantidade de slots indexados da função.
+    pub env_slots: u16,
     /// Função geradora.
     pub is_generator: bool,
     /// Função async.
@@ -56,6 +64,10 @@ impl BytecodeBuilder {
             feedback_count: 0,
             source_positions: Vec::new(),
             strict: false,
+            uses_arguments: true,
+            has_env: true,
+            env_key: 0,
+            env_slots: 0,
             is_generator: false,
             is_async: false,
             is_arrow: false,
@@ -195,6 +207,11 @@ impl BytecodeBuilder {
         self.add_constant(Constant::Number(number))
     }
 
+    /// Adiciona um literal BigInt (texto decimal) ao pool.
+    pub fn bigint_constant(&mut self, text: &str) -> u32 {
+        self.add_constant(Constant::bigint(text))
+    }
+
     /// Registra uma função aninhada e devolve o índice para `CreateClosure`.
     pub fn add_function(&mut self, function: Rc<FunctionInfo>) -> u32 {
         let index = self.functions.len();
@@ -215,6 +232,10 @@ impl BytecodeBuilder {
             exceptions,
             source_positions: self.source_positions,
             strict: self.strict,
+            uses_arguments: self.uses_arguments,
+            has_env: self.has_env,
+            env_key: self.env_key,
+            env_slots: self.env_slots,
             is_generator: self.is_generator,
             is_async: self.is_async,
             is_arrow: self.is_arrow,
@@ -227,18 +248,21 @@ impl BytecodeBuilder {
 }
 
 /// Lê `u16` little-endian no deslocamento dado.
+#[inline]
 pub fn read_u16(code: &[u8], pos: usize) -> Option<u16> {
     let bytes = code.get(pos..pos + 2)?;
     Some(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
 /// Lê `u32` little-endian no deslocamento dado.
+#[inline]
 pub fn read_u32(code: &[u8], pos: usize) -> Option<u32> {
     let bytes = code.get(pos..pos + 4)?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 /// Decodifica a instrução em `pc`, devolvendo o opcode e os operandos crus.
+#[inline]
 pub fn decode_instruction(code: &[u8], pc: usize) -> Option<(Op, [u32; 5], usize)> {
     let op = op_from_u8(*code.get(pc)?)?;
     let kinds = operands(op);
@@ -256,4 +280,109 @@ pub fn decode_instruction(code: &[u8], pc: usize) -> Option<(Op, [u32; 5], usize
     }
     let _ = instruction_len(op);
     Some((op, values, cursor - pc))
+}
+
+/// Decodifica uma instrução cujo bytecode já passou por [`crate::verify`].
+///
+/// Não valida limites nem opcode; é o caminho quente do interpretador. Os
+/// formatos de operandos são casados diretamente (sem laço genérico).
+#[inline]
+pub fn decode_verified(code: &[u8], pc: usize) -> (Op, [u32; 5], usize) {
+    use OperandKind::*;
+    let op = op_from_u8(code[pc]).expect("opcode verificado");
+    let base = pc + 1;
+    let r16 = |offset: usize| -> u32 {
+        u32::from(u16::from_le_bytes([
+            code[base + offset],
+            code[base + offset + 1],
+        ]))
+    };
+    let r32 = |offset: usize| -> u32 {
+        u32::from_le_bytes([
+            code[base + offset],
+            code[base + offset + 1],
+            code[base + offset + 2],
+            code[base + offset + 3],
+        ])
+    };
+    let mut values = [0u32; 5];
+    let operand_bytes = match operands(op) {
+        [] => 0,
+        [Reg] | [U16] => {
+            values[0] = r16(0);
+            2
+        }
+        [Index] | [Jump] => {
+            values[0] = r32(0);
+            4
+        }
+        [Reg, Reg] | [Reg, Slot] => {
+            values[0] = r16(0);
+            values[1] = r16(2);
+            4
+        }
+        [Reg, Index] => {
+            values[0] = r16(0);
+            values[1] = r32(2);
+            6
+        }
+        [Index, Slot] => {
+            values[0] = r32(0);
+            values[1] = r16(4);
+            6
+        }
+        [Reg, Reg, Slot] => {
+            values[0] = r16(0);
+            values[1] = r16(2);
+            values[2] = r16(4);
+            6
+        }
+        [Reg, Reg, Jump] => {
+            values[0] = r16(0);
+            values[1] = r16(2);
+            values[2] = r32(4);
+            8
+        }
+        [Reg, Index, Slot] => {
+            values[0] = r16(0);
+            values[1] = r32(2);
+            values[2] = r16(6);
+            8
+        }
+        [Reg, Reg, U16, Slot] | [Reg, Reg, Reg, Slot] => {
+            values[0] = r16(0);
+            values[1] = r16(2);
+            values[2] = r16(4);
+            values[3] = r16(6);
+            8
+        }
+        [Reg, Reg, Reg, U16, Slot] => {
+            values[0] = r16(0);
+            values[1] = r16(2);
+            values[2] = r16(4);
+            values[3] = r16(6);
+            values[4] = r16(8);
+            10
+        }
+        kinds => {
+            let mut cursor = base;
+            for (index, kind) in kinds.iter().enumerate() {
+                values[index] = match kind {
+                    Reg | Slot | U16 => u32::from(u16::from_le_bytes([
+                        code[cursor],
+                        code[cursor + 1],
+                    ])),
+                    Index | Jump => u32::from_le_bytes([
+                        code[cursor],
+                        code[cursor + 1],
+                        code[cursor + 2],
+                        code[cursor + 3],
+                    ]),
+                };
+                cursor += kind.width();
+            }
+            cursor - base
+        }
+    };
+    (op, values, 1 + operand_bytes)
 }

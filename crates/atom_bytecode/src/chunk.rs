@@ -11,6 +11,8 @@ pub enum Constant {
     Number(f64),
     /// String em unidades UTF-16.
     String(Vec<u16>),
+    /// Literal BigInt em texto decimal UTF-16 (sem sufixo `n`).
+    BigInt(Vec<u16>),
 }
 
 impl Constant {
@@ -19,11 +21,24 @@ impl Constant {
         Self::String(text.encode_utf16().collect())
     }
 
+    /// Cria uma constante BigInt a partir de texto decimal UTF-8.
+    pub fn bigint(text: &str) -> Self {
+        Self::BigInt(text.encode_utf16().collect())
+    }
+
     /// Retorna as unidades UTF-16 se for string.
     pub fn as_utf16(&self) -> Option<&[u16]> {
         match self {
             Self::String(units) => Some(units),
-            Self::Number(_) => None,
+            Self::Number(_) | Self::BigInt(_) => None,
+        }
+    }
+
+    /// Retorna as unidades UTF-16 se for um literal BigInt.
+    pub fn as_bigint_utf16(&self) -> Option<&[u16]> {
+        match self {
+            Self::BigInt(units) => Some(units),
+            Self::Number(_) | Self::String(_) => None,
         }
     }
 }
@@ -33,6 +48,7 @@ impl fmt::Display for Constant {
         match self {
             Self::Number(number) => write!(f, "{number}"),
             Self::String(units) => write!(f, "{}", escape_utf16(units)),
+            Self::BigInt(units) => write!(f, "{}n", String::from_utf16_lossy(units)),
         }
     }
 }
@@ -105,6 +121,17 @@ pub struct FunctionInfo {
     pub source_positions: Vec<SourcePosition>,
     /// Modo estrito.
     pub strict: bool,
+    /// O corpo referencia `arguments` (ou precisa do array para parâmetros):
+    /// quando `false`, o interpretador pode evitar materializar o array.
+    pub uses_arguments: bool,
+    /// A função precisa de célula de ambiente própria na chamada. Quando
+    /// `false` (todas as ligações locais em registradores, sem `arguments`,
+    /// `eval` ou nome de expressão), o ambiente do frame é o do closure.
+    pub has_env: bool,
+    /// Chave do escopo da função para os slots indexados do ambiente (0 = sem).
+    pub env_key: u16,
+    /// Quantidade de slots indexados na célula de ambiente da função.
+    pub env_slots: u16,
     /// Função geradora.
     pub is_generator: bool,
     /// Função async (corpo compilado como gerador com `await` virando `yield`).

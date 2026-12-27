@@ -51,7 +51,7 @@ pub(crate) fn eval_call(interp: &mut Interpreter, args: &[Value]) -> Result<Valu
             "limite de aninhamento de eval excedido".to_string(),
         ));
     }
-    interp.stack.push_call(info, None, state, true)?;
+    interp.stack.push_call(info, None, state, true, &[])?;
     interp.native_depth += 1;
     let result = interp.run_until_nested_root();
     interp.native_depth -= 1;

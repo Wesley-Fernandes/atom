@@ -29,10 +29,54 @@ pub struct OsrEntry {
     pub live_regs: Vec<u16>,
 }
 
+/// Vivência de um ponto de bytecode, usada para restaurar o frame ao sair do OSR.
+#[derive(Debug, Clone)]
+pub struct LiveSite {
+    pub pc: u32,
+    pub live_regs: Vec<u16>,
+    pub acc_live: bool,
+}
+
+/// Metadados de uma região OSR compilada.
+#[derive(Debug, Clone)]
+pub struct OsrMeta {
+    /// PC do cabeçalho do laço onde o código nativo começa.
+    pub header_pc: u32,
+    /// Registradores que precisam ser copiados do frame para o buffer nativo
+    /// (vivos na entrada e lidos ou escritos pela região).
+    pub entry_regs: Vec<u16>,
+    /// O acumulador está vivo na entrada do laço e é `int32`.
+    pub acc_live_in: bool,
+    /// Vivência de cada instrução da função, indexada por PC.
+    pub liveness: Vec<LiveSite>,
+    /// Registradores que a região pode escrever nativamente.
+    pub written_regs: Vec<u16>,
+}
+
+impl OsrMeta {
+    /// Localiza a vivência de um PC de retomada.
+    pub fn live_at(&self, pc: u32) -> Option<&LiveSite> {
+        self.liveness.iter().find(|site| site.pc == pc)
+    }
+}
+
+/// Tipo do valor no acumulador ao sair de uma região OSR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitValueKind {
+    None,
+    Int32,
+    Bool,
+}
+
 /// Resultado de uma tentativa de execução no JIT (com fallback/deopt seguro).
 #[derive(Debug, Clone, PartialEq)]
 pub enum JitExecOutcome {
     Returned(i64),
     Deopt { resume_pc: u32 },
+    OsrExit {
+        resume_pc: u32,
+        value_kind: ExitValueKind,
+        deoptimized: bool,
+    },
     Unsupported(String),
 }

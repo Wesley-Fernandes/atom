@@ -33,6 +33,12 @@ pub(crate) fn to_boolean_value(rt: &Runtime, value: Value) -> bool {
     if rt.is_string(value) {
         return rt.string_len(value).is_some_and(|len| len > 0);
     }
+    if let Some(cell) = value.as_cell()
+        && let Some(atom_objects::HeapCell::BigInt(data)) =
+            rt.heap.get(cell).map(|cell| cell.data())
+    {
+        return !data.is_zero();
+    }
     true
 }
 

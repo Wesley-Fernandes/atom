@@ -4,10 +4,14 @@ use atom_bytecode::Op;
 use oxc_ast::ast::*;
 
 use crate::context::{CResult, CompileError, Compiler};
+use crate::scope_info::BindingLoc;
 
 /// Local de destino de uma atribuição lógica.
 enum LogicalPlace {
     Name(u32),
+    /// Ligação local, índice da mensagem de `const` (se houver) e índice do
+    /// nome para `StoreSlot`.
+    Local(BindingLoc, Option<u32>, u32),
     Static(u16, u32),
     Computed(u16, u16),
 }
@@ -18,8 +22,12 @@ impl<'b, 'a> Compiler<'b, 'a> {
         match unary.operator {
             Typeof => {
                 if let Expression::Identifier(id) = &unary.argument {
-                    let index = self.name(id.name.as_str());
-                    self.emit_at(Op::TypeofName, &[index]);
+                    if self.emit_load_local_ref(id.span, id.name.as_str()) {
+                        self.emit_at(Op::Typeof, &[]);
+                    } else {
+                        let index = self.name(id.name.as_str());
+                        self.emit_at(Op::TypeofName, &[index]);
+                    }
                     return Ok(());
                 }
                 self.compile_expr(&unary.argument)?;
@@ -47,8 +55,12 @@ impl<'b, 'a> Compiler<'b, 'a> {
                     self.builder.free_reg(obj);
                 }
                 Expression::Identifier(id) => {
-                    let key = self.name(id.name.as_str());
-                    self.emit_at(Op::DeleteName, &[key]);
+                    if self.binding_ref_loc(id.span).is_some() {
+                        self.emit_at(Op::LoadFalse, &[]);
+                    } else {
+                        let key = self.name(id.name.as_str());
+                        self.emit_at(Op::DeleteName, &[key]);
+                    }
                 }
                 other => {
                     self.compile_expr(other)?;
@@ -131,8 +143,12 @@ impl<'b, 'a> Compiler<'b, 'a> {
         match target {
             AssignmentTargetIdentifier(id) => {
                 self.compile_expr(right)?;
-                let index = self.name(id.name.as_str());
-                self.emit_at(Op::StoreName, &[index]);
+                if let Some(loc) = self.binding_ref_loc(id.span) {
+                    self.emit_assign_binding(loc, id.name.as_str());
+                } else {
+                    let index = self.name(id.name.as_str());
+                    self.emit_at(Op::StoreName, &[index]);
+                }
             }
             StaticMemberExpression(member) => {
                 if matches!(member.object, Expression::Super(_)) {
@@ -192,13 +208,22 @@ impl<'b, 'a> Compiler<'b, 'a> {
         use AssignmentTarget::*;
         match target {
             AssignmentTargetIdentifier(id) => {
-                let index = self.name(id.name.as_str());
-                self.emit_at(Op::LoadName, &[index]);
-                let left = self.store_acc();
-                self.compile_expr(right)?;
-                self.emit_at(op, &[u32::from(left)]);
-                self.builder.free_reg(left);
-                self.emit_at(Op::StoreName, &[index]);
+                if let Some(loc) = self.binding_ref_loc(id.span) {
+                    self.emit_load_binding_ref(id.span, id.name.as_str());
+                    let left = self.store_acc();
+                    self.compile_expr(right)?;
+                    self.emit_at(op, &[u32::from(left)]);
+                    self.builder.free_reg(left);
+                    self.emit_assign_binding(loc, id.name.as_str());
+                } else {
+                    let index = self.name(id.name.as_str());
+                    self.emit_at(Op::LoadName, &[index]);
+                    let left = self.store_acc();
+                    self.compile_expr(right)?;
+                    self.emit_at(op, &[u32::from(left)]);
+                    self.builder.free_reg(left);
+                    self.emit_at(Op::StoreName, &[index]);
+                }
             }
             StaticMemberExpression(member) => {
                 let obj = self.eval_to_reg(&member.object)?;
@@ -256,9 +281,23 @@ impl<'b, 'a> Compiler<'b, 'a> {
         use AssignmentTarget::*;
         let place = match target {
             AssignmentTargetIdentifier(id) => {
-                let index = self.name(id.name.as_str());
-                self.emit_at(Op::LoadName, &[index]);
-                LogicalPlace::Name(index)
+                if let Some(loc) = self.binding_ref_loc(id.span) {
+                    self.emit_load_binding_ref(id.span, id.name.as_str());
+                    let message = if loc.is_mutable() {
+                        None
+                    } else {
+                        Some(self.builder.string_constant(&format!(
+                            "Assignment to constant variable '{}'.",
+                            id.name.as_str()
+                        )))
+                    };
+                    let name_index = self.name(id.name.as_str());
+                    LogicalPlace::Local(loc, message, name_index)
+                } else {
+                    let index = self.name(id.name.as_str());
+                    self.emit_at(Op::LoadName, &[index]);
+                    LogicalPlace::Name(index)
+                }
             }
             StaticMemberExpression(member) => {
                 let obj = self.eval_to_reg(&member.object)?;
@@ -304,6 +343,27 @@ impl<'b, 'a> Compiler<'b, 'a> {
             LogicalPlace::Name(index) => {
                 self.emit_at(Op::StoreName, &[index]);
             }
+            LogicalPlace::Local(loc, message, name_index) => {
+                if let Some(index) = message {
+                    self.emit_at(Op::ThrowTypeError, &[index]);
+                } else {
+                    match loc {
+                        BindingLoc::Reg(local) => {
+                            self.emit_at(Op::StoreReg, &[u32::from(local.reg)]);
+                        }
+                        BindingLoc::Slot(slot) => {
+                            self.emit_at(
+                                Op::StoreSlot,
+                                &[
+                                    u32::from(slot.key),
+                                    u32::from(slot.slot),
+                                    name_index,
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
             LogicalPlace::Static(obj, key) => {
                 let fb = u32::from(self.builder.alloc_feedback());
                 self.emit_at(Op::SetProp, &[u32::from(obj), key, fb]);
@@ -326,18 +386,35 @@ impl<'b, 'a> Compiler<'b, 'a> {
         use SimpleAssignmentTarget::*;
         match &update.argument {
             AssignmentTargetIdentifier(id) => {
-                let index = self.name(id.name.as_str());
-                self.emit_at(Op::LoadName, &[index]);
-                self.emit_at(Op::ToNumber, &[]);
-                if update.prefix {
-                    self.emit_at(delta, &[]);
-                    self.emit_at(Op::StoreName, &[index]);
+                if let Some(loc) = self.binding_ref_loc(id.span) {
+                    self.emit_load_binding_ref(id.span, id.name.as_str());
+                    self.emit_at(Op::ToNumber, &[]);
+                    if update.prefix {
+                        self.emit_at(delta, &[]);
+                        self.emit_assign_binding(loc, id.name.as_str());
+                    } else {
+                        let old = self.store_acc();
+                        self.emit_at(delta, &[]);
+                        self.emit_assign_binding(loc, id.name.as_str());
+                        if loc.is_mutable() {
+                            self.emit_at(Op::LoadReg, &[u32::from(old)]);
+                        }
+                        self.builder.free_reg(old);
+                    }
                 } else {
-                    let old = self.store_acc();
-                    self.emit_at(delta, &[]);
-                    self.emit_at(Op::StoreName, &[index]);
-                    self.emit_at(Op::LoadReg, &[u32::from(old)]);
-                    self.builder.free_reg(old);
+                    let index = self.name(id.name.as_str());
+                    self.emit_at(Op::LoadName, &[index]);
+                    self.emit_at(Op::ToNumber, &[]);
+                    if update.prefix {
+                        self.emit_at(delta, &[]);
+                        self.emit_at(Op::StoreName, &[index]);
+                    } else {
+                        let old = self.store_acc();
+                        self.emit_at(delta, &[]);
+                        self.emit_at(Op::StoreName, &[index]);
+                        self.emit_at(Op::LoadReg, &[u32::from(old)]);
+                        self.builder.free_reg(old);
+                    }
                 }
             }
             StaticMemberExpression(member) => {

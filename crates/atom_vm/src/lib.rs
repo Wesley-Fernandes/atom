@@ -14,6 +14,7 @@ use atom_bytecode::FunctionInfo;
 use atom_compiler::{compile_expression, compile_module, compile_script};
 pub use atom_gc::RootGuard;
 use atom_interp::{Interpreter, RuntimeError};
+pub use atom_interp::JitStats;
 pub use atom_objects::{BuiltinHost, HostError, NativeFn, PropertyDescriptor, PropertyKey};
 use atom_parser::{Language, SourceKind, transpile};
 pub use atom_value::Value;
@@ -188,6 +189,11 @@ impl VmContext {
     /// Acesso mutável à trait [`BuiltinHost`].
     pub fn host_mut(&mut self) -> &mut dyn BuiltinHost {
         &mut self.interp
+    }
+
+    /// Contadores acumulados da integração JIT (compiladas, executadas e fallbacks).
+    pub fn jit_stats(&self) -> JitStats {
+        self.interp.jit_stats()
     }
 
     /// Objeto global (`globalThis`) deste contexto.
@@ -369,6 +375,70 @@ mod tests {
     }
 
     #[test]
+    fn std05_map_set_symbol_iterator_and_iteration() {
+        run_script(
+            r#"
+            const s = new Set();
+            s.add(10);
+            s.add(20);
+            s.add(30);
+            let sum = 0;
+            for (const v of s) sum += v;
+            if (sum !== 60) throw new Error("set for-of: " + sum);
+            const spread = [...s];
+            if (spread.length !== 3 || spread[1] !== 20) throw new Error("set spread");
+            const it = s.values();
+            if (it.next().value !== 10 || it.next().value !== 20) throw new Error("set values next");
+            if (it.next().value !== 30 || it.next().done !== true) throw new Error("set done");
+            const entries = [];
+            for (const pair of s.entries()) entries.push(pair[0] + ":" + pair[1]);
+            if (entries.join(",") !== "10:10,20:20,30:30") throw new Error("set entries");
+            const m = new Map();
+            m.set("a", 1);
+            m.set("b", 2);
+            let mv = "";
+            for (const pair of m) mv += pair[0] + pair[1];
+            if (mv !== "a1b2") throw new Error("map for-of: " + mv);
+            const keys = [...m.keys()];
+            if (keys.join(",") !== "a,b") throw new Error("map keys");
+            const vals = [...m.values()];
+            if (vals.join(",") !== "1,2") throw new Error("map values");
+            if (typeof s[Symbol.iterator] !== "function") throw new Error("set symbol");
+            if (s[Symbol.iterator]().next().value !== 10) throw new Error("set symbol call");
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn c3_bigint_literals_arithmetic_and_comparisons() {
+        run_script(
+            r#"
+            let acc = 0n;
+            for (let i = 1; i <= 100; i++) acc += BigInt(i);
+            if (acc.toString() !== "5050") throw new Error("soma: " + acc);
+            if (0n !== 0n || 1n === 1 || typeof 1n !== "bigint") throw new Error("literal/eq");
+            if (!(1n == 1) || !(1n == "1") || !(1n == "0x1")) throw new Error("loose eq");
+            if (5n / 2n !== 2n || -5n / 2n !== -2n) throw new Error("div");
+            if (5n % 2n !== 1n || -5n % 2n !== -1n) throw new Error("mod");
+            if (2n ** 10n !== 1024n) throw new Error("pow");
+            if ((1n << 100n) !== 1267650600228229401496703205376n) throw new Error("shl");
+            if ((1267650600228229401496703205376n >> 100n) !== 1n) throw new Error("shr");
+            if ((5n & 3n) !== 1n || (5n | 2n) !== 7n || (5n ^ 1n) !== 4n) throw new Error("bit");
+            if (-7n !== -7n || !(-1n < 0n)) throw new Error("unary");
+            if (!(2n < 2.5) || (2n > 2.5) || !(3n > 2.5)) throw new Error("bigint-number cmp");
+            let threw = false;
+            try { 1n + 1; } catch (e) { threw = e instanceof TypeError; }
+            if (!threw) throw new Error("mix deve falhar");
+            threw = false;
+            try { 1n / 0n; } catch (e) { threw = e instanceof RangeError; }
+            if (!threw) throw new Error("div zero");
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn rt01_context_native_functions_and_errors() {
         let mut ctx = VmContext::new().unwrap();
         ctx.register_global_fn("addNative", 2, |host, _this, args| {
@@ -425,6 +495,67 @@ mod tests {
                 .unwrap(),
             42.0
         );
+    }
+
+    #[test]
+    fn jit_baseline_executes_integer_functions_with_interpreter_fallback() {
+        let mut ctx = VmContext::new().unwrap();
+        ctx.eval_script("const jitSoma = () => 20 + 22;")
+            .unwrap();
+        let result = ctx.eval_expression("jitSoma()").unwrap();
+        assert_eq!(result.as_f64().unwrap(), 42.0);
+        let stats = ctx.jit_stats();
+        assert!(stats.compiled >= 1);
+        assert!(stats.executed >= 1);
+
+        // Função com parâmetros/strings continua no interpretador com semântica JS.
+        ctx.eval_script("function concat(a, b) { return a + b; }")
+            .unwrap();
+        let result = ctx.eval_expression("concat('x', 'y')").unwrap();
+        assert_eq!(ctx.format_value(result).unwrap(), "xy");
+    }
+
+    #[test]
+    fn jit_baseline_executes_recursive_load_name_calls() {
+        let mut ctx = VmContext::new().unwrap();
+        ctx.eval_script(
+            "function fib(n) { if (n <= 1) return n; return fib(n - 1) + fib(n - 2); }",
+        )
+        .unwrap();
+        let result = ctx.eval_expression("fib(20)").unwrap();
+        assert_eq!(result.as_f64().unwrap(), 6_765.0);
+        let stats = ctx.jit_stats();
+        assert!(stats.compiled >= 1, "{stats:?}");
+        assert!(stats.executed >= 1, "{stats:?}");
+    }
+
+    #[test]
+    fn jit_osr_promotes_hot_loop_and_restores_frame_on_exit() {
+        let mut ctx = VmContext::new().unwrap();
+        ctx.eval_script(
+            "function soma(n) { let s = 0; for (let i = 0; i < n; i++) { s = s + i; } return s; }",
+        )
+        .unwrap();
+        let result = ctx.eval_expression("soma(2000)").unwrap();
+        assert_eq!(result.as_f64().unwrap(), 1_999_000.0);
+        let stats = ctx.jit_stats();
+        assert!(stats.osr_compiled >= 1, "{stats:?}");
+        assert!(stats.osr_executed >= 1, "{stats:?}");
+    }
+
+    #[test]
+    fn jit_osr_deopt_restores_interpreter_state_on_overflow() {
+        let mut ctx = VmContext::new().unwrap();
+        ctx.eval_script(
+            "function somaGrande(n) { let s = 0; for (let i = 0; i < n; i++) { s = s + i; } return s; }",
+        )
+        .unwrap();
+        let result = ctx.eval_expression("somaGrande(70000)").unwrap();
+        assert_eq!(result.as_f64().unwrap(), 2_449_965_000.0);
+        let stats = ctx.jit_stats();
+        assert!(stats.osr_compiled >= 1, "{stats:?}");
+        assert!(stats.osr_executed >= 1, "{stats:?}");
+        assert!(stats.fallbacks >= 1, "{stats:?}");
     }
 
     #[test]

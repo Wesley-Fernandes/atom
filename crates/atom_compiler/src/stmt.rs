@@ -9,17 +9,22 @@ use crate::context::{CResult, CompileError, Compiler, ControlCtx};
 use crate::pattern::DeclKind;
 
 impl<'b, 'a> Compiler<'b, 'a> {
-    /// Compila um bloco com escopo léxico próprio.
+    /// Compila um bloco com escopo léxico próprio quando necessário.
     pub fn compile_block(&mut self, block: &'b BlockStatement<'a>) -> CResult<()> {
-        self.emit_at(Op::PushScope, &[]);
-        self.depth += 1;
+        let needs_env = self.block_needs_env(block.span);
+        if needs_env {
+            self.emit_scope_push_for_span(block.span);
+            self.depth += 1;
+        }
         self.predeclare_lexical(&block.body)?;
         self.hoist_functions(&block.body)?;
         for statement in &block.body {
             self.compile_stmt(statement)?;
         }
-        self.emit_at(Op::PopScope, &[]);
-        self.depth -= 1;
+        if needs_env {
+            self.emit_at(Op::PopScope, &[]);
+            self.depth -= 1;
+        }
         Ok(())
     }
 
@@ -44,7 +49,9 @@ impl<'b, 'a> Compiler<'b, 'a> {
                     VariableDeclarationKind::Var => {}
                 },
                 Statement::ClassDeclaration(class) => {
-                    if let Some(id) = &class.id {
+                    if let Some(id) = &class.id
+                        && self.binding_decl_loc(id.span).is_none()
+                    {
                         let index = self.name(id.name.as_str());
                         self.emit_at(Op::DeclareLet, &[index]);
                     }
@@ -52,6 +59,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 Statement::FunctionDeclaration(func) => {
                     if func.body.is_some()
                         && let Some(id) = &func.id
+                        && self.binding_decl_loc(id.span).is_none()
                     {
                         let index = self.name(id.name.as_str());
                         self.emit_at(Op::DeclareLet, &[index]);
@@ -71,11 +79,16 @@ impl<'b, 'a> Compiler<'b, 'a> {
                     continue;
                 }
                 if let Some(id) = &func.id {
+                    let loc = self.binding_decl_loc(id.span);
                     let info = self.compile_function(func, crate::FnKind::Normal)?;
                     let index = self.builder.add_function(info);
                     self.emit_at(Op::CreateClosure, &[index]);
-                    let name = self.name(id.name.as_str());
-                    self.emit_at(Op::InitName, &[name]);
+                    if let Some(loc) = loc {
+                        self.emit_init_binding(loc);
+                    } else {
+                        let name = self.name(id.name.as_str());
+                        self.emit_at(Op::InitName, &[name]);
+                    }
                 }
             }
         }

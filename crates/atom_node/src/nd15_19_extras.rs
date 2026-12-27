@@ -90,6 +90,65 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// SHA-1 (FIPS 180-4), usado pelo ETag do Express.
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for i in 0..80 {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32),
+                _ => (b ^ c ^ d, 0xca62c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k_pad = [0u8; 64];
     if key.len() > 64 {
@@ -267,6 +326,18 @@ pub fn install_nd15_19(ctx: &mut VmContext) -> Result<(), VmError> {
             }
         }
     })?;
+    ctx.register_global_fn("__atom_sha1_encoded", 2, |host, _this, args| {
+        let data = str_arg(host, args, 0)?;
+        let enc = str_arg(host, args, 1)?;
+        let digest = sha1(data.as_bytes());
+        match enc.as_str() {
+            "base64" => host.intern_utf8(&base64_encode(&digest)),
+            _ => {
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                host.intern_utf8(&hex)
+            }
+        }
+    })?;
     ctx.register_global_fn("__atom_hmac_sha256_hex", 2, |host, _this, args| {
         let key = str_arg(host, args, 0)?;
         let data = str_arg(host, args, 1)?;
@@ -374,10 +445,18 @@ pub fn install_nd15_19(ctx: &mut VmContext) -> Result<(), VmError> {
         // ND-16: crypto & zlib
         globalThis.__nodeModules.crypto = {
             createHash: (alg) => {
+                const algo = String(alg).toLowerCase().split("-").join("");
+                const useSha1 = algo === "sha1";
                 let acc = "";
                 return {
                     update(data) { acc += Buffer.isBuffer(data) ? data.toString("utf8") : String(data); return this; },
                     digest(enc) {
+                        if (useSha1) {
+                            if (enc === "base64" || enc === "hex") return __atom_sha1_encoded(acc, enc);
+                            const hex = __atom_sha1_encoded(acc, "hex");
+                            if (!enc) return Buffer.from(hex, "hex");
+                            return Buffer.from(hex, "hex").toString(enc);
+                        }
                         if (enc === "base64" || enc === "hex") return __atom_sha256_encoded(acc, enc);
                         const hex = __atom_sha256_hex(acc);
                         if (!enc) return Buffer.from(hex, "hex");

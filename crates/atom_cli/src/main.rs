@@ -15,6 +15,7 @@ use atom_runtime::watch::{ChildSupervisor, WatchState, hot_reload_module};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliAction {
+    Help,
     Repl,
     Init,
     Install {
@@ -70,6 +71,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     match rest[0].as_str() {
+        "help" | "-h" | "--help" => Ok(CliAction::Help),
         "init" => Ok(CliAction::Init),
         "i" | "install" | "add" => Ok(CliAction::Install {
             packages: rest[1..].to_vec(),
@@ -139,6 +141,31 @@ fn format_elapsed(elapsed: Duration) -> String {
     } else {
         format!("{:.3}s", elapsed.as_secs_f64())
     }
+}
+
+fn print_help() {
+    print!(
+        r#"Uso: atom <comando|arquivo> [opções]
+
+Comandos:
+  help, -h, --help                 Mostra esta ajuda
+  <arquivo.ts|arquivo.js>          Executa um arquivo
+  (sem comando)                    Inicia o REPL
+  -e, --eval <código>              Avalia código
+  -p, --print <código>             Avalia e imprime o resultado
+  init                             Cria os arquivos iniciais do projeto
+  install, i, add <pacotes...>     Instala pacotes
+  remove, rm, uninstall <pacotes...>
+                                   Remove pacotes
+  run [script] [args...]           Executa um script do package.json
+  start, dev, test [args...]       Atalhos para scripts do package.json
+  watch [--hot] <entrada>          Executa e observa um arquivo
+
+Opções:
+  --env-file <caminho>             Carrega variáveis de ambiente de um arquivo
+  --bench                          Exibe o tempo total da execução
+"#
+    );
 }
 
 fn load_env_files(env_files: &[PathBuf]) {
@@ -278,6 +305,7 @@ fn main() {
     let cache_dir = std::env::current_dir().ok().map(|d| d.join(".atom_cache"));
 
     match action {
+        CliAction::Help => print_help(),
         CliAction::Repl => {
             let mut rt = AtomRuntime::new(cache_dir).expect("runtime");
             atom_node::install_node_compat(&mut rt.ctx).expect("node_compat");
@@ -372,6 +400,9 @@ mod tests {
 
     #[test]
     fn cli_parses_subcommands_and_flags() {
+        assert_eq!(parse_args(&["help".into()]).unwrap(), CliAction::Help);
+        assert_eq!(parse_args(&["-h".into()]).unwrap(), CliAction::Help);
+        assert_eq!(parse_args(&["--help".into()]).unwrap(), CliAction::Help);
         assert_eq!(parse_args(&[]).unwrap(), CliAction::Repl);
         assert_eq!(
             parse_args(&["-e".into(), "1+1".into()]).unwrap(),

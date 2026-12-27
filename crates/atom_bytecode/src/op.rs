@@ -135,6 +135,20 @@ pub enum Op {
     ObjectRest,
     ExportStar,
     ForInKeys,
+    /// Grava a sentinela de TDZ no registrador indicado.
+    LoadTdz,
+    /// Lê o registrador e lança `ReferenceError` se ainda estiver em TDZ.
+    LoadRegTdz,
+    /// Lança `TypeError` com a mensagem de uma constante string.
+    ThrowTypeError,
+    /// Empilha escopo com tabela de slots indexada (chave, quantidade).
+    PushScopeSlots,
+    /// Lê um slot de ambiente (`key`, `slot`, nome da constante).
+    LoadSlot,
+    /// Atribui ao slot de ambiente, checando TDZ (`key`, `slot`, nome).
+    StoreSlot,
+    /// Inicializa um slot de ambiente (`key`, `slot`).
+    InitSlot,
     /// Marcador fora da faixa de opcodes válidos.
     Last,
 }
@@ -159,8 +173,11 @@ const CALL_SPREAD: &[OperandKind] = &[R, R, R, S];
 const CONSTRUCT: &[OperandKind] = &[R, R, U16, S];
 const CONSTRUCT_SPREAD: &[OperandKind] = &[R, R, S];
 const SUPER_CALL: &[OperandKind] = &[R, S];
+const U16_U16: &[OperandKind] = &[U16, U16];
+const SLOT_OP: &[OperandKind] = &[U16, U16, Index];
 
 /// Metadados de operandos de um opcode, na ordem de emissão.
+#[inline]
 pub fn operands(op: Op) -> &'static [OperandKind] {
     use Op::*;
     match op {
@@ -171,8 +188,11 @@ pub fn operands(op: Op) -> &'static [OperandKind] {
         Add | Sub | Mul | Div | Mod | Pow | BitOr | BitXor | BitAnd | Shl | Shr | Ushr | Eq
         | Ne | StrictEq | StrictNe | Lt | Le | Gt | Ge | Instanceof | In | IteratorClose => RG,
         LoadConst | CreateClosure | ImportModule | DeleteName | DeclareVar | DeclareLet
-        | DeclareConst | LoadName | StoreName | InitName | TypeofName => IDX,
-        LoadReg | StoreReg | PushWith | ArrayAppend | GetProto | SetProto => RG,
+        | DeclareConst | LoadName | StoreName | InitName | TypeofName | ThrowTypeError => IDX,
+        LoadReg | StoreReg | PushWith | ArrayAppend | GetProto | SetProto | LoadTdz => RG,
+        LoadRegTdz => REG_IDX,
+        PushScopeSlots | InitSlot => U16_U16,
+        LoadSlot | StoreSlot => SLOT_OP,
         LoadArg | RestArgs => U16_ONE,
         Jump | JumpIfFalse | JumpIfTrue | JumpIfNullish | JumpIfNotUndefined => JM,
         ArraySetLength => REG_NUM,
@@ -195,11 +215,13 @@ pub fn operands(op: Op) -> &'static [OperandKind] {
 }
 
 /// Tamanho total em bytes da instrução (opcode + operandos).
+#[inline]
 pub fn instruction_len(op: Op) -> usize {
     1 + operands(op).iter().map(|kind| kind.width()).sum::<usize>()
 }
 
 /// Converte um byte em opcode. Retorna `None` acima do último opcode.
+#[inline]
 pub fn op_from_u8(byte: u8) -> Option<Op> {
     use Op::*;
     let op = match byte {
@@ -308,6 +330,13 @@ pub fn op_from_u8(byte: u8) -> Option<Op> {
         102 => ObjectRest,
         103 => ExportStar,
         104 => ForInKeys,
+        105 => LoadTdz,
+        106 => LoadRegTdz,
+        107 => ThrowTypeError,
+        108 => PushScopeSlots,
+        109 => LoadSlot,
+        110 => StoreSlot,
+        111 => InitSlot,
         _ => return None,
     };
     Some(op)

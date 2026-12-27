@@ -315,7 +315,7 @@ impl Interpreter {
         let mut guard = 0usize;
         while let Some(task) = self.runtime.microtasks.pop_front() {
             guard += 1;
-            if guard > 100_000 {
+            if guard > 10_000_000 {
                 return Err(RuntimeError::RangeError(
                     "loop infinito de microtasks".to_string(),
                 ));

@@ -117,7 +117,7 @@ impl Interpreter {
             is_construct: false,
         };
         let caller = self.stack.depth().checked_sub(1);
-        self.stack.push_call(info, caller, state, nested_root)?;
+        self.stack.push_call(info, caller, state, nested_root, &[])?;
         if let Some(frame) = self.stack.top_mut() {
             frame.module_spec = Some(specifier.to_string());
             frame.module_placeholder = placeholder;

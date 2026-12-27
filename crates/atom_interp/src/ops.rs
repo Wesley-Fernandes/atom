@@ -50,6 +50,15 @@ pub(crate) fn strict_equal(rt: &Runtime, left: Value, right: Value) -> bool {
     if left_string || right_string {
         return left_string && right_string && same_string(rt, left, right);
     }
+    if crate::bigint::is_bigint(rt, left) || crate::bigint::is_bigint(rt, right) {
+        return match (
+            crate::bigint::heap_bigint(rt, left),
+            crate::bigint::heap_bigint(rt, right),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+    }
     if left.is_cell() || right.is_cell() {
         return left.as_cell().is_some() && left.as_cell() == right.as_cell();
     }
@@ -92,6 +101,40 @@ pub(crate) fn loose_equal(
         let number = if right == Value::TRUE { 1.0 } else { 0.0 };
         return loose_equal(rt, left, Value::from_f64(number));
     }
+    let left_bigint = crate::bigint::is_bigint(rt, left);
+    let right_bigint = crate::bigint::is_bigint(rt, right);
+    if left_bigint || right_bigint {
+        if left_bigint && right_bigint {
+            return Ok(strict_equal(rt, left, right));
+        }
+        let (big, other) = if left_bigint {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let Some(bi) = crate::bigint::heap_bigint(rt, big) else {
+            return Ok(false);
+        };
+        if other.is_number() {
+            let number = other.as_f64().unwrap_or(f64::NAN);
+            return Ok(crate::bigint::bigint_equals_number(&bi, number));
+        }
+        if rt.is_string(other) {
+            let units = rt.units(other)?;
+            let text = String::from_utf16_lossy(&units);
+            return Ok(crate::bigint::parse_bigint_text(&text)
+                .map(|parsed| parsed == bi)
+                .unwrap_or(false));
+        }
+        if rt.is_object_like(other) {
+            let primitive = rt.coerce_primitive(other, Hint::Default)?;
+            let guard = rt.pin(primitive);
+            let result = loose_equal(rt, big, primitive);
+            drop(guard);
+            return result;
+        }
+        return Ok(false);
+    }
     let left_string = rt.is_string(left);
     let right_string = rt.is_string(right);
     if (left.is_number() && right_string) || (left_string && right.is_number()) {
@@ -114,12 +157,6 @@ pub(crate) fn loose_equal(
         return result;
     }
     Ok(false)
-}
-
-fn numeric_pair(rt: &mut Runtime, left: Value, right: Value) -> Result<(f64, f64), RuntimeError> {
-    let a = rt.coerce_number(left)?;
-    let b = rt.coerce_number(right)?;
-    Ok((a, b))
 }
 
 fn is_odd_integer(value: f64) -> bool {
@@ -195,6 +232,19 @@ fn add(rt: &mut Runtime, left: Value, right: Value) -> Result<Value, RuntimeErro
         drop(right_string_guard);
         drop(left_string_guard);
         result
+    } else if crate::bigint::is_bigint(rt, left_primitive)
+        || crate::bigint::is_bigint(rt, right_primitive)
+    {
+        match (
+            crate::bigint::heap_bigint(rt, left_primitive),
+            crate::bigint::heap_bigint(rt, right_primitive),
+        ) {
+            (Some(a), Some(b)) => crate::bigint::binary_bigint(Op::Add, &a, &b)
+                .and_then(|sum| crate::bigint::alloc_bigint(rt, &sum)),
+            _ => Err(RuntimeError::TypeError(
+                "Cannot mix BigInt and other types, use explicit conversions".to_string(),
+            )),
+        }
     } else {
         let a = rt.coerce_number(left_primitive)?;
         let b = rt.coerce_number(right_primitive)?;
@@ -210,7 +260,34 @@ fn compare(rt: &mut Runtime, op: Op, left: Value, right: Value) -> Result<bool, 
     let left_guard = rt.pin(left_primitive);
     let right_primitive = rt.coerce_primitive(right, Hint::Number)?;
     let right_guard = rt.pin(right_primitive);
-    let ordering = if rt.is_string(left_primitive) && rt.is_string(right_primitive) {
+    let left_bigint = crate::bigint::is_bigint(rt, left_primitive);
+    let right_bigint = crate::bigint::is_bigint(rt, right_primitive);
+    let ordering = if left_bigint || right_bigint {
+        if left_bigint && right_bigint {
+            match (
+                crate::bigint::heap_bigint(rt, left_primitive),
+                crate::bigint::heap_bigint(rt, right_primitive),
+            ) {
+                (Some(a), Some(b)) => Some(a.cmp(&b)),
+                _ => None,
+            }
+        } else {
+            let (big_value, other) = if left_bigint {
+                (left_primitive, right_primitive)
+            } else {
+                (right_primitive, left_primitive)
+            };
+            let Some(bi) = crate::bigint::heap_bigint(rt, big_value) else {
+                return Ok(false);
+            };
+            let number = rt.coerce_number(other)?;
+            match crate::bigint::compare_bigint_number(&bi, number) {
+                Some(ordering) if left_bigint => Some(ordering),
+                Some(ordering) => Some(ordering.reverse()),
+                None => None,
+            }
+        }
+    } else if rt.is_string(left_primitive) && rt.is_string(right_primitive) {
         let left_units = rt.units(left_primitive)?;
         let right_units = rt.units(right_primitive)?;
         Some(left_units.cmp(&right_units))
@@ -251,38 +328,76 @@ pub(crate) fn binary(
         Add => return add(rt, left, right),
         _ => {}
     }
-    let (a, b) = numeric_pair(rt, left, right)?;
-    let number = match op {
-        Sub => a - b,
-        Mul => a * b,
-        Div => a / b,
-        Mod => a % b,
-        Pow => js_pow(a, b),
-        BitOr | BitXor | BitAnd | Shl | Shr | Ushr => {
-            let ia = to_int32(a);
-            let ib = to_int32(b);
-            let shift = (ib as u32) & 31;
-            let result = match op {
-                BitOr => f64::from(ia | ib),
-                BitXor => f64::from(ia ^ ib),
-                BitAnd => f64::from(ia & ib),
-                Shl => f64::from(ia.wrapping_shl(shift)),
-                Shr => f64::from(ia.wrapping_shr(shift)),
-                Ushr => f64::from((ia as u32).wrapping_shr(shift)),
-                _ => unreachable!("braço restrito a operações bitwise"),
-            };
-            return Ok(Value::from_f64(result));
+    let left_primitive = rt.coerce_primitive(left, Hint::Number)?;
+    let left_guard = rt.pin(left_primitive);
+    let right_primitive = rt.coerce_primitive(right, Hint::Number)?;
+    let right_guard = rt.pin(right_primitive);
+    let result = if crate::bigint::is_bigint(rt, left_primitive)
+        || crate::bigint::is_bigint(rt, right_primitive)
+    {
+        match (
+            crate::bigint::heap_bigint(rt, left_primitive),
+            crate::bigint::heap_bigint(rt, right_primitive),
+        ) {
+            (Some(a), Some(b)) => crate::bigint::binary_bigint(op, &a, &b)
+                .and_then(|value| crate::bigint::alloc_bigint(rt, &value)),
+            _ => Err(RuntimeError::TypeError(
+                "Cannot mix BigInt and other types, use explicit conversions".to_string(),
+            )),
         }
-        _ => {
-            return Err(RuntimeError::UnsupportedInstruction { pc: 0, op });
+    } else {
+        let a = rt.coerce_number(left_primitive)?;
+        let b = rt.coerce_number(right_primitive)?;
+        match op {
+            Sub | Mul | Div | Mod | Pow => {
+                let number = match op {
+                    Sub => a - b,
+                    Mul => a * b,
+                    Div => a / b,
+                    Mod => a % b,
+                    Pow => js_pow(a, b),
+                    _ => unreachable!("braço restrito a aritmética"),
+                };
+                Ok(Value::from_f64(number))
+            }
+            BitOr | BitXor | BitAnd | Shl | Shr | Ushr => {
+                let ia = to_int32(a);
+                let ib = to_int32(b);
+                let shift = (ib as u32) & 31;
+                let result = match op {
+                    BitOr => f64::from(ia | ib),
+                    BitXor => f64::from(ia ^ ib),
+                    BitAnd => f64::from(ia & ib),
+                    Shl => f64::from(ia.wrapping_shl(shift)),
+                    Shr => f64::from(ia.wrapping_shr(shift)),
+                    Ushr => f64::from((ia as u32).wrapping_shr(shift)),
+                    _ => unreachable!("braço restrito a operações bitwise"),
+                };
+                Ok(Value::from_f64(result))
+            }
+            _ => Err(RuntimeError::UnsupportedInstruction { pc: 0, op }),
         }
     };
-    Ok(Value::from_f64(number))
+    drop(right_guard);
+    drop(left_guard);
+    result
 }
 
 /// Aplica uma operação unária.
 pub(crate) fn unary(rt: &mut Runtime, op: Op, value: Value) -> Result<Value, RuntimeError> {
     use Op::*;
+    if crate::bigint::is_bigint(rt, value)
+        && matches!(op, Neg | Pos | BitNot | Inc | Dec | ToNumber)
+    {
+        if op == ToNumber {
+            return Err(RuntimeError::TypeError(
+                "Cannot convert a BigInt value to a number".to_string(),
+            ));
+        }
+        let bi = crate::bigint::heap_bigint(rt, value).expect("valor BigInt verificado");
+        let result = crate::bigint::unary_bigint(op, &bi)?;
+        return crate::bigint::alloc_bigint(rt, &result);
+    }
     match op {
         Not => Ok(Value::from_bool(!rt.coerce_boolean(value))),
         Void => Ok(Value::UNDEFINED),

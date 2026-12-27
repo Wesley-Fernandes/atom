@@ -1,0 +1,21 @@
+{
+  "name": "speed",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "bench": "node bench.mjs",
+    "bench:node": "node bench.mjs --only node",
+    "bench:atom": "node bench.mjs --only atom",
+    "bench:bun": "node bench.mjs --only bun",
+    "serve": "npx serve . -l 7777"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

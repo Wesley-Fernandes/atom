@@ -97,3 +97,550 @@ fn opt06_differential_fuzz_deterministic_expressions() {
         );
     }
 }
+
+#[test]
+fn opt05_load_arg_reads_argument_slots() {
+    let mut b = BytecodeBuilder::new("jit_args");
+    let r0 = b.alloc_regs(1);
+    b.emit(Op::LoadArg, &[0]);
+    b.emit(Op::StoreReg, &[u32::from(r0)]);
+    b.emit(Op::LoadArg, &[1]);
+    b.emit(Op::Add, &[u32::from(r0)]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_baseline(&info).unwrap();
+    let mut regs = vec![0i64; compiled.register_count];
+    regs[2] = 20;
+    regs[3] = 22;
+    assert_eq!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::Returned(42)
+    );
+    assert_eq!(regs[0], 0);
+}
+
+#[test]
+fn opt05_overflow_sets_deopt_flag() {
+    let mut b = BytecodeBuilder::new("jit_overflow");
+    let c = b.add_constant(Constant::Number(2_147_483_647.0));
+    let r0 = b.alloc_regs(1);
+    b.emit(Op::LoadConst, &[c]);
+    b.emit(Op::StoreReg, &[u32::from(r0)]);
+    b.emit(Op::Mul, &[u32::from(r0)]);
+    b.emit(Op::Mul, &[u32::from(r0)]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_baseline(&info).unwrap();
+    let mut regs = vec![0i64; compiled.register_count];
+    assert_eq!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::Returned(0)
+    );
+    assert_eq!(regs[0], 1);
+}
+
+#[test]
+fn jit_extended_loop_div_mod_and_ushr() {
+    let mut b = BytecodeBuilder::new("jit_loop");
+    let sum = b.alloc_reg();
+    let i = b.alloc_reg();
+    let c0 = b.add_constant(Constant::Number(0.0));
+    let c1 = b.add_constant(Constant::Number(1.0));
+    let c10 = b.add_constant(Constant::Number(10.0));
+    b.emit(Op::LoadConst, &[c0]);
+    b.emit(Op::StoreReg, &[u32::from(sum)]);
+    b.emit(Op::LoadConst, &[c1]);
+    b.emit(Op::StoreReg, &[u32::from(i)]);
+    let header = b.here();
+    b.emit(Op::LoadConst, &[c10]);
+    b.emit(Op::Le, &[u32::from(i)]);
+    let exit = b.emit_jump(Op::JumpIfFalse);
+    b.emit(Op::LoadReg, &[u32::from(i)]);
+    b.emit(Op::Add, &[u32::from(sum)]);
+    b.emit(Op::StoreReg, &[u32::from(sum)]);
+    b.emit(Op::LoadReg, &[u32::from(i)]);
+    b.emit(Op::Inc, &[]);
+    b.emit(Op::StoreReg, &[u32::from(i)]);
+    b.emit(Op::Jump, &[header as u32]);
+    let after = b.here();
+    b.patch_jump(exit, after);
+    b.emit(Op::LoadReg, &[u32::from(sum)]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_baseline(&info).unwrap();
+    let mut regs = vec![0i64; compiled.register_count];
+    assert_eq!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::Returned(55)
+    );
+    assert_eq!(regs[0], 0);
+
+    let mut b = BytecodeBuilder::new("jit_ops");
+    let r0 = b.alloc_reg();
+    let r1 = b.alloc_reg();
+    let r2 = b.alloc_reg();
+    let c20 = b.add_constant(Constant::Number(20.0));
+    let c4 = b.add_constant(Constant::Number(4.0));
+    let c3 = b.add_constant(Constant::Number(3.0));
+    b.emit(Op::LoadConst, &[c20]);
+    b.emit(Op::StoreReg, &[u32::from(r0)]);
+    b.emit(Op::LoadConst, &[c4]);
+    b.emit(Op::StoreReg, &[u32::from(r1)]);
+    b.emit(Op::LoadConst, &[c3]);
+    b.emit(Op::StoreReg, &[u32::from(r2)]);
+    b.emit(Op::LoadReg, &[u32::from(r1)]);
+    b.emit(Op::Div, &[u32::from(r0)]);
+    b.emit(Op::StoreReg, &[u32::from(r1)]);
+    b.emit(Op::LoadReg, &[u32::from(r2)]);
+    b.emit(Op::Mod, &[u32::from(r0)]);
+    b.emit(Op::StoreReg, &[u32::from(r2)]);
+    b.emit(Op::LoadReg, &[u32::from(r2)]);
+    b.emit(Op::Ushr, &[u32::from(r0)]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+    let compiled = jit.compile_baseline(&info).unwrap();
+    let mut regs = vec![0i64; compiled.register_count];
+    assert_eq!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::Returned(5)
+    );
+}
+
+#[test]
+fn jit_osr_loop_exits_restores_accumulator_and_result() {
+    let mut b = BytecodeBuilder::new("jit_osr_loop");
+    let sum = b.alloc_reg();
+    let i = b.alloc_reg();
+    let c0 = b.add_constant(Constant::Number(0.0));
+    let c1 = b.add_constant(Constant::Number(1.0));
+    let c10 = b.add_constant(Constant::Number(10.0));
+    b.emit(Op::LoadConst, &[c0]);
+    b.emit(Op::StoreReg, &[u32::from(sum)]);
+    b.emit(Op::LoadConst, &[c1]);
+    b.emit(Op::StoreReg, &[u32::from(i)]);
+    let header = b.here();
+    b.emit(Op::LoadConst, &[c10]);
+    b.emit(Op::Le, &[u32::from(i)]);
+    let exit = b.emit_jump(Op::JumpIfFalse);
+    b.emit(Op::LoadReg, &[u32::from(i)]);
+    b.emit(Op::Add, &[u32::from(sum)]);
+    b.emit(Op::StoreReg, &[u32::from(sum)]);
+    b.emit(Op::LoadReg, &[u32::from(i)]);
+    b.emit(Op::Inc, &[]);
+    b.emit(Op::StoreReg, &[u32::from(i)]);
+    b.emit(Op::Jump, &[header as u32]);
+    let after = b.here();
+    b.patch_jump(exit, after);
+    b.emit(Op::LoadReg, &[u32::from(sum)]);
+    let return_pc = b.here();
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_osr(&info, header).unwrap();
+    assert!(compiled.is_osr);
+    let mut regs = vec![0i64; compiled.register_count];
+    regs[1] = 0;
+    regs[2] = 1;
+    assert_eq!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::OsrExit {
+            resume_pc: return_pc as u32,
+            value_kind: crate::ExitValueKind::Int32,
+            deoptimized: false,
+        }
+    );
+    assert_eq!(regs[1], 55);
+    assert_eq!(regs[2], 11);
+    assert_eq!(regs[compiled.acc_slot], 55);
+}
+
+#[test]
+fn jit_osr_deopts_on_inexact_division_and_restores_accumulator() {
+    let mut b = BytecodeBuilder::new("jit_osr_div");
+    let right = b.alloc_reg();
+    let left = b.alloc_reg();
+    let header = b.here();
+    b.emit(Op::LoadReg, &[u32::from(right)]);
+    let div_pc = b.here();
+    b.emit(Op::Div, &[u32::from(left)]);
+    b.emit(Op::Jump, &[header as u32]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_osr(&info, header).unwrap();
+    let mut regs = vec![0i64; compiled.register_count];
+    regs[1] = 2;
+    regs[2] = 7;
+    assert_eq!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::OsrExit {
+            resume_pc: div_pc as u32,
+            value_kind: crate::ExitValueKind::Int32,
+            deoptimized: true,
+        }
+    );
+    assert_eq!(regs[compiled.acc_slot], 2);
+}
+
+#[test]
+fn jit_osr_add_overflow_deopts_and_restores_accumulator() {
+    let mut b = BytecodeBuilder::new("jit_osr_add_overflow");
+    let right = b.alloc_reg();
+    let left = b.alloc_reg();
+    let header = b.here();
+    b.emit(Op::LoadReg, &[u32::from(right)]);
+    let add_pc = b.here();
+    b.emit(Op::Add, &[u32::from(left)]);
+    b.emit(Op::Jump, &[header as u32]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_osr(&info, header).unwrap();
+    let mut regs = vec![0i64; compiled.register_count];
+    regs[1] = i64::from(i32::MAX);
+    regs[2] = 1;
+    assert_eq!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::OsrExit {
+            resume_pc: add_pc as u32,
+            value_kind: crate::ExitValueKind::Int32,
+            deoptimized: true,
+        }
+    );
+    assert_eq!(regs[compiled.acc_slot], i64::from(i32::MAX));
+}
+
+#[test]
+fn jit_osr_ushr_deopts_when_result_exceeds_i32() {
+    let mut b = BytecodeBuilder::new("jit_osr_ushr");
+    let value = b.alloc_reg();
+    let c0 = b.add_constant(Constant::Number(0.0));
+    let header = b.here();
+    b.emit(Op::LoadConst, &[c0]);
+    let ushr_pc = b.here();
+    b.emit(Op::Ushr, &[u32::from(value)]);
+    b.emit(Op::Jump, &[header as u32]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_osr(&info, header).unwrap();
+    let mut regs = vec![0i64; compiled.register_count];
+    regs[1] = -1;
+    assert_eq!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::OsrExit {
+            resume_pc: ushr_pc as u32,
+            value_kind: crate::ExitValueKind::Int32,
+            deoptimized: true,
+        }
+    );
+    assert_eq!(regs[compiled.acc_slot], 0);
+}
+
+#[test]
+fn jit_osr_exits_on_unsupported_opcode_without_deopt() {
+    let mut b = BytecodeBuilder::new("jit_osr_unsupported");
+    let r0 = b.alloc_reg();
+    let name = b.add_constant(Constant::string("x"));
+    let header = b.here();
+    b.emit(Op::LoadReg, &[u32::from(r0)]);
+    let exit_jump = b.emit_jump(Op::JumpIfFalse);
+    b.emit(Op::Jump, &[header as u32]);
+    let unsupported_pc = b.here();
+    b.patch_jump(exit_jump, unsupported_pc);
+    b.emit(Op::LoadName, &[name]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_osr(&info, header).unwrap();
+    let mut regs = vec![0i64; compiled.register_count];
+    regs[1] = 0;
+    assert_eq!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::OsrExit {
+            resume_pc: unsupported_pc as u32,
+            value_kind: crate::ExitValueKind::None,
+            deoptimized: false,
+        }
+    );
+}
+
+#[repr(C)]
+struct MockCtx {
+    outcome: u64,
+    calls: u32,
+    resolves: u32,
+    cache_name: bool,
+}
+
+unsafe extern "C" fn mock_resolve(
+    ctx: *mut std::ffi::c_void,
+    fn_ctx: u64,
+    index: u32,
+    cache_entry: *mut i64,
+) -> i64 {
+    let ctx = unsafe { &mut *(ctx as *mut MockCtx) };
+    ctx.resolves += 1;
+    assert_eq!(index, 0);
+    if ctx.cache_name && !cache_entry.is_null() {
+        unsafe {
+            cache_entry.write(fn_ctx.wrapping_add(1) as i64);
+            cache_entry.add(1).write(0x1234);
+        }
+    }
+    0x1234
+}
+
+unsafe extern "C" fn mock_call(
+    ctx: *mut std::ffi::c_void,
+    request: *mut crate::JitCallRequest,
+) -> u64 {
+    let ctx = unsafe { &mut *(ctx as *mut MockCtx) };
+    ctx.calls += 1;
+    if ctx.outcome != 0 {
+        return ctx.outcome;
+    }
+    let req = unsafe { &mut *request };
+    assert_eq!(req.callee, 0x1234);
+    assert_eq!(req.this, atom_value::Value::UNDEFINED.to_bits());
+    let args = unsafe {
+        std::slice::from_raw_parts(
+            (req.regs as *const u8).add(req.first_arg_disp as usize) as *const i64,
+            req.argc as usize,
+        )
+    };
+    let mut sum = 0i64;
+    for arg in args {
+        sum += *arg;
+    }
+    req.out = sum + 100;
+    crate::JIT_CALL_OK
+}
+
+#[test]
+fn jit_whole_call_uses_runtime_and_passes_int_args() {
+    let mut b = BytecodeBuilder::new("jit_call");
+    let name = b.add_constant(Constant::string("inc"));
+    let r_fn = b.alloc_reg();
+    let r_this = b.alloc_reg();
+    let r_arg = b.alloc_reg();
+    b.emit(Op::LoadArg, &[0]);
+    b.emit(Op::StoreReg, &[u32::from(r_arg)]);
+    b.emit(Op::LoadName, &[name]);
+    b.emit(Op::StoreReg, &[u32::from(r_fn)]);
+    b.emit(Op::LoadUndefined, &[]);
+    b.emit(Op::StoreReg, &[u32::from(r_this)]);
+    b.emit(Op::Call, &[u32::from(r_fn), u32::from(r_this), u32::from(r_arg), 1, 0]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_baseline(&info).unwrap();
+    assert!(compiled.uses_runtime);
+
+    let mut host = MockCtx {
+        outcome: 0,
+        calls: 0,
+        resolves: 0,
+        cache_name: true,
+    };
+    let runtime = crate::JitRuntime {
+        ctx: (&mut host as *mut MockCtx).cast(),
+        resolve_name: mock_resolve,
+        call: mock_call,
+        stack_limit: 0,
+    };
+    let mut regs = vec![0i64; compiled.register_count];
+    regs[compiled.acc_slot - compiled.arg_slots] = 5; // LoadArg 0
+    assert_eq!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::Returned(105)
+    );
+    assert_eq!(host.calls, 1);
+    assert_eq!(regs[0], 0);
+
+    // Sem runtime: não executa.
+    assert!(matches!(
+        jit.execute(&compiled, &mut regs),
+        JitExecOutcome::Unsupported(_)
+    ));
+
+    // Fallback (status 1) e abort (status 2) gravam a flag correspondente.
+    host.outcome = crate::JIT_CALL_FALLBACK;
+    assert_eq!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::Returned(0)
+    );
+    assert_eq!(regs[0], crate::JIT_WHOLE_DEOPT);
+
+    host.outcome = crate::JIT_CALL_ABORT;
+    let _ = jit.execute_with_runtime(&compiled, &mut regs, &runtime);
+    assert_eq!(regs[0], crate::JIT_WHOLE_ABORT);
+}
+
+#[test]
+fn jit_call_runtime_pointer_survives_arithmetic() {
+    let mut b = BytecodeBuilder::new("f12");
+    let name = b.add_constant(Constant::string("g"));
+    let c1 = b.add_constant(Constant::Number(1.0));
+    let r0 = b.alloc_regs(5);
+    let regs_idx = |offset: u32| u32::from(r0) + offset;
+    b.emit(Op::LoadArg, &[0]);
+    b.emit(Op::StoreReg, &[regs_idx(0)]);
+    b.emit(Op::LoadName, &[name]);
+    b.emit(Op::StoreReg, &[regs_idx(1)]);
+    b.emit(Op::LoadUndefined, &[]);
+    b.emit(Op::StoreReg, &[regs_idx(2)]);
+    b.emit(Op::LoadReg, &[regs_idx(0)]);
+    b.emit(Op::StoreReg, &[regs_idx(4)]);
+    b.emit(Op::LoadConst, &[c1]);
+    b.emit(Op::Sub, &[regs_idx(4)]);
+    b.emit(Op::StoreReg, &[regs_idx(3)]);
+    b.emit(Op::Call, &[regs_idx(1), regs_idx(2), regs_idx(3), 1, 0]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_baseline(&info).unwrap();
+    let mut host = MockCtx {
+        outcome: 0,
+        calls: 0,
+        resolves: 0,
+        cache_name: true,
+    };
+    let runtime = crate::JitRuntime {
+        ctx: (&mut host as *mut MockCtx).cast(),
+        resolve_name: mock_resolve,
+        call: mock_call,
+        stack_limit: 0,
+    };
+    let mut regs = vec![0i64; compiled.register_count];
+    regs[compiled.acc_slot - compiled.arg_slots] = 5;
+    // mock_call soma 100
+    assert_eq!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::Returned(104)
+    );
+}
+
+#[test]
+fn jit_load_name_caches_bindings_until_next_execution() {
+    let mut b = BytecodeBuilder::new("jit_load_name_cache");
+    let name = b.add_constant(Constant::string("value"));
+    let seven = b.add_constant(Constant::Number(7.0));
+    let zero = b.add_constant(Constant::Number(0.0));
+    let one = b.add_constant(Constant::Number(1.0));
+    let r_flag = b.alloc_reg();
+    b.emit(Op::LoadConst, &[one]);
+    b.emit(Op::StoreReg, &[u32::from(r_flag)]);
+    let loop_pc = b.here();
+    b.emit(Op::LoadName, &[name]);
+    b.emit(Op::LoadReg, &[u32::from(r_flag)]);
+    let done_jump = b.emit_jump(Op::JumpIfFalse);
+    b.emit(Op::LoadConst, &[zero]);
+    b.emit(Op::StoreReg, &[u32::from(r_flag)]);
+    b.emit(Op::Jump, &[loop_pc as u32]);
+    let done_pc = b.here();
+    b.patch_jump(done_jump, done_pc);
+    b.emit(Op::LoadConst, &[seven]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_baseline(&info).unwrap();
+    let mut host = MockCtx {
+        outcome: 0,
+        calls: 0,
+        resolves: 0,
+        cache_name: true,
+    };
+    let runtime = crate::JitRuntime {
+        ctx: (&mut host as *mut MockCtx).cast(),
+        resolve_name: mock_resolve,
+        call: mock_call,
+        stack_limit: 0,
+    };
+    let mut regs = vec![0i64; compiled.register_count];
+
+    assert_eq!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::Returned(7)
+    );
+    assert_eq!(host.resolves, 1);
+
+    assert_eq!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::Returned(7)
+    );
+    assert_eq!(host.resolves, 2);
+
+    host.cache_name = false;
+    assert_eq!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::Returned(7)
+    );
+    assert_eq!(host.resolves, 4);
+}
+
+#[test]
+fn jit_call_invalidates_load_name_cache() {
+    let mut b = BytecodeBuilder::new("jit_load_name_call_invalidation");
+    let name = b.add_constant(Constant::string("value"));
+    let zero = b.add_constant(Constant::Number(0.0));
+    let one = b.add_constant(Constant::Number(1.0));
+    let seven = b.add_constant(Constant::Number(7.0));
+    let r_flag = b.alloc_reg();
+    let r_fn = b.alloc_reg();
+    let r_this = b.alloc_reg();
+    b.emit(Op::LoadConst, &[one]);
+    b.emit(Op::StoreReg, &[u32::from(r_flag)]);
+    let loop_pc = b.here();
+    b.emit(Op::LoadName, &[name]);
+    b.emit(Op::StoreReg, &[u32::from(r_fn)]);
+    b.emit(Op::LoadUndefined, &[]);
+    b.emit(Op::StoreReg, &[u32::from(r_this)]);
+    b.emit(
+        Op::Call,
+        &[u32::from(r_fn), u32::from(r_this), u32::from(r_fn), 0, 0],
+    );
+    b.emit(Op::LoadReg, &[u32::from(r_flag)]);
+    let done_jump = b.emit_jump(Op::JumpIfFalse);
+    b.emit(Op::LoadConst, &[zero]);
+    b.emit(Op::StoreReg, &[u32::from(r_flag)]);
+    b.emit(Op::Jump, &[loop_pc as u32]);
+    let done_pc = b.here();
+    b.patch_jump(done_jump, done_pc);
+    b.emit(Op::LoadConst, &[seven]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_baseline(&info).unwrap();
+    let mut host = MockCtx {
+        outcome: 0,
+        calls: 0,
+        resolves: 0,
+        cache_name: true,
+    };
+    let runtime = crate::JitRuntime {
+        ctx: (&mut host as *mut MockCtx).cast(),
+        resolve_name: mock_resolve,
+        call: mock_call,
+        stack_limit: 0,
+    };
+    let mut regs = vec![0i64; compiled.register_count];
+
+    assert_eq!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::Returned(7)
+    );
+    assert_eq!(host.resolves, 2);
+    assert_eq!(host.calls, 2);
+}

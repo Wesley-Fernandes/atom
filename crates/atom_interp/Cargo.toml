@@ -9,8 +9,10 @@ publish.workspace = true
 atom_bytecode = { path = "../atom_bytecode" }
 atom_compiler = { path = "../atom_compiler" }
 atom_gc = { path = "../atom_gc" }
+atom_jit = { path = "../atom_jit" }
 atom_objects = { path = "../atom_objects" }
 atom_value = { path = "../atom_value" }
+num-bigint = "0.4.8"
 
 [lints]
 workspace = true

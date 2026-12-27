@@ -27,21 +27,6 @@ pub(crate) fn constant_units_of<'a>(
     }
 }
 
-pub(crate) fn constant_units(
-    interp: &Interpreter,
-    pc: usize,
-    index: u32,
-) -> Result<Vec<u16>, RuntimeError> {
-    let frame = interp.stack.top().ok_or(RuntimeError::MissingFrame)?;
-    match frame.function().constants.get(index as usize) {
-        Some(Constant::String(units)) => Ok(units.clone()),
-        Some(_) => Err(RuntimeError::TypeError(
-            "nome de instrução não é string".to_string(),
-        )),
-        None => Err(RuntimeError::InvalidConstant { pc, index }),
-    }
-}
-
 pub(crate) fn register(interp: &Interpreter, pc: usize, raw: u32) -> Result<Value, RuntimeError> {
     let register = raw as u16;
     interp
@@ -90,14 +75,25 @@ fn units_text(units: &[u16]) -> String {
     String::from_utf16_lossy(units)
 }
 
-enum NameResolution {
+pub(crate) enum NameResolution {
     Binding(CellId, BindingSnapshot),
     Object { object: Value, key: PropertyKey },
     Unbound,
 }
 
-fn resolve_name(interp: &Interpreter, units: &[u16]) -> Result<NameResolution, RuntimeError> {
+pub(crate) fn resolve_name(
+    interp: &Interpreter,
+    units: &[u16],
+) -> Result<NameResolution, RuntimeError> {
     let start = current_env(interp)?;
+    resolve_name_from(interp, start, units)
+}
+
+pub(crate) fn resolve_name_from(
+    interp: &Interpreter,
+    start: CellId,
+    units: &[u16],
+) -> Result<NameResolution, RuntimeError> {
     let rt = &interp.runtime;
     let mut current = Some(start);
     let mut guard = 0;
@@ -386,6 +382,96 @@ pub(crate) fn execute(
             frame.scope_depth = frame.scope_depth.saturating_add(1);
             Ok(())
         }
+        Op::PushScopeSlots => {
+            let parent = current_env(interp)?;
+            let key = args[0] as u16;
+            let count = args[1] as usize;
+            let new_env = env::create_env_slots(
+                &mut interp.runtime,
+                Some(parent),
+                false,
+                None,
+                key,
+                count,
+            )?;
+            let frame = interp.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+            frame.set_env(Some(new_env));
+            frame.scope_depth = frame.scope_depth.saturating_add(1);
+            Ok(())
+        }
+        Op::LoadSlot => {
+            let key = args[0] as u16;
+            let slot = args[1] as u16;
+            let start = current_env(interp)?;
+            let Some(env_cell) = env::find_slot_env(&interp.runtime, start, key) else {
+                return Err(RuntimeError::TypeError(
+                    "slot de ambiente nao encontrado".to_string(),
+                ));
+            };
+            let Some(value) = env::slot_get(&interp.runtime, env_cell, slot) else {
+                return Err(RuntimeError::TypeError(
+                    "slot de ambiente fora da faixa".to_string(),
+                ));
+            };
+            if value.is_empty() {
+                let function = interp.current_function()?;
+                let units = constant_units_of(&function, pc, args[2])?;
+                return Err(RuntimeError::ReferenceError(format!(
+                    "Cannot access '{}' before initialization",
+                    units_text(units)
+                )));
+            }
+            set_acc(interp, value)
+        }
+        Op::StoreSlot => {
+            let key = args[0] as u16;
+            let slot = args[1] as u16;
+            let start = current_env(interp)?;
+            let value = acc(interp)?;
+            let Some(env_cell) = env::find_slot_env(&interp.runtime, start, key) else {
+                return Err(RuntimeError::TypeError(
+                    "slot de ambiente nao encontrado".to_string(),
+                ));
+            };
+            match env::slot_get(&interp.runtime, env_cell, slot) {
+                Some(existing) if !existing.is_empty() => {
+                    if !env::slot_set(&mut interp.runtime, env_cell, slot, value) {
+                        return Err(RuntimeError::TypeError(
+                            "slot de ambiente fora da faixa".to_string(),
+                        ));
+                    }
+                    set_acc(interp, value)
+                }
+                Some(_) => {
+                    let function = interp.current_function()?;
+                    let units = constant_units_of(&function, pc, args[2])?;
+                    Err(RuntimeError::ReferenceError(format!(
+                        "Cannot access '{}' before initialization",
+                        units_text(units)
+                    )))
+                }
+                None => Err(RuntimeError::TypeError(
+                    "slot de ambiente fora da faixa".to_string(),
+                )),
+            }
+        }
+        Op::InitSlot => {
+            let key = args[0] as u16;
+            let slot = args[1] as u16;
+            let start = current_env(interp)?;
+            let value = acc(interp)?;
+            let Some(env_cell) = env::find_slot_env(&interp.runtime, start, key) else {
+                return Err(RuntimeError::TypeError(
+                    "slot de ambiente nao encontrado".to_string(),
+                ));
+            };
+            if !env::slot_set(&mut interp.runtime, env_cell, slot, value) {
+                return Err(RuntimeError::TypeError(
+                    "slot de ambiente fora da faixa".to_string(),
+                ));
+            }
+            set_acc(interp, value)
+        }
         Op::PopScope | Op::PopWith => {
             let frame = interp.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
             let current = frame.env();
@@ -430,16 +516,9 @@ pub(crate) fn execute(
                 let array_value = register(interp, pc, args[2])?;
                 collect_array(interp, array_value)?
             };
-            let function_guard = interp.runtime.roots.pin(function);
-            let this_guard = interp.runtime.roots.pin(this);
-            let values_guards: Vec<_> = values
-                .iter()
-                .map(|value| interp.runtime.roots.pin(*value))
-                .collect();
+            // Os argumentos já estão nos registradores do frame chamador, que
+            // continuam enraizados durante a chamada (A.5: sem pin por arg).
             let result = interp.call_value(function, this, &values, false);
-            drop(values_guards);
-            drop(this_guard);
-            drop(function_guard);
             result
         }
         Op::Construct | Op::ConstructSpread => {
@@ -456,14 +535,7 @@ pub(crate) fn execute(
                 let array_value = register(interp, pc, args[1])?;
                 collect_array(interp, array_value)?
             };
-            let function_guard = interp.runtime.roots.pin(function);
-            let values_guards: Vec<_> = values
-                .iter()
-                .map(|value| interp.runtime.roots.pin(*value))
-                .collect();
             let result = interp.call_value(function, Value::UNDEFINED, &values, true);
-            drop(values_guards);
-            drop(function_guard);
             result
         }
         Op::SuperCall | Op::SuperCallSpread => {

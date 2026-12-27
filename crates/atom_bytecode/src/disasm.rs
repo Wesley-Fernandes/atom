@@ -48,6 +48,10 @@ fn annotation(function: &FunctionInfo, op: Op, index: usize, value: u32) -> Opti
         | Op::DeleteProp
         | Op::GetSuperProp
         | Op::SetSuperProp
+        | Op::LoadRegTdz
+        | Op::LoadSlot
+        | Op::StoreSlot
+        | Op::ThrowTypeError
         | Op::ImportModule => {
             let constant = function.constants.get(value as usize)?;
             Some(constant.to_string())
@@ -156,6 +160,10 @@ fn constant_index(op: Op) -> bool {
             | Op::GetSuperProp
             | Op::SetSuperProp
             | Op::ImportModule
+            | Op::LoadRegTdz
+            | Op::LoadSlot
+            | Op::StoreSlot
+            | Op::ThrowTypeError
     )
 }
 

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
 
@@ -21,6 +21,10 @@ struct RootsInner {
     next_scope_id: u64,
     arrays: Vec<(u64, Weak<RefCell<Vec<Value>>>)>,
     next_array_id: u64,
+    /// Buffers de slots com endereço estável (`SlotArray`): ponteiro, tamanho
+    /// e id de liberação. O GC lê os valores diretamente destes buffers.
+    buffers: Vec<(u64, *const Value, usize)>,
+    next_buffer_id: u64,
 }
 
 impl RootSet {
@@ -34,6 +38,8 @@ impl RootSet {
                 next_scope_id: 1,
                 arrays: Vec::new(),
                 next_array_id: 1,
+                buffers: Vec::new(),
+                next_buffer_id: 1,
             })),
         }
     }
@@ -86,6 +92,22 @@ impl RootSet {
         }
     }
 
+    /// Cria um vetor de slots com endereço estável e acesso sem `RefCell`
+    /// (`SlotArray`), registrado como raiz até ser destruído.
+    pub fn slot_array(&self, len: usize, fill: Value) -> SlotArray {
+        let slots: Box<[Value]> = vec![fill; len].into_boxed_slice();
+        let ptr = slots.as_ptr();
+        let mut inner = self.inner.borrow_mut();
+        let id = inner.next_buffer_id;
+        inner.next_buffer_id += 1;
+        inner.buffers.push((id, ptr, len));
+        SlotArray {
+            roots: self.clone(),
+            slots: UnsafeCell::new(slots),
+            id,
+        }
+    }
+
     /// Número de raízes permanentes ocupadas (para diagnóstico/testes).
     pub fn pinned_count(&self) -> usize {
         self.inner
@@ -113,6 +135,15 @@ impl RootSet {
                 values.extend(slots.borrow().iter().copied());
             }
         }
+        for &(_, ptr, len) in &inner.buffers {
+            // SAFETY: o ponteiro foi criado de um `Box<[Value]>` vivo no
+            // `SlotArray` registrado; a coleta só ocorre enquanto o
+            // interpretador não está mutando o buffer (escritas são pontuais
+            // e não alocam). O buffer é removido em `release_buffer` antes de
+            // ser liberado.
+            let slots = unsafe { std::slice::from_raw_parts(ptr, len) };
+            values.extend_from_slice(slots);
+        }
         values
     }
 
@@ -132,6 +163,11 @@ impl RootSet {
     fn release_array(&self, id: u64) {
         let mut inner = self.inner.borrow_mut();
         inner.arrays.retain(|(array_id, _)| *array_id != id);
+    }
+
+    fn release_buffer(&self, id: u64) {
+        let mut inner = self.inner.borrow_mut();
+        inner.buffers.retain(|(buffer_id, _, _)| *buffer_id != id);
     }
 }
 
@@ -229,6 +265,76 @@ impl Drop for RootArray {
 impl fmt::Debug for RootArray {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RootArray")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+/// Vetor de slots enraizado com acesso direto (sem `Rc<RefCell>` por slot),
+/// usado pelos frames do interpretador (A.4).
+///
+/// O `Box<[Value]>` tem endereço estável; o `RootSet` guarda um ponteiro para
+/// ele e o GC lê os slots durante a coleta. Todas as escritas acontecem em
+/// pontos que não alocam no heap, então nunca há coleta no meio de uma
+/// mutação do buffer.
+pub struct SlotArray {
+    roots: RootSet,
+    slots: UnsafeCell<Box<[Value]>>,
+    id: u64,
+}
+
+impl SlotArray {
+    /// Quantidade de slots do vetor.
+    pub fn len(&self) -> usize {
+        // SAFETY: `slots` só é mutado por `set`/`fill` (não alocam) e o
+        // `SlotArray` é dono exclusivo do box; nunca há `&mut` vivo aqui.
+        let slots = unsafe { &*self.slots.get() };
+        slots.len()
+    }
+
+    /// Retorna `true` se o vetor não tem slots.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Lê o slot no índice dado.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<Value> {
+        // SAFETY: ver `len`; `get` devolve cópia e não aloca.
+        let slots = unsafe { &*self.slots.get() };
+        slots.get(index).copied()
+    }
+
+    /// Escreve o slot no índice dado; retorna `false` se o índice não existe.
+    #[inline]
+    pub fn set(&self, index: usize, value: Value) -> bool {
+        // SAFETY: ver `len`; a escrita é pontual e não aloca no heap.
+        let slots = unsafe { &mut *self.slots.get() };
+        if let Some(slot) = slots.get_mut(index) {
+            *slot = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Preenche todos os slots com o valor dado.
+    pub fn fill(&self, value: Value) {
+        // SAFETY: ver `len`; `fill` não aloca no heap.
+        let slots = unsafe { &mut *self.slots.get() };
+        slots.fill(value);
+    }
+}
+
+impl Drop for SlotArray {
+    fn drop(&mut self) {
+        self.roots.release_buffer(self.id);
+    }
+}
+
+impl fmt::Debug for SlotArray {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotArray")
             .field("len", &self.len())
             .finish()
     }

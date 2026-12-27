@@ -169,6 +169,13 @@ impl BuiltinHost for Interpreter {
     }
 
     fn get_property(&mut self, object: Value, key: &PropertyKey) -> Result<Value, HostError> {
+        if let Some(index) = key.array_index() {
+            let handled = object::builtin_indexed_get(&self.runtime, object, index)
+                .map_err(runtime_error_to_host)?;
+            if let Some(value) = handled {
+                return Ok(value);
+            }
+        }
         let target = object
             .as_cell()
             .and_then(|cell| self.runtime.builtin_backing(cell))
@@ -186,6 +193,13 @@ impl BuiltinHost for Interpreter {
         key: &PropertyKey,
         value: Value,
     ) -> Result<bool, HostError> {
+        if let Some(index) = key.array_index() {
+            let handled = object::builtin_indexed_set(&mut self.runtime, object, index, value)
+                .map_err(runtime_error_to_host)?;
+            if handled {
+                return Ok(true);
+            }
+        }
         let target = object
             .as_cell()
             .and_then(|cell| self.runtime.builtin_backing(cell))

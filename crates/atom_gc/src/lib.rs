@@ -13,4 +13,4 @@ mod tests;
 
 pub use cell::{Cell, CellData, CellKind, Tracer, write_ref};
 pub use heap::{CollectionStats, GcError, Heap};
-pub use roots::{Handle, HandleScope, RootArray, RootGuard, RootSet};
+pub use roots::{Handle, HandleScope, RootArray, RootGuard, RootSet, SlotArray};

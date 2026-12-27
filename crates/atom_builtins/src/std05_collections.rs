@@ -1,22 +1,268 @@
 use std::any::Any;
 
 use atom_gc::Tracer;
-use atom_objects::{BuiltinHost, BuiltinPayload, HeapCell, HostError};
+use atom_objects::{BuiltinHost, BuiltinIterable, BuiltinPayload, HeapCell, HostError};
 use atom_value::{CellId, Value};
 
 use crate::helpers::{same_value_zero, set_ctor_prop, set_fn};
+use crate::std05_iter::{map_entries, map_keys, map_values, set_entries, set_values};
+
+const EMPTY_SLOT: u32 = u32::MAX;
+const INITIAL_BUCKETS: usize = 8;
+
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Hash estável para `SameValueZero`: `-0` e `+0` colidem, todos os NaN idem,
+/// strings usam o conteúdo e objetos/símbolos usam a identidade da célula.
+fn hash_value(host: &dyn BuiltinHost, key: Value) -> u64 {
+    if let Some(i) = key.as_int32() {
+        return mix64((i as i64 as u64) ^ 0x9E37_79B9_7F4A_7C15);
+    }
+    if let Ok(n) = key.as_f64() {
+        let bits = if n == 0.0 {
+            0u64
+        } else if n.is_nan() {
+            f64::INFINITY.to_bits()
+        } else {
+            n.to_bits()
+        };
+        return mix64(bits ^ 0xD1B5_4A32_D192_ED03);
+    }
+    if let Some(cell) = key.as_cell() {
+        let is_string = host
+            .heap()
+            .get(cell)
+            .is_some_and(|c| matches!(c.data(), HeapCell::String(_)));
+        if is_string {
+            let units = atom_objects::string_units(host.heap(), key).unwrap_or_default();
+            let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+            for unit in units {
+                h = (h ^ u64::from(unit)).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            return mix64(h);
+        }
+        return mix64((cell.get() as u64) ^ 0x517C_C1B7_2722_0A95);
+    }
+    mix64(key.to_bits())
+}
+
+/// Tabela hash com ordem de inserção (desenho inspirado no `OrderedHashTable`
+/// do V8): buckets encadeados mais uma lista de entradas em ordem.
+///
+/// Entradas removidas viram buracos (`None`) e são compactadas quando a
+/// proporção de buracos cresce.
+#[derive(Debug)]
+pub struct OrderedHashTable<V> {
+    entries: Vec<Option<(Value, V)>>,
+    hashes: Vec<u64>,
+    chain: Vec<u32>,
+    buckets: Vec<u32>,
+    live: usize,
+}
+
+impl<V: Copy> Default for OrderedHashTable<V> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            hashes: Vec::new(),
+            chain: Vec::new(),
+            buckets: Vec::new(),
+            live: 0,
+        }
+    }
+}
+
+impl<V: Copy> OrderedHashTable<V> {
+    pub fn len(&self) -> usize {
+        self.live
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    fn bucket_of(hash: u64, bucket_count: usize) -> usize {
+        (hash as usize) & (bucket_count - 1)
+    }
+
+    pub fn find_index<E: Fn(&Value, &Value) -> bool>(
+        &self,
+        hash: u64,
+        key: &Value,
+        eq: E,
+    ) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mut idx = self.buckets[Self::bucket_of(hash, self.buckets.len())];
+        while idx != EMPTY_SLOT {
+            let i = idx as usize;
+            if let Some((existing, _)) = &self.entries[i]
+                && self.hashes[i] == hash
+                && eq(existing, key)
+            {
+                return Some(i);
+            }
+            idx = self.chain[i];
+        }
+        None
+    }
+
+    pub fn get<E: Fn(&Value, &Value) -> bool>(&self, hash: u64, key: &Value, eq: E) -> Option<V> {
+        self.find_index(hash, key, eq)
+            .and_then(|i| self.entries[i].map(|(_, value)| value))
+    }
+
+    pub fn contains<E: Fn(&Value, &Value) -> bool>(
+        &self,
+        hash: u64,
+        key: &Value,
+        eq: E,
+    ) -> bool {
+        self.find_index(hash, key, eq).is_some()
+    }
+
+    pub fn set_value_at(&mut self, index: usize, value: V) {
+        if let Some((_, slot)) = &mut self.entries[index] {
+            *slot = value;
+        }
+    }
+
+    /// Insere uma chave ausente (o chamador já verificou com `find_index`).
+    pub fn push_new(&mut self, hash: u64, key: Value, value: V) {
+        if self.buckets.is_empty() {
+            self.buckets = vec![EMPTY_SLOT; INITIAL_BUCKETS];
+        }
+        if self.entries.len() >= self.buckets.len() * 2 {
+            if self.live * 4 < self.entries.len() {
+                let buckets = (self.live * 2).next_power_of_two().max(INITIAL_BUCKETS);
+                self.compact(buckets);
+            } else {
+                let buckets = self.buckets.len() * 2;
+                self.rehash(buckets);
+            }
+        }
+        let i = self.entries.len();
+        let bucket = Self::bucket_of(hash, self.buckets.len());
+        self.entries.push(Some((key, value)));
+        self.hashes.push(hash);
+        self.chain.push(self.buckets[bucket]);
+        self.buckets[bucket] = i as u32;
+        self.live += 1;
+    }
+
+    pub fn remove_at(&mut self, index: usize) -> bool {
+        if self.entries[index].is_none() {
+            return false;
+        }
+        let bucket = Self::bucket_of(self.hashes[index], self.buckets.len());
+        let mut prev = EMPTY_SLOT;
+        let mut cur = self.buckets[bucket];
+        while cur != EMPTY_SLOT {
+            let cur_index = cur as usize;
+            if cur_index == index {
+                if prev == EMPTY_SLOT {
+                    self.buckets[bucket] = self.chain[cur_index];
+                } else {
+                    self.chain[prev as usize] = self.chain[cur_index];
+                }
+                break;
+            }
+            prev = cur;
+            cur = self.chain[cur_index];
+        }
+        self.entries[index] = None;
+        self.live -= 1;
+        if self.entries.len() > 32 && self.live * 2 < self.entries.len() {
+            let buckets = self.buckets.len().max(INITIAL_BUCKETS);
+            self.compact(buckets);
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.hashes.clear();
+        self.chain.clear();
+        self.buckets.clear();
+        self.live = 0;
+    }
+
+    fn rehash(&mut self, buckets: usize) {
+        let count = buckets.next_power_of_two().max(INITIAL_BUCKETS);
+        self.buckets.clear();
+        self.buckets.resize(count, EMPTY_SLOT);
+        for i in 0..self.entries.len() {
+            if self.entries[i].is_some() {
+                let bucket = Self::bucket_of(self.hashes[i], count);
+                self.chain[i] = self.buckets[bucket];
+                self.buckets[bucket] = i as u32;
+            } else {
+                self.chain[i] = EMPTY_SLOT;
+            }
+        }
+    }
+
+    fn compact(&mut self, buckets: usize) {
+        let mut entries = Vec::with_capacity(self.live);
+        let mut hashes = Vec::with_capacity(self.live);
+        for i in 0..self.entries.len() {
+            if let Some(entry) = self.entries[i].take() {
+                entries.push(Some(entry));
+                hashes.push(self.hashes[i]);
+            }
+        }
+        self.entries = entries;
+        self.hashes = hashes;
+        self.chain = vec![EMPTY_SLOT; self.entries.len()];
+        self.rehash(buckets);
+    }
+
+    pub fn for_each<F: FnMut(&Value, &V)>(&self, mut f: F) {
+        for entry in &self.entries {
+            if let Some((key, value)) = entry {
+                f(key, value);
+            }
+        }
+    }
+
+    pub fn entries_vec(&self) -> Vec<(Value, V)> {
+        let mut out = Vec::with_capacity(self.live);
+        self.for_each(|key, value| out.push((*key, *value)));
+        out
+    }
+
+    pub fn keys_vec(&self) -> Vec<Value> {
+        let mut out = Vec::with_capacity(self.live);
+        self.for_each(|key, _| out.push(*key));
+        out
+    }
+
+    pub fn values_vec(&self) -> Vec<V> {
+        let mut out = Vec::with_capacity(self.live);
+        self.for_each(|_, value| out.push(*value));
+        out
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct MapData {
-    pub entries: Vec<(Value, Value)>,
+    pub table: OrderedHashTable<Value>,
 }
 
 impl BuiltinPayload for MapData {
     fn trace(&self, tracer: &mut Tracer) {
-        for &(k, v) in &self.entries {
-            tracer.mark_value(k);
-            tracer.mark_value(v);
-        }
+        self.table.for_each(|key, value| {
+            tracer.mark_value(*key);
+            tracer.mark_value(*value);
+        });
+    }
+    fn iterable_snapshot(&self) -> Option<BuiltinIterable> {
+        Some(BuiltinIterable::Entries(self.table.entries_vec()))
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -28,14 +274,15 @@ impl BuiltinPayload for MapData {
 
 #[derive(Debug, Default)]
 pub struct SetData {
-    pub values: Vec<Value>,
+    pub table: OrderedHashTable<()>,
 }
 
 impl BuiltinPayload for SetData {
     fn trace(&self, tracer: &mut Tracer) {
-        for &v in &self.values {
-            tracer.mark_value(v);
-        }
+        self.table.for_each(|key, _| tracer.mark_value(*key));
+    }
+    fn iterable_snapshot(&self) -> Option<BuiltinIterable> {
+        Some(BuiltinIterable::Values(self.table.keys_vec()))
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -162,6 +409,10 @@ pub fn install_collections(host: &mut dyn BuiltinHost) -> Result<(), HostError> 
     set_fn(host, map_proto, "clear", 0, map_clear)?;
     set_fn(host, map_proto, "forEach", 1, map_for_each)?;
     set_fn(host, map_proto, "size", 0, map_size)?;
+    set_fn(host, map_proto, "keys", 0, map_keys)?;
+    set_fn(host, map_proto, "values", 0, map_values)?;
+    set_fn(host, map_proto, "entries", 0, map_entries)?;
+    set_fn(host, map_proto, "Symbol(Symbol.iterator)", 0, map_entries)?;
     let _ = set_ctor_prop(host, global, "Map", 0, map_ctor, map_proto)?;
 
     let set_proto = host.intrinsics().set_proto;
@@ -171,6 +422,10 @@ pub fn install_collections(host: &mut dyn BuiltinHost) -> Result<(), HostError> 
     set_fn(host, set_proto, "clear", 0, set_clear)?;
     set_fn(host, set_proto, "forEach", 1, set_for_each)?;
     set_fn(host, set_proto, "size", 0, set_size)?;
+    set_fn(host, set_proto, "keys", 0, set_values)?;
+    set_fn(host, set_proto, "values", 0, set_values)?;
+    set_fn(host, set_proto, "entries", 0, set_entries)?;
+    set_fn(host, set_proto, "Symbol(Symbol.iterator)", 0, set_values)?;
     let _ = set_ctor_prop(host, global, "Set", 0, set_ctor, set_proto)?;
 
     let wm_proto = host.intrinsics().weakmap_proto;
@@ -199,7 +454,7 @@ pub fn install_collections(host: &mut dyn BuiltinHost) -> Result<(), HostError> 
     Ok(())
 }
 
-fn payload_ref<T: 'static>(
+pub(crate) fn payload_ref<T: 'static>(
     host: &dyn BuiltinHost,
     val: Value,
     msg: &str,
@@ -254,21 +509,21 @@ fn map_set(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Va
     let k = normalize_map_key(args.first().copied().unwrap_or(Value::UNDEFINED));
     let v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let id = payload_ref::<MapData>(host, this, "Map.prototype.set requires a Map")?;
+    let hash = hash_value(host, k);
     let existing = {
         let cell = host.heap().get(id).expect("alive");
         let HeapCell::Builtin(b) = cell.data() else {
             unreachable!()
         };
         let map = b.as_any().downcast_ref::<MapData>().expect("MapData");
-        map.entries
-            .iter()
-            .position(|&(ek, _)| same_value_zero(host, ek, k))
+        map.table
+            .find_index(hash, &k, |a, b| same_value_zero(host, *a, *b))
     };
     with_payload_mut::<MapData, _>(host, this, "Map", |map| {
         if let Some(idx) = existing {
-            map.entries[idx].1 = v;
+            map.table.set_value_at(idx, v);
         } else {
-            map.entries.push((k, v));
+            map.table.push_new(hash, k, v);
         }
     })?;
     Ok(this)
@@ -282,11 +537,11 @@ fn map_get(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Va
         unreachable!()
     };
     let map = b.as_any().downcast_ref::<MapData>().expect("MapData");
+    let hash = hash_value(host, k);
     Ok(map
-        .entries
-        .iter()
-        .find(|&&(ek, _)| same_value_zero(host, ek, k))
-        .map_or(Value::UNDEFINED, |&(_, v)| v))
+        .table
+        .get(hash, &k, |a, b| same_value_zero(host, *a, *b))
+        .unwrap_or(Value::UNDEFINED))
 }
 
 fn map_has(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Value, HostError> {
@@ -297,40 +552,35 @@ fn map_has(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Va
         unreachable!()
     };
     let map = b.as_any().downcast_ref::<MapData>().expect("MapData");
+    let hash = hash_value(host, k);
     Ok(Value::from_bool(
-        map.entries
-            .iter()
-            .any(|&(ek, _)| same_value_zero(host, ek, k)),
+        map.table
+            .contains(hash, &k, |a, b| same_value_zero(host, *a, *b)),
     ))
 }
 
 fn map_delete(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Value, HostError> {
     let k = args.first().copied().unwrap_or(Value::UNDEFINED);
     let id = payload_ref::<MapData>(host, this, "Map.prototype.delete requires a Map")?;
+    let hash = hash_value(host, k);
     let pos = {
         let cell = host.heap().get(id).expect("alive");
         let HeapCell::Builtin(b) = cell.data() else {
             unreachable!()
         };
         let map = b.as_any().downcast_ref::<MapData>().expect("MapData");
-        map.entries
-            .iter()
-            .position(|&(ek, _)| same_value_zero(host, ek, k))
+        map.table
+            .find_index(hash, &k, |a, b| same_value_zero(host, *a, *b))
     };
     let deleted = with_payload_mut::<MapData, _>(host, this, "Map", |map| {
-        if let Some(i) = pos {
-            map.entries.remove(i);
-            true
-        } else {
-            false
-        }
+        pos.is_some_and(|i| map.table.remove_at(i))
     })?;
     Ok(Value::from_bool(deleted))
 }
 
 fn map_clear(host: &mut dyn BuiltinHost, this: Value, _args: &[Value]) -> Result<Value, HostError> {
     with_payload_mut::<MapData, _>(host, this, "Map.prototype.clear requires a Map", |m| {
-        m.entries.clear()
+        m.table.clear()
     })?;
     Ok(Value::UNDEFINED)
 }
@@ -342,7 +592,7 @@ fn map_size(host: &mut dyn BuiltinHost, this: Value, _args: &[Value]) -> Result<
         unreachable!()
     };
     let map = b.as_any().downcast_ref::<MapData>().expect("MapData");
-    Ok(Value::from_f64(map.entries.len() as f64))
+    Ok(Value::from_f64(map.table.len() as f64))
 }
 
 fn map_for_each(
@@ -366,8 +616,8 @@ fn map_for_each(
         b.as_any()
             .downcast_ref::<MapData>()
             .expect("MapData")
-            .entries
-            .clone()
+            .table
+            .entries_vec()
     };
     for (k, v) in entries {
         host.call(cb, this_arg, &[v, k, this])?;
@@ -383,16 +633,20 @@ fn set_ctor(host: &mut dyn BuiltinHost, _this: Value, _args: &[Value]) -> Result
 fn set_add(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Value, HostError> {
     let val = normalize_map_key(args.first().copied().unwrap_or(Value::UNDEFINED));
     let id = payload_ref::<SetData>(host, this, "Set.prototype.add requires a Set")?;
+    let hash = hash_value(host, val);
     let exists = {
         let cell = host.heap().get(id).expect("alive");
         let HeapCell::Builtin(b) = cell.data() else {
             unreachable!()
         };
         let set = b.as_any().downcast_ref::<SetData>().expect("SetData");
-        set.values.iter().any(|&v| same_value_zero(host, v, val))
+        set.table
+            .contains(hash, &val, |a, b| same_value_zero(host, *a, *b))
     };
     if !exists {
-        with_payload_mut::<SetData, _>(host, this, "Set", |s| s.values.push(val))?;
+        with_payload_mut::<SetData, _>(host, this, "Set", |s| {
+            s.table.push_new(hash, val, ())
+        })?;
     }
     Ok(this)
 }
@@ -405,38 +659,35 @@ fn set_has(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Va
         unreachable!()
     };
     let set = b.as_any().downcast_ref::<SetData>().expect("SetData");
+    let hash = hash_value(host, val);
     Ok(Value::from_bool(
-        set.values.iter().any(|&v| same_value_zero(host, v, val)),
+        set.table
+            .contains(hash, &val, |a, b| same_value_zero(host, *a, *b)),
     ))
 }
 
 fn set_delete(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Value, HostError> {
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
     let id = payload_ref::<SetData>(host, this, "Set.prototype.delete requires a Set")?;
+    let hash = hash_value(host, val);
     let pos = {
         let cell = host.heap().get(id).expect("alive");
         let HeapCell::Builtin(b) = cell.data() else {
             unreachable!()
         };
         let set = b.as_any().downcast_ref::<SetData>().expect("SetData");
-        set.values
-            .iter()
-            .position(|&v| same_value_zero(host, v, val))
+        set.table
+            .find_index(hash, &val, |a, b| same_value_zero(host, *a, *b))
     };
     let deleted = with_payload_mut::<SetData, _>(host, this, "Set", |s| {
-        if let Some(i) = pos {
-            s.values.remove(i);
-            true
-        } else {
-            false
-        }
+        pos.is_some_and(|i| s.table.remove_at(i))
     })?;
     Ok(Value::from_bool(deleted))
 }
 
 fn set_clear(host: &mut dyn BuiltinHost, this: Value, _args: &[Value]) -> Result<Value, HostError> {
     with_payload_mut::<SetData, _>(host, this, "Set.prototype.clear requires a Set", |s| {
-        s.values.clear()
+        s.table.clear()
     })?;
     Ok(Value::UNDEFINED)
 }
@@ -448,7 +699,7 @@ fn set_size(host: &mut dyn BuiltinHost, this: Value, _args: &[Value]) -> Result<
         unreachable!()
     };
     let set = b.as_any().downcast_ref::<SetData>().expect("SetData");
-    Ok(Value::from_f64(set.values.len() as f64))
+    Ok(Value::from_f64(set.table.len() as f64))
 }
 
 fn set_for_each(
@@ -472,8 +723,8 @@ fn set_for_each(
         b.as_any()
             .downcast_ref::<SetData>()
             .expect("SetData")
-            .values
-            .clone()
+            .table
+            .keys_vec()
     };
     for v in values {
         host.call(cb, this_arg, &[v, v, this])?;

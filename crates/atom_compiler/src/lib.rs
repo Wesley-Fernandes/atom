@@ -14,6 +14,7 @@ mod expr_ops;
 mod function;
 mod module;
 mod pattern;
+mod scope_info;
 mod stmt;
 mod stmt_control;
 #[cfg(test)]
@@ -94,6 +95,12 @@ fn compile_program<'b, 'a>(
     compiler.is_module = is_module;
     compiler.builder.is_module = is_module;
     compiler.builder.strict = strict;
+    let analysis = atom_parser::analyze_scopes(program);
+    compiler.scope_ctx = Some(std::rc::Rc::new(scope_info::ScopeContext::new(
+        analysis, source,
+    )));
+    compiler.setup_program_scope(is_module);
+    compiler.emit_local_initializers();
     if is_module {
         compiler.compile_module_prologue()?;
     }
@@ -159,6 +166,10 @@ pub fn compile_function_source(
     let parsed = atom_parser::parse_script(&allocator, &source)
         .map_err(|error| CompileError::new(error.to_string()))?;
     let mut compiler: Compiler<'_, '_> = Compiler::new("anonymous", &source, false);
+    compiler.scope_ctx = Some(std::rc::Rc::new(scope_info::ScopeContext::new(
+        atom_parser::analyze_scopes(&parsed.program),
+        &source,
+    )));
     let function = parsed
         .program
         .body
@@ -187,13 +198,21 @@ pub fn compile_expression(source: &str) -> Result<Rc<FunctionInfo>, CompileError
     if parsed.program.body.len() != 1 {
         return Err(CompileError::new("esperado uma única expressão"));
     }
+    let scope_ctx = std::rc::Rc::new(scope_info::ScopeContext::new(
+        atom_parser::analyze_scopes(&parsed.program),
+        source,
+    ));
     let expression = parsed
         .program
         .body
         .first()
         .and_then(|statement| match statement {
             oxc_ast::ast::Statement::ExpressionStatement(stmt) => {
-                Some(compile_expression_node(source, &stmt.expression))
+                Some(compile_expression_node(
+                    source,
+                    &stmt.expression,
+                    Some(scope_ctx),
+                ))
             }
             _ => None,
         })
@@ -204,8 +223,10 @@ pub fn compile_expression(source: &str) -> Result<Rc<FunctionInfo>, CompileError
 fn compile_expression_node<'b, 'a>(
     source: &'a str,
     expression: &'b Expression<'a>,
+    scope_ctx: Option<std::rc::Rc<scope_info::ScopeContext>>,
 ) -> CResult<Rc<FunctionInfo>> {
     let mut compiler: Compiler<'b, 'a> = Compiler::new("<expr>", source, false);
+    compiler.scope_ctx = scope_ctx;
     compiler.compile_expr(expression)?;
     compiler.emit_at(Op::Return, &[]);
     let exceptions = compiler.seal_exceptions();

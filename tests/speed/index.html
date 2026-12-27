@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ATOM • Benchmark Metrics</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            bg: '#0A0A0A',
+            surface: '#121212',
+            surface2: '#181818',
+            crimson: '#C8102E',
+            amber: '#F59E0B',
+          }
+        }
+      }
+    }
+  </script>
+</head>
+<body class="bg-bg text-zinc-100 min-h-screen antialiased selection:bg-crimson selection:text-white">
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+    <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-zinc-800 pb-6">
+      <div class="space-y-1">
+        <div class="flex items-center gap-3">
+          <div class="p-2 rounded-lg bg-crimson/15 border border-crimson/30 text-crimson">
+            <i data-lucide="cpu" class="w-5 h-5"></i>
+          </div>
+          <h1 class="text-2xl font-bold tracking-tight">Benchmark Dashboard</h1>
+          <span class="text-xs font-medium px-2.5 py-0.5 rounded-full bg-surface2 border border-zinc-800 text-zinc-400">
+            Node vs Atom vs Bun
+          </span>
+        </div>
+        <p id="createdAtText" class="text-sm text-zinc-400 flex items-center gap-1.5 pl-1">
+          <i data-lucide="clock" class="w-3.5 h-3.5"></i>
+          Carregando data...
+        </p>
+      </div>
+
+      <div class="flex items-center gap-3">
+        <select id="baselineSelect" class="bg-surface border border-zinc-800 text-sm rounded-lg px-3 py-2 text-zinc-200 focus:outline-none focus:border-crimson">
+          <option value="node">Base: Node</option>
+          <option value="atom">Base: Atom</option>
+          <option value="bun">Base: Bun</option>
+        </select>
+
+        <button id="reloadBtn" class="inline-flex items-center gap-2 bg-crimson hover:bg-red-700 transition-colors text-white text-sm font-medium px-4 py-2 rounded-lg">
+          <i data-lucide="refresh-cw" class="w-4 h-4"></i>
+          Recarregar
+        </button>
+      </div>
+    </header>
+
+    <section id="statusBox" class="bg-surface border border-zinc-800 rounded-2xl p-5 space-y-4">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div class="flex items-start gap-3">
+          <span id="statusDot" class="mt-1.5 w-2.5 h-2.5 rounded-full bg-zinc-600 shrink-0"></span>
+          <div>
+            <p id="statusTitle" class="text-sm font-semibold text-zinc-100">Nenhuma execução detectada</p>
+            <p id="statusDetail" class="text-xs text-zinc-400 mt-0.5">
+              Rode <code class="text-zinc-200">npm run bench</code> em <code class="text-zinc-200">tests/speed</code> e esta página acompanha em tempo real.
+            </p>
+          </div>
+        </div>
+
+        <div class="text-left sm:text-right">
+          <p id="statusPercent" class="text-sm font-mono text-zinc-200">—</p>
+          <p id="statusElapsed" class="text-xs text-zinc-500">—</p>
+        </div>
+      </div>
+
+      <div class="h-1.5 bg-zinc-900 rounded-full overflow-hidden border border-zinc-800">
+        <div id="statusBar" class="h-full bg-crimson rounded-full transition-all duration-300" style="width: 0%"></div>
+      </div>
+
+      <div id="statusSteps" class="flex flex-wrap gap-2"></div>
+    </section>
+
+    <div id="errorBox" class="hidden rounded-xl border border-red-900/60 bg-red-950/30 p-4 text-sm text-red-200 flex items-start gap-3">
+      <i data-lucide="alert-triangle" class="w-5 h-5 text-red-400 shrink-0 mt-0.5"></i>
+      <div>
+        <p class="font-medium">Não foi possível carregar <code class="text-red-300">./metrics.json</code></p>
+        <p class="text-red-300/80 mt-1">Abra usando um servidor local (ex: Live Server, <code class="text-red-200">npx serve</code> ou <code class="text-red-200">bun --hot</code>), pois navegadores bloqueiam <code class="text-red-200">fetch()</code> via <code class="text-red-200">file://</code>.</p>
+      </div>
+    </div>
+
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      <nav id="tabBar" class="inline-flex items-center gap-1 bg-surface border border-zinc-800 rounded-xl p-1 w-fit">
+        <button data-tab="comparativo" class="tab-btn px-4 py-2 text-sm font-medium rounded-lg transition-colors">Comparativo</button>
+        <button data-tab="tabela" class="tab-btn px-4 py-2 text-sm font-medium rounded-lg transition-colors">Tabela de Métricas</button>
+        <button data-tab="prompt" class="tab-btn px-4 py-2 text-sm font-medium rounded-lg transition-colors">Prompt</button>
+      </nav>
+
+      <div class="relative w-full sm:w-72">
+        <i data-lucide="search" class="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2"></i>
+        <input
+          id="searchInput"
+          type="text"
+          placeholder="Filtrar teste..."
+          class="w-full bg-surface2 border border-zinc-800 rounded-lg pl-9 pr-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-crimson"
+        />
+      </div>
+    </div>
+
+    <div id="panelComparativo">
+    <section id="summaryCards" class="grid grid-cols-1 md:grid-cols-3 gap-4"></section>
+
+    <section class="bg-surface border border-zinc-800 rounded-2xl p-6 space-y-6">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div class="flex items-center gap-2.5">
+          <i data-lucide="bar-chart-3" class="w-5 h-5 text-crimson"></i>
+          <h2 class="text-lg font-semibold">Comparativo por Teste</h2>
+        </div>
+
+        <div class="flex items-center gap-4 text-xs text-zinc-400">
+          <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>Node</span>
+          <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-crimson"></span>Atom</span>
+          <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-amber"></span>Bun</span>
+        </div>
+      </div>
+
+      <div id="chartsContainer" class="space-y-6"></div>
+    </section>
+    </div>
+
+    <div id="panelTabela" class="hidden">
+    <section class="bg-surface border border-zinc-800 rounded-2xl overflow-hidden">
+      <div class="p-6 border-b border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div class="flex items-center gap-2.5">
+          <i data-lucide="table" class="w-5 h-5 text-crimson"></i>
+          <h2 class="text-lg font-semibold">Tabela de Métricas e Diferenças</h2>
+        </div>
+
+        <div class="relative w-full sm:w-72">
+          <i data-lucide="search" class="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2"></i>
+          <input
+            id="searchInput"
+            type="text"
+            placeholder="Filtrar teste..."
+            class="w-full bg-surface2 border border-zinc-800 rounded-lg pl-9 pr-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-crimson"
+          />
+        </div>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr class="bg-surface2/70 text-xs uppercase tracking-wider text-zinc-400 border-b border-zinc-800">
+              <th class="py-3.5 px-6 font-medium">Teste</th>
+              <th class="py-3.5 px-4 font-medium text-right">Node</th>
+              <th class="py-3.5 px-4 font-medium text-right">Atom</th>
+              <th class="py-3.5 px-4 font-medium text-right">Bun</th>
+              <th class="py-3.5 px-4 font-medium text-center">Mais Rápido</th>
+              <th class="py-3.5 px-6 font-medium text-right">Diferença vs Base</th>
+            </tr>
+          </thead>
+          <tbody id="tableBody" class="divide-y divide-zinc-800/80 text-sm"></tbody>
+        </table>
+      </div>
+    </section>
+    </div>
+
+    <section id="panelPrompt" class="hidden">
+      <div class="bg-surface border border-zinc-800 rounded-2xl p-6 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+          <div class="flex items-center gap-2.5">
+            <i data-lucide="message-circle" class="w-5 h-5 text-crimson"></i>
+            <h2 class="text-lg font-semibold">Prompt para IA</h2>
+          </div>
+          <button id="copyPromptBtn" class="inline-flex items-center gap-2 bg-crimson hover:bg-red-700 transition-colors text-white text-sm font-medium px-4 py-2 rounded-lg">
+            <i data-lucide="copy" class="w-4 h-4"></i>
+            Copiar
+          </button>
+        </div>
+        <p class="text-xs text-zinc-400">
+          Resumo pronto para colar em uma IA: explica o que é medido, os tempos por runtime e aponta onde o
+          ATOM está mais lento ou falhou, para ela saber o que melhorar.
+        </p>
+        <textarea id="promptText" readonly spellcheck="false"
+          class="w-full h-[28rem] bg-surface2 border border-zinc-800 rounded-xl p-4 text-xs leading-relaxed font-mono text-zinc-300 focus:outline-none focus:border-crimson resize-y"></textarea>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const json = "./metrics.json";
+    let rawData = null;
+
+    const RUNTIMES = [
+      { key: "node", label: "Node", color: "bg-emerald-500", text: "text-emerald-400", badge: "bg-emerald-500/10 border-emerald-500/30 text-emerald-400" },
+      { key: "atom", label: "Atom", color: "bg-crimson", text: "text-crimson", badge: "bg-crimson/15 border-crimson/30 text-red-400" },
+      { key: "bun", label: "Bun", color: "bg-amber", text: "text-amber", badge: "bg-amber/10 border-amber/30 text-amber" }
+    ];
+
+    function parseMs(value) {
+      if (value === null || value === undefined || value === "") return null;
+      if (typeof value === "number") return Number.isFinite(value) ? value : null;
+      const num = parseFloat(String(value).replace(",", ".").replace(/[^\d.]/g, ""));
+      return Number.isNaN(num) ? null : num;
+    }
+
+    function formatMs(ms) {
+      if (ms === null || ms === undefined) return "—";
+      return `${Number.isInteger(ms) ? ms : ms.toFixed(2)} ms`;
+    }
+
+    // Tempo null significa falha registrada pelo runner, não "0 ms".
+    function itemLabel(item) {
+      if (!item) return "—";
+      const ms = parseMs(item.execution_time);
+      return ms === null ? "falhou" : formatMs(ms);
+    }
+
+    function formatDate(iso) {
+      if (!iso) return "Data não informada";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      return d.toLocaleString("pt-BR", {
+        dateStyle: "short",
+        timeStyle: "medium"
+      });
+    }
+
+    function getTitles(data) {
+      const set = new Set();
+      RUNTIMES.forEach(r => {
+        (data[r.key] || []).forEach(item => set.add(item.title));
+      });
+      return Array.from(set);
+    }
+
+    function findItem(data, runtimeKey, title) {
+      return (data[runtimeKey] || []).find(item => item.title === title) || null;
+    }
+
+    function getDiffLabel(ms, baseMs) {
+      if (baseMs === 0 && ms === 0) return { text: "0%", cls: "text-zinc-500" };
+      if (baseMs === 0) return { text: `+${formatMs(ms)}`, cls: "text-red-400" };
+      const diffPct = ((ms - baseMs) / baseMs) * 100;
+      if (Math.abs(diffPct) < 0.01) return { text: "igual", cls: "text-zinc-400" };
+      if (diffPct < 0) {
+        const factor = ms > 0 ? (baseMs / ms).toFixed(2) : "∞";
+        return { text: `${Math.abs(diffPct).toFixed(1)}% mais rápido (${factor}x)`, cls: "text-emerald-400" };
+      }
+      const factor = (ms / baseMs).toFixed(2);
+      return { text: `${diffPct.toFixed(1)}% mais lento (${factor}x)`, cls: "text-red-400" };
+    }
+
+    function renderSummary(data, titles) {
+      const container = document.getElementById("summaryCards");
+      const totals = RUNTIMES.map(r => {
+        const items = titles.map(t => findItem(data, r.key, t)).filter(Boolean);
+        const measured = items.map(it => parseMs(it.execution_time)).filter(ms => ms !== null);
+        const totalMs = measured.reduce((acc, ms) => acc + ms, 0);
+        return { ...r, totalMs: measured.length ? totalMs : null, count: measured.length, failed: items.length - measured.length };
+      });
+
+      const wins = { node: 0, atom: 0, bun: 0 };
+      titles.forEach(title => {
+        const scores = RUNTIMES.map(r => {
+          const item = findItem(data, r.key, title);
+          return { key: r.key, ms: item ? parseMs(item.execution_time) : Infinity };
+        }).filter(s => Number.isFinite(s.ms));
+        if (!scores.length) return;
+        const min = Math.min(...scores.map(s => s.ms));
+        if (scores.every(s => s.ms === min)) return;
+        scores.filter(s => s.ms === min).forEach(s => { wins[s.key]++; });
+      });
+
+      const validTotals = totals.map(t => t.totalMs).filter(ms => ms !== null);
+      const minTotal = validTotals.length ? Math.min(...validTotals) : null;
+
+      container.innerHTML = totals.map(t => {
+        const isBest = t.totalMs !== null && t.totalMs === minTotal && validTotals.length > 1;
+        return `
+          <div class="bg-surface border ${isBest ? "border-crimson/60" : "border-zinc-800"} rounded-2xl p-5 flex flex-col justify-between gap-4">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2.5">
+                <span class="w-3 h-3 rounded-full ${t.color}"></span>
+                <h3 class="font-semibold text-base">${t.label}</h3>
+              </div>
+              <span class="text-xs px-2.5 py-0.5 rounded-full border ${t.badge}">
+                ${wins[t.key]} vitória${wins[t.key] === 1 ? "" : "s"}
+              </span>
+            </div>
+
+            <div class="flex items-end justify-between">
+              <div>
+                <p class="text-xs text-zinc-400">Tempo total</p>
+                <p class="text-2xl font-bold tracking-tight mt-0.5">${formatMs(t.totalMs)}</p>
+              </div>
+              <p class="text-xs text-zinc-500">${t.count} testes${t.failed ? ` · ${t.failed} falha${t.failed === 1 ? "" : "s"}` : ""}</p>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderCharts(data, titles) {
+      const container = document.getElementById("chartsContainer");
+      const query = document.getElementById("searchInput").value.trim().toLowerCase();
+      const filtered = titles.filter(t => t.toLowerCase().includes(query));
+
+      if (!filtered.length) {
+        container.innerHTML = `<p class="text-sm text-zinc-500">Nenhum teste encontrado para o filtro.</p>`;
+        return;
+      }
+
+      container.innerHTML = filtered.map(title => {
+        const sample = RUNTIMES.map(r => findItem(data, r.key, title)).find(Boolean);
+        const rows = RUNTIMES.map(r => {
+          const item = findItem(data, r.key, title);
+          return { ...r, ms: item ? parseMs(item.execution_time) : null, exists: Boolean(item) };
+        });
+        const maxMs = Math.max(...rows.map(r => r.ms ?? 0), 1);
+
+        return `
+          <div class="p-4 rounded-xl bg-surface2/60 border border-zinc-800/80 space-y-3">
+            <div>
+              <h3 class="font-medium text-zinc-100">${title}</h3>
+              <p class="text-xs text-zinc-400 mt-0.5">${sample?.description || ""}</p>
+            </div>
+
+            <div class="space-y-2.5">
+              ${rows.map(r => {
+                const width = r.ms === null ? 0 : Math.max((r.ms / maxMs) * 100, 2);
+                return `
+                  <div class="grid grid-cols-12 items-center gap-3 text-xs">
+                    <span class="col-span-2 sm:col-span-1 font-medium ${r.text}">${r.label}</span>
+                    <div class="col-span-7 sm:col-span-9 h-3 bg-zinc-900 rounded-full overflow-hidden border border-zinc-800">
+                      <div class="h-full ${r.color} rounded-full transition-all duration-500" style="width: ${width}%"></div>
+                    </div>
+                    <span class="col-span-3 sm:col-span-2 text-right font-mono text-zinc-300">
+                      ${r.exists ? formatMs(r.ms) : "—"}
+                    </span>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderTable(data, titles) {
+      const tbody = document.getElementById("tableBody");
+      const query = document.getElementById("searchInput").value.trim().toLowerCase();
+      const baseKey = document.getElementById("baselineSelect").value;
+      const filtered = titles.filter(t => t.toLowerCase().includes(query));
+
+      tbody.innerHTML = filtered.map(title => {
+        const items = {};
+        RUNTIMES.forEach(r => { items[r.key] = findItem(data, r.key, title); });
+        const desc = Object.values(items).find(Boolean)?.description || "";
+
+        const validTimes = RUNTIMES
+          .filter(r => items[r.key])
+          .map(r => ({ key: r.key, label: r.label, badge: r.badge, ms: parseMs(items[r.key].execution_time) }))
+          .filter(v => v.ms !== null);
+
+        const minMs = validTimes.length ? Math.min(...validTimes.map(v => v.ms)) : null;
+        const winners = validTimes.filter(v => v.ms === minMs);
+        const winnerBadge = !winners.length
+          ? `<span class="text-xs text-zinc-500">—</span>`
+          : winners.length === validTimes.length
+          ? `<span class="text-xs text-zinc-500">Empate</span>`
+          : winners.map(w => `<span class="text-xs px-2 py-0.5 rounded-full border ${w.badge}">${w.label}</span>`).join(" ");
+
+        const baseMs = parseMs(items[baseKey]?.execution_time ?? null);
+        const diffLines = RUNTIMES
+          .filter(r => r.key !== baseKey && items[r.key])
+          .map(r => {
+            const ms = parseMs(items[r.key].execution_time);
+            if (ms === null || baseMs === null) {
+              return `<div class="text-xs"><span class="text-zinc-500">${r.label}:</span> <span class="text-zinc-500">${ms === null ? "falhou" : "sem base"}</span></div>`;
+            }
+            const diff = getDiffLabel(ms, baseMs);
+            return `<div class="text-xs"><span class="text-zinc-500">${r.label}:</span> <span class="${diff.cls}">${diff.text}</span></div>`;
+          }).join("");
+
+        return `
+          <tr class="hover:bg-surface2/50 transition-colors">
+            <td class="py-4 px-6">
+              <div class="font-medium text-zinc-100">${title}</div>
+              <div class="text-xs text-zinc-500 mt-0.5 max-w-md">${desc}</div>
+            </td>
+            ${RUNTIMES.map(r => {
+              const item = items[r.key];
+              return `
+                <td class="py-4 px-4 text-right font-mono text-zinc-200 whitespace-nowrap">
+                  ${itemLabel(item)}
+                </td>
+              `;
+            }).join("")}
+            <td class="py-4 px-4 text-center whitespace-nowrap">${winnerBadge}</td>
+            <td class="py-4 px-6 text-right space-y-1 whitespace-nowrap">${diffLines || `<span class="text-xs text-zinc-500">—</span>`}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function renderAll() {
+      if (!rawData) return;
+      document.getElementById("createdAtText").innerHTML = `
+        <i data-lucide="clock" class="w-3.5 h-3.5"></i>
+        Atualizado em: ${formatDate(rawData.createdAt)}
+      `;
+      const titles = getTitles(rawData);
+      renderSummary(rawData, titles);
+      renderCharts(rawData, titles);
+      renderTable(rawData, titles);
+      renderPrompt(rawData, titles);
+      lucide.createIcons();
+    }
+
+    // ---------------------------------------------------------------
+    // Abas: Comparativo | Tabela de Métricas | Prompt
+    // ---------------------------------------------------------------
+    const TAB_BTN = "tab-btn px-4 py-2 text-sm font-medium rounded-lg transition-colors";
+    const TAB_ACTIVE = "bg-crimson/15 border border-crimson/30 text-crimson";
+    const TAB_IDLE = "text-zinc-400 hover:text-zinc-100 border border-transparent";
+
+    function setActiveTab(tab) {
+      document.querySelectorAll("#tabBar .tab-btn").forEach(btn => {
+        const on = btn.dataset.tab === tab;
+        btn.className = `${TAB_BTN} ${on ? TAB_ACTIVE : TAB_IDLE}`;
+      });
+      document.getElementById("panelComparativo").classList.toggle("hidden", tab !== "comparativo");
+      document.getElementById("panelTabela").classList.toggle("hidden", tab !== "tabela");
+      document.getElementById("panelPrompt").classList.toggle("hidden", tab !== "prompt");
+      lucide.createIcons();
+    }
+
+    document.querySelectorAll("#tabBar .tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => setActiveTab(btn.dataset.tab));
+    });
+
+    // ---------------------------------------------------------------
+    // Prompt: vira um texto que resume o run para a IA melhorar o ATOM.
+    // ---------------------------------------------------------------
+    function renderPrompt(data, titles) {
+      const area = document.getElementById("promptText");
+      if (!area) return;
+      area.value = buildPrompt(data, titles);
+    }
+
+    function buildPrompt(data, titles) {
+      const L = [];
+      const runtimeVersions = Object.entries(data.runtimes || {})
+        .map(([id, v]) => `${id} (${v})`)
+        .join(", ");
+
+      L.push("DIAGNÓSTICO DE PERFORMANCE DO RUNTIME ATOM");
+      L.push("===========================================");
+      L.push(`Execução: ${formatDate(data.createdAt)}`);
+      L.push(`Runtimes comparados: ${runtimeVersions}`);
+      L.push(`Testes: ${titles.length}`);
+      L.push("");
+      L.push("O que é o ATOM: um motor JavaScript/TypeScript próprio escrito em Rust, compatível com Node 26, sem V8 nem JSC. Os benchmarks comparam wall-clock de execução de cada script.");
+      L.push("");
+      L.push("IMPORTANTE: tempo menor = melhor. Falha (exit != 0, sem linha de tempo ou timeout) significa que o runtime não executou o teste.");
+      L.push("");
+
+      titles.forEach((title, index) => {
+        const sample = RUNTIMES.map(r => findItem(data, r.key, title)).find(Boolean);
+        L.push(`${index + 1}. ${title}`);
+        L.push(`   Descrição: ${sample?.description || "—"}`);
+
+        const times = RUNTIMES.map(r => {
+          const item = findItem(data, r.key, title);
+          const ms = item ? parseMs(item.execution_time) : null;
+          return { label: r.label, key: r.key, ms, item };
+        });
+
+        const measured = times.filter(t => t.ms !== null);
+        const best = measured.length ? measured.reduce((a, b) => b.ms < a.ms ? b : a) : null;
+        const atom = times.find(t => t.key === "atom");
+
+        for (const t of times) {
+          const item = t.item;
+          const msTxt = t.ms === null ? "FALHOU" : `${formatMs(t.ms)}${best && t.ms === best.ms ? " ← mais rápido" : ""}`;
+          L.push(`   - ${t.label}: ${msTxt}`);
+          if (item && item.result !== null && item.result !== undefined && t.ms !== null) {
+            L.push(`     resultado: ${item.result}`);
+          }
+          if (item && item.error && t.ms === null) {
+            L.push(`     erro: ${item.error}`);
+          }
+        }
+
+        if (measured.length > 1 && best && atom) {
+          if (atom.ms === null) {
+            L.push(`   Atenção: ATOM FALHOU neste teste.`);
+          } else if (atom.ms === best.ms) {
+            L.push(`   ATOM empatou/ganhou este teste.`);
+          } else {
+            const ratio = best.ms > 0 ? (atom.ms / best.ms).toFixed(2) : "∞";
+            const slower = ((atom.ms - best.ms) / best.ms * 100).toFixed(0);
+            L.push(`   ATOM está ${ratio}x mais lento (${slower}%) que ${best.label}.`);
+          }
+        }
+        L.push("");
+      });
+
+      L.push("Onde o ATOM precisa de atenção (lento ou falhou):");
+      const weak = titles
+        .map(title => {
+          const items = RUNTIMES.map(r => {
+            const item = findItem(data, r.key, title);
+            return { key: r.key, label: r.label, ms: item ? parseMs(item.execution_time) : null, item };
+          });
+          const atom = items.find(t => t.key === "atom");
+          if (!atom.item) return null;
+          if (atom.ms === null) return `- ${title}: FALHOU (${atom.item.error || "sem erro registrado"})`;
+          return null;
+        })
+        .filter(Boolean);
+
+      // Versão simples e robusta: lista atom mais lento que todos os outros juntos por fator >= 1.5
+      const lento = titles.map(title => {
+        const items = RUNTIMES.map(r => {
+          const item = findItem(data, r.key, title);
+          return { label: r.label, ms: item ? parseMs(item.execution_time) : null, has: Boolean(item) };
+        });
+        const atom = items.find(t => t.label === "Atom");
+        const others = items.filter(t => t.label !== "Atom" && t.ms !== null);
+        if (!atom.has || atom.ms === null || !others.length) return null;
+        const bestOther = Math.min(...others.map(o => o.ms));
+        if (bestOther > 0 && atom.ms / bestOther >= 1.5) {
+          return `- ${title}: ${formatMs(atom.ms)} vs melhor dos outros ${formatMs(bestOther)} (${(atom.ms / bestOther).toFixed(2)}x)`;
+        }
+        return null;
+      }).filter(Boolean);
+
+      if (weak.length) L.push(...weak);
+      if (lento.length) L.push(...lento);
+      if (!weak.length && !lento.length) L.push("- Nenhuma falha nem lentidão >= 1.5x detectada no ATOM neste run.");
+
+      L.push("");
+      L.push("Peça à IA: analise o perfil acima, identifique as prováveis causas no interpretador/JIT/GC/builtins do ATOM e proponha otimizações priorizadas (Rust), com justificativa por teste.");
+      return L.join("\n");
+    }
+
+    function copyPrompt() {
+      const area = document.getElementById("promptText");
+      if (!area) return;
+      const text = area.value.trim();
+      if (!text) return;
+      const done = () => {
+        const btn = document.getElementById("copyPromptBtn");
+        if (!btn) return;
+        const original = btn.innerHTML;
+        btn.innerHTML = `<i data-lucide="check" class="w-4 h-4"></i> Copiado!`;
+        lucide.createIcons();
+        setTimeout(() => {
+          btn.innerHTML = original;
+          lucide.createIcons();
+        }, 2000);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+      } else {
+        fallbackCopy(text, done);
+      }
+    }
+
+    function fallbackCopy(text, done) {
+      const area = document.getElementById("promptText");
+      area.focus();
+      area.select();
+      try {
+        document.execCommand("copy");
+        done();
+      } catch {
+        // nada a fazer
+      }
+    }
+
+    document.getElementById("copyPromptBtn").addEventListener("click", copyPrompt);
+
+    // ---------------------------------------------------------------
+    // Status ao vivo: lê o progress.json que o bench.mjs regrava a cada
+    // teste concluído, então a página mostra o run em andamento.
+    // ---------------------------------------------------------------
+    const PROGRESS_JSON = "./progress.json";
+    let progressState = null;
+
+    function formatElapsed(ms) {
+      if (!Number.isFinite(ms) || ms < 0) return "—";
+      const total = Math.floor(ms / 1000);
+      const min = Math.floor(total / 60);
+      const sec = total % 60;
+      return min ? `${min}m ${String(sec).padStart(2, "0")}s` : `${sec}s`;
+    }
+
+    function runtimeLabel(key) {
+      return RUNTIMES.find(r => r.key === key)?.label ?? key;
+    }
+
+    function renderProgress(progress) {
+      const dot = document.getElementById("statusDot");
+      const title = document.getElementById("statusTitle");
+      const detail = document.getElementById("statusDetail");
+      const percent = document.getElementById("statusPercent");
+      const elapsed = document.getElementById("statusElapsed");
+      const bar = document.getElementById("statusBar");
+      const steps = document.getElementById("statusSteps");
+
+      dot.className = "mt-1.5 w-2.5 h-2.5 rounded-full shrink-0";
+
+      if (!progress) {
+        dot.classList.add("bg-zinc-600");
+        title.textContent = "Nenhuma execução detectada";
+        detail.innerHTML = `Rode <code class="text-zinc-200">npm run bench</code> em <code class="text-zinc-200">tests/speed</code> e esta página acompanha em tempo real.`;
+        percent.textContent = "—";
+        elapsed.textContent = "—";
+        bar.style.width = "0%";
+        steps.innerHTML = "";
+        return;
+      }
+
+      const running = Boolean(progress.running);
+      const aborted = Boolean(progress.aborted);
+
+      if (running) {
+        dot.classList.add("bg-amber", "animate-pulse");
+        title.textContent = progress.runtime
+          ? `Rodando ${runtimeLabel(progress.runtime)}${progress.benchmark ? ` · ${progress.benchmark.file}` : ""}`
+          : "Preparando execução...";
+      } else if (aborted) {
+        dot.classList.add("bg-red-500");
+        title.textContent = "Execução interrompida";
+      } else {
+        dot.classList.add("bg-emerald-500");
+        title.textContent = "Execução concluída";
+      }
+
+      const done = progress.completed ?? 0;
+      const total = progress.total ?? 0;
+      const last = progress.lastResult;
+      const detailParts = [];
+      if (progress.benchmark && running) detailParts.push(progress.benchmark.title);
+      if (last) {
+        detailParts.push(
+          `último: ${runtimeLabel(last.runtime)} · ${last.file} ${last.error ? "falhou" : formatMs(last.execution_time)}`
+        );
+      }
+      if (!running) detailParts.push(`finalizado em ${formatDate(progress.finishedAt)}`);
+      detail.textContent = detailParts.join(" — ") || "Aguardando...";
+
+      percent.textContent = `${done}/${total} · ${progress.percent ?? 0}%`;
+      elapsed.textContent = running ? `há ${formatElapsed(progress.elapsedMs)}` : `duração ${formatElapsed(progress.elapsedMs)}`;
+      bar.style.width = `${Math.min(progress.percent ?? 0, 100)}%`;
+      bar.className = `h-full rounded-full transition-all duration-300 ${aborted ? "bg-red-500" : running ? "bg-amber" : "bg-emerald-500"}`;
+
+      const runtimes = progress.runtimes || [];
+      const perRuntime = runtimes.length ? Math.ceil(total / runtimes.length) : 0;
+      steps.innerHTML = runtimes.map((runtime, index) => {
+        const localDone = Math.max(0, Math.min(done - index * perRuntime, perRuntime));
+        const active = running && progress.runtime === runtime.id;
+        const finished = localDone >= perRuntime && perRuntime > 0;
+        const cls = active
+          ? "bg-amber/10 border-amber/40 text-amber"
+          : finished
+          ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
+          : "bg-surface2 border-zinc-800 text-zinc-400";
+        return `<span class="text-xs px-2.5 py-1 rounded-full border ${cls}">${runtimeLabel(runtime.id)} ${localDone}/${perRuntime || "?"}</span>`;
+      }).join("");
+    }
+
+    async function loadProgress() {
+      try {
+        const res = await fetch(`${PROGRESS_JSON}?t=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const next = await res.json();
+        const changed = next.updatedAt !== progressState?.updatedAt;
+        progressState = next;
+        renderProgress(progressState);
+        // metrics.json é regravado a cada teste concluído: recarrega junto.
+        if (changed) loadMetrics();
+      } catch {
+        progressState = null;
+        renderProgress(null);
+      }
+    }
+
+    async function loadMetrics() {
+      const errorBox = document.getElementById("errorBox");
+      try {
+        const res = await fetch(`${json}?t=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        rawData = await res.json();
+        errorBox.classList.add("hidden");
+        renderAll();
+      } catch {
+        errorBox.classList.remove("hidden");
+        lucide.createIcons();
+      }
+    }
+
+    function scheduleProgress() {
+      const delay = progressState?.running ? 1000 : 2500;
+      setTimeout(async () => {
+        await loadProgress();
+        scheduleProgress();
+      }, delay);
+    }
+
+    document.getElementById("reloadBtn").addEventListener("click", () => {
+      loadMetrics();
+      loadProgress();
+    });
+    document.getElementById("baselineSelect").addEventListener("change", renderAll);
+    document.getElementById("searchInput").addEventListener("input", renderAll);
+
+    renderProgress(null);
+    loadProgress();
+    loadMetrics();
+    scheduleProgress();
+    setActiveTab("comparativo");
+    lucide.createIcons();
+  </script>
+</body>
+</html>

@@ -6,6 +6,7 @@ use atom_bytecode::{FunctionInfo, Op};
 use oxc_ast::ast::*;
 
 use crate::context::{CResult, CompileError, Compiler};
+use crate::scope_info::BindingLoc;
 use crate::{FnKind, pattern::DeclKind};
 
 impl<'b, 'a> Compiler<'b, 'a> {
@@ -40,6 +41,22 @@ impl<'b, 'a> Compiler<'b, 'a> {
         inner.builder.is_named_expression = kind == FnKind::Expression && func.id.is_some();
         let param_count = func.params.items.len() + usize::from(func.params.rest.is_some());
         inner.builder.param_count = u16::try_from(param_count).unwrap_or(u16::MAX);
+        inner.scope_ctx = self.scope_ctx.clone();
+        inner.slot_excluded = self.slot_excluded;
+        inner.attach_function_scope(func.span, false);
+        if kind == FnKind::Expression
+            && let Some(id) = &func.id
+            && let Some(ctx) = inner.scope_ctx.clone()
+            && let Some(scope) = inner.unit_scope
+            && let Some(binding) = ctx.binding_in_scope_by_name(scope, id.name.as_str())
+            && ctx.binding(binding).kind == atom_parser::BindingKind::Function
+            && ctx.binding(binding).scope == scope
+        {
+            // Nome de expressão de função nomeada fica no ambiente por nome
+            // (declarado por `push_js_call` no func_env).
+            inner.slot_excluded = Some(binding);
+        }
+        inner.emit_local_initializers();
         let statements: &'b [Statement<'a>] = match body {
             Some(body) => &body.statements,
             None => &[],
@@ -52,6 +69,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         inner.emit_at(Op::LoadUndefined, &[]);
         inner.emit_at(Op::Return, &[]);
         let exceptions = inner.seal_exceptions();
+        inner.apply_unit_flags();
         Ok(Rc::new(inner.builder.finish(exceptions)))
     }
 
@@ -70,6 +88,10 @@ impl<'b, 'a> Compiler<'b, 'a> {
         inner.builder.is_arrow = true;
         let param_count = arrow.params.items.len() + usize::from(arrow.params.rest.is_some());
         inner.builder.param_count = u16::try_from(param_count).unwrap_or(u16::MAX);
+        inner.scope_ctx = self.scope_ctx.clone();
+        inner.slot_excluded = self.slot_excluded;
+        inner.attach_function_scope(arrow.span, true);
+        inner.emit_local_initializers();
         inner.compile_parameters(&arrow.params)?;
         if arrow.expression {
             let expression = match arrow.body.statements.first() {
@@ -91,6 +113,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
             inner.emit_at(Op::Return, &[]);
         }
         let exceptions = inner.seal_exceptions();
+        inner.apply_unit_flags();
         Ok(Rc::new(inner.builder.finish(exceptions)))
     }
 
@@ -103,6 +126,9 @@ impl<'b, 'a> Compiler<'b, 'a> {
             crate::context::collect_binding_names(&rest.argument, &mut names);
         }
         for name in names {
+            if self.binding_in_unit_loc(&name).is_some() {
+                continue;
+            }
             let index = self.name(&name);
             self.emit_at(Op::DeclareVar, &[index]);
         }
@@ -125,8 +151,20 @@ impl<'b, 'a> Compiler<'b, 'a> {
         let mut vars = Vec::new();
         crate::stmt::collect_var_names(statements, &mut vars);
         for name in vars {
-            let index = self.name(&name);
-            self.emit_at(Op::DeclareVar, &[index]);
+            match self.binding_in_unit_loc(&name) {
+                Some(BindingLoc::Reg(_)) => continue,
+                Some(BindingLoc::Slot(slot)) => {
+                    self.emit_at(Op::LoadUndefined, &[]);
+                    self.emit_at(
+                        Op::InitSlot,
+                        &[u32::from(slot.key), u32::from(slot.slot)],
+                    );
+                }
+                None => {
+                    let index = self.name(&name);
+                    self.emit_at(Op::DeclareVar, &[index]);
+                }
+            }
         }
         for statement in statements {
             match statement {
@@ -162,12 +200,20 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 }
                 if let Some(id) = &func.id {
                     let name = id.name.as_str().to_string();
-                    let index = self.name(&name);
-                    self.emit_at(Op::DeclareVar, &[index]);
+                    let loc = self.binding_decl_loc(id.span);
+                    if loc.is_none() {
+                        let index = self.name(&name);
+                        self.emit_at(Op::DeclareVar, &[index]);
+                    }
                     let info = self.compile_function(func, FnKind::Normal)?;
                     let function_index = self.builder.add_function(info);
                     self.emit_at(Op::CreateClosure, &[function_index]);
-                    self.emit_at(Op::InitName, &[index]);
+                    if let Some(loc) = loc {
+                        self.emit_init_binding(loc);
+                    } else {
+                        let index = self.name(&name);
+                        self.emit_at(Op::InitName, &[index]);
+                    }
                 }
             }
         }

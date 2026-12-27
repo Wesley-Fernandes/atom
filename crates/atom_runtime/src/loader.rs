@@ -211,6 +211,52 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Especificadores de módulos nativos do Node aceitos em `import ... from` (C.1).
+const NODE_BUILTINS: &[&str] = &[
+    "assert",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "dns/promises",
+    "events",
+    "fs",
+    "fs/promises",
+    "http",
+    "http2",
+    "https",
+    "net",
+    "os",
+    "path",
+    "process",
+    "querystring",
+    "readline",
+    "sqlite",
+    "stream",
+    "stream/web",
+    "string_decoder",
+    "test",
+    "tls",
+    "tty",
+    "url",
+    "util",
+    "vm",
+    "worker_threads",
+    "zlib",
+];
+
+/// `true` quando o especificador é um builtin do Node (`node:*` ou nome nu).
+pub fn is_node_builtin(specifier: &str) -> bool {
+    match specifier.strip_prefix("node:") {
+        Some(name) => NODE_BUILTINS.contains(&name),
+        None => NODE_BUILTINS.contains(&specifier),
+    }
+}
+
 /// Resolve um especificador de módulo a partir de `base_dir` seguindo RT-04/RT-05/RT-08.
 pub fn resolve_module_path(specifier: &str, base_dir: &Path) -> Result<PathBuf, VmError> {
     let clean = specifier.replace('/', std::path::MAIN_SEPARATOR_STR);
@@ -405,6 +451,18 @@ impl ModuleLoader {
             let trimmed = line.trim();
             if trimmed.starts_with("import ") && trimmed.contains(" from ") {
                 if let Some((lhs, spec)) = parse_import_line(trimmed) {
+                    if is_node_builtin(&spec) {
+                        let require_call = format!("globalThis.require({spec:?})");
+                        if let Some(binding) = lhs.strip_prefix("* as ") {
+                            out.push_str(&format!(
+                                "const {} = {require_call};\n",
+                                binding.trim()
+                            ));
+                        } else {
+                            out.push_str(&format!("const {lhs} = {require_call};\n"));
+                        }
+                        continue;
+                    }
                     let target = resolve_module_path(&spec, base_dir)?;
                     let ns = self.load_file(ctx, &target)?;
                     let key_name = format!("__atom_mod_{}", self.loaded_files.len());

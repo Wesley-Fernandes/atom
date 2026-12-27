@@ -1,6 +1,6 @@
 //! Opcodes de objetos, arrays, propriedades, protótipos e acessores.
 
-use atom_bytecode::Op;
+use atom_bytecode::{Constant, Op};
 use atom_objects::PropertyKey;
 use atom_value::Value;
 
@@ -11,8 +11,7 @@ use crate::object::{
     get_proto, is_object_like, own_keys, set_proto,
 };
 use crate::vm_ops::{
-    acc, collect_array, constant_units, current_strict, get_property_value, register, set_acc,
-    set_property_value,
+    acc, collect_array, current_strict, get_property_value, register, set_acc, set_property_value,
 };
 
 fn key_from_const(
@@ -20,8 +19,14 @@ fn key_from_const(
     pc: usize,
     index: u32,
 ) -> Result<PropertyKey, RuntimeError> {
-    let units = constant_units(interp, pc, index)?;
-    Ok(PropertyKey::from_utf16(&units))
+    let frame = interp.stack.top().ok_or(RuntimeError::MissingFrame)?;
+    match frame.function().constants.get(index as usize) {
+        Some(Constant::String(units)) => Ok(PropertyKey::from_utf16(units)),
+        Some(_) => Err(RuntimeError::TypeError(
+            "chave de propriedade não é string".to_string(),
+        )),
+        None => Err(RuntimeError::InvalidConstant { pc, index }),
+    }
 }
 
 fn to_key(interp: &mut Interpreter, value: Value) -> Result<PropertyKey, RuntimeError> {
@@ -192,6 +197,14 @@ pub(crate) fn execute(
         Op::GetElem => {
             let object_value = register(interp, pc, args[0])?;
             let key_value = register(interp, pc, args[1])?;
+            if let Some(index) = key_value
+                .as_int32()
+                .and_then(|i| u32::try_from(i).ok())
+                && let Some(value) =
+                    object::builtin_indexed_get(&interp.runtime, object_value, index)?
+            {
+                return set_acc(interp, value);
+            }
             let key = to_key(interp, key_value)?;
             let value = get_property_value(interp, object_value, &key)?;
             set_acc(interp, value)
@@ -199,8 +212,15 @@ pub(crate) fn execute(
         Op::SetElem => {
             let object_value = register(interp, pc, args[0])?;
             let key_value = register(interp, pc, args[1])?;
-            let key = to_key(interp, key_value)?;
             let value = acc(interp)?;
+            if let Some(index) = key_value
+                .as_int32()
+                .and_then(|i| u32::try_from(i).ok())
+                && object::builtin_indexed_set(&mut interp.runtime, object_value, index, value)?
+            {
+                return set_acc(interp, value);
+            }
+            let key = to_key(interp, key_value)?;
             let strict = current_strict(interp);
             set_property_value(interp, object_value, &key, value, strict)
         }

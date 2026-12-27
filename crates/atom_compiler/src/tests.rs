@@ -68,9 +68,10 @@ fn compiles_expressions() {
 }
 
 #[test]
-fn rejects_unsupported_syntax_with_error() {
-    let error = compile_script("const x = 1n;").expect_err("bigint");
-    assert!(error.to_string().contains("BigInt"));
+fn compiles_bigint_and_rejects_unsupported_syntax() {
+    let info = compile_script("const x = 1n;").expect("bigint suportado");
+    assert_eq!(verify(&info), Ok(()));
+    assert!(info.disassemble().contains("1n"));
     let error = compile_script("yield 1;").expect_err("yield fora de gerador");
     assert!(error.to_string().contains("yield"));
 }

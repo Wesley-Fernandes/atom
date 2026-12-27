@@ -12,7 +12,7 @@ pub enum ExprNode<'x, 'a> {
     BooleanLiteral(&'x BooleanLiteral),
     NullLiteral,
     NumericLiteral(&'x NumericLiteral<'a>),
-    BigIntLiteral,
+    BigIntLiteral(&'x BigIntLiteral<'a>),
     RegExpLiteral(&'x RegExpLiteral<'a>),
     StringLiteral(&'x StringLiteral<'a>),
     TemplateLiteral(&'x TemplateLiteral<'a>),
@@ -64,10 +64,7 @@ macro_rules! to_node {
                 ExprNode::NullLiteral
             }
             oxc_ast::ast::$Enum::NumericLiteral(x) => ExprNode::NumericLiteral(x),
-            oxc_ast::ast::$Enum::BigIntLiteral(x) => {
-                let _ = x;
-                ExprNode::BigIntLiteral
-            }
+            oxc_ast::ast::$Enum::BigIntLiteral(x) => ExprNode::BigIntLiteral(x),
             oxc_ast::ast::$Enum::RegExpLiteral(x) => ExprNode::RegExpLiteral(x),
             oxc_ast::ast::$Enum::StringLiteral(x) => ExprNode::StringLiteral(x),
             oxc_ast::ast::$Enum::TemplateLiteral(x) => ExprNode::TemplateLiteral(x),
@@ -242,8 +239,10 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 let index = self.builder.units_constant(&units);
                 self.emit_at(Op::LoadConst, &[index]);
             }
-            ExprNode::BigIntLiteral => {
-                return Err(CompileError::new("BigInt literal ainda não suportado"));
+            ExprNode::BigIntLiteral(lit) => {
+                let text = lit.value.as_str();
+                let index = self.builder.bigint_constant(text);
+                self.emit_at(Op::LoadConst, &[index]);
             }
             ExprNode::RegExpLiteral(lit) => {
                 let name_idx = self.name("RegExp");
@@ -271,7 +270,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
             ExprNode::Identifier(id) => {
                 if id.name.as_str() == "undefined" {
                     self.emit_at(Op::LoadUndefined, &[]);
-                } else {
+                } else if !self.emit_load_local_ref(id.span, id.name.as_str()) {
                     let index = self.name(id.name.as_str());
                     self.emit_at(Op::LoadName, &[index]);
                 }

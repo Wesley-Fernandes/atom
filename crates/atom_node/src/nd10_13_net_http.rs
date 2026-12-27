@@ -77,6 +77,50 @@ fn str_arg(host: &mut dyn BuiltinHost, args: &[Value], idx: usize) -> Result<Str
     ))
 }
 
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+/// Formata um instante Unix em IMF-fixdate (RFC 7231), como o `Date` do Node.
+pub(crate) fn http_date_from_secs(secs: u64) -> String {
+    const WD: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MON: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let (year, month, day) = civil_from_days(days);
+    let wd = WD[(days.rem_euclid(7)) as usize];
+    let mon = MON[(month - 1) as usize];
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        wd,
+        day,
+        mon,
+        year,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+fn http_date_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    http_date_from_secs(secs)
+}
+
 /// Requisição HTTP/1.1 validada: `(método, caminho, cabeçalhos, corpo)`.
 pub type ParsedHttpRequest = (String, String, Vec<(String, String)>, String);
 
@@ -522,6 +566,10 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         Ok(Value::UNDEFINED)
     })?;
 
+    ctx.register_global_fn("__atom_http_date", 0, |host, _this, _args| {
+        let date = http_date_now();
+        host.intern_utf8(&date)
+    })?;
     ctx.register_global_fn("__atom_http_parse_strict", 1, |host, _this, args| {
         let raw = str_arg(host, args, 0)?;
         match parse_http_request_strict(&raw) {
@@ -882,7 +930,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 this._keepAlive = keepAlive !== false;
                 this.statusCode = 200;
                 this.statusMessage = undefined;
-                this._headers = { "content-type": "text/plain" };
+                this._headers = {};
                 this._chunks = null;
                 this.headersSent = false;
                 this.finished = false;
@@ -932,9 +980,11 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 }
                 const requestedConn = headers["connection"] ? String(headers["connection"]).toLowerCase() : "";
                 const keepAlive = this._keepAlive && requestedConn !== "close";
+                if (!headers["date"]) headers["date"] = __atom_http_date();
                 if (!headers["connection"]) {
                     headers["connection"] = keepAlive ? "keep-alive" : "close";
                 }
+                if (keepAlive && !headers["keep-alive"]) headers["keep-alive"] = "timeout=5";
                 let raw = "HTTP/1.1 " + this.statusCode + " " + (this.statusMessage || "OK") + "\r\n";
                 for (const k of Object.keys(headers)) raw += k + ": " + headers[k] + "\r\n";
                 raw += "\r\n" + payload;
@@ -974,7 +1024,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                                 if (outcome.status === "incomplete") return;
                                 if (outcome.status === "error") {
                                     this.closed = true;
-                                    try { sock.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"); } catch (e) {}
+                                    try { sock.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\ndate: " + __atom_http_date() + "\r\nconnection: close\r\n\r\n"); } catch (e) {}
                                     return;
                                 }
                                 this.buffer = this.buffer.slice(outcome.consumed);

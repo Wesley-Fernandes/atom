@@ -1,11 +1,16 @@
 //! Estado do compilador: montador, escopos léxicos, alvos de controle,
 //! tabela de exceções e finalizadores pendentes.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 
 use atom_bytecode::{BytecodeBuilder, ExceptionEntry, Op};
+use atom_parser::BindingId;
 use oxc_ast::ast::{BlockStatement, PropertyKey};
 use oxc_span::{GetSpan, Span};
+
+use crate::scope_info::{LocalReg, ScopeContext};
 
 /// Erro de compilação.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +130,16 @@ pub struct Compiler<'b, 'a> {
     pub lower_await: bool,
     pub in_function: bool,
     pub module_exports: Option<u16>,
+    pub scope_ctx: Option<Rc<ScopeContext>>,
+    pub locals: HashMap<BindingId, LocalReg>,
+    pub unit_scope: Option<atom_parser::ScopeId>,
+    pub unit_has_env: bool,
+    pub unit_uses_arguments: bool,
+    /// Ligação do nome de expressão de função nomeada (fica pelo caminho por
+    /// nome; nunca usa slot/registrador).
+    pub slot_excluded: Option<BindingId>,
+    pub unit_env_key: u16,
+    pub unit_env_slots: u16,
     next_try_id: u32,
 }
 
@@ -147,6 +162,14 @@ impl<'b, 'a> Compiler<'b, 'a> {
             lower_await: false,
             in_function: false,
             module_exports: None,
+            scope_ctx: None,
+            locals: HashMap::new(),
+            unit_scope: None,
+            unit_has_env: true,
+            unit_uses_arguments: true,
+            slot_excluded: None,
+            unit_env_key: 0,
+            unit_env_slots: 0,
             next_try_id: 0,
         }
     }
@@ -419,6 +442,34 @@ pub fn binding_names_of_declaration(
             }
         }
         _ => {}
+    }
+}
+
+/// Coleta os identificadores ligados por um padrão, com o span de cada um.
+pub fn collect_binding_idents(
+    pattern: &oxc_ast::ast::BindingPattern<'_>,
+    out: &mut Vec<(String, Span)>,
+) {
+    use oxc_ast::ast::BindingPatternKind::*;
+    match &pattern.kind {
+        BindingIdentifier(id) => out.push((id.name.as_str().to_string(), id.span)),
+        AssignmentPattern(assign) => collect_binding_idents(&assign.left, out),
+        ObjectPattern(object) => {
+            for property in &object.properties {
+                collect_binding_idents(&property.value, out);
+            }
+            if let Some(rest) = &object.rest {
+                collect_binding_idents(&rest.argument, out);
+            }
+        }
+        ArrayPattern(array) => {
+            for element in array.elements.iter().flatten() {
+                collect_binding_idents(element, out);
+            }
+            if let Some(rest) = &array.rest {
+                collect_binding_idents(&rest.argument, out);
+            }
+        }
     }
 }
 

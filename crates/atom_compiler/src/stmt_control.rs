@@ -76,7 +76,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         stmt: &'b ForStatement<'a>,
         label: Option<String>,
     ) -> CResult<()> {
-        let mut pushed_scope = false;
+        let mut pushed_env = false;
         if let Some(init) = &stmt.init {
             match init {
                 ForStatementInit::VariableDeclaration(decl) => {
@@ -84,9 +84,11 @@ impl<'b, 'a> Compiler<'b, 'a> {
                         decl.kind,
                         VariableDeclarationKind::Let | VariableDeclarationKind::Const
                     ) {
-                        self.emit_at(Op::PushScope, &[]);
-                        self.depth += 1;
-                        pushed_scope = true;
+                        if self.span_scope_needs_env(stmt.span) {
+                            self.emit_scope_push_for_span(stmt.span);
+                            self.depth += 1;
+                            pushed_env = true;
+                        }
                         let kind = if decl.kind == VariableDeclarationKind::Let {
                             DeclKind::Let
                         } else {
@@ -135,7 +137,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         for jump in context.break_patches {
             self.patch(jump, end);
         }
-        if pushed_scope {
+        if pushed_env {
             self.emit_at(Op::PopScope, &[]);
             self.depth -= 1;
         }
@@ -147,7 +149,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         stmt: &'b ForInStatement<'a>,
         label: Option<String>,
     ) -> CResult<()> {
-        self.compile_for_iteration(&stmt.left, &stmt.right, &stmt.body, label, true)
+        self.compile_for_iteration(&stmt.left, &stmt.right, &stmt.body, label, true, stmt.span)
     }
 
     pub(crate) fn compile_for_of(
@@ -155,7 +157,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         stmt: &'b ForOfStatement<'a>,
         label: Option<String>,
     ) -> CResult<()> {
-        self.compile_for_iteration(&stmt.left, &stmt.right, &stmt.body, label, false)
+        self.compile_for_iteration(&stmt.left, &stmt.right, &stmt.body, label, false, stmt.span)
     }
 
     fn compile_for_iteration(
@@ -165,16 +167,19 @@ impl<'b, 'a> Compiler<'b, 'a> {
         body: &'b Statement<'a>,
         label: Option<String>,
         is_in: bool,
+        span: oxc_span::Span,
     ) -> CResult<()> {
-        let mut pushed_scope = false;
+        let mut pushed_env = false;
         if let ForStatementLeft::VariableDeclaration(decl) = left {
             if matches!(
                 decl.kind,
                 VariableDeclarationKind::Let | VariableDeclarationKind::Const
             ) {
-                self.emit_at(Op::PushScope, &[]);
-                self.depth += 1;
-                pushed_scope = true;
+                if self.span_scope_needs_env(span) {
+                    self.emit_scope_push_for_span(span);
+                    self.depth += 1;
+                    pushed_env = true;
+                }
                 let kind = if decl.kind == VariableDeclarationKind::Let {
                     DeclKind::Let
                 } else {
@@ -227,7 +232,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         self.emit_at(Op::IteratorClose, &[u32::from(iter)]);
         self.builder.free_reg(value);
         self.builder.free_reg(iter);
-        if pushed_scope {
+        if pushed_env {
             self.emit_at(Op::PopScope, &[]);
             self.depth -= 1;
         }
@@ -245,8 +250,12 @@ impl<'b, 'a> Compiler<'b, 'a> {
             }
             ForStatementLeft::AssignmentTargetIdentifier(id) => {
                 self.emit_at(Op::LoadReg, &[u32::from(value)]);
-                let index = self.name(id.name.as_str());
-                self.emit_at(Op::StoreName, &[index]);
+                if let Some(loc) = self.binding_ref_loc(id.span) {
+                    self.emit_assign_binding(loc, id.name.as_str());
+                } else {
+                    let index = self.name(id.name.as_str());
+                    self.emit_at(Op::StoreName, &[index]);
+                }
             }
             ForStatementLeft::StaticMemberExpression(member) => {
                 let obj = self.eval_to_reg(&member.object)?;
@@ -290,8 +299,11 @@ impl<'b, 'a> Compiler<'b, 'a> {
     ) -> CResult<()> {
         let discriminant = self.eval_to_reg(&stmt.discriminant)?;
         let outer_depth = self.depth;
-        self.emit_at(Op::PushScope, &[]);
-        self.depth += 1;
+        let needs_env = self.span_scope_needs_env(stmt.span);
+        if needs_env {
+            self.emit_scope_push_for_span(stmt.span);
+            self.depth += 1;
+        }
         for case in &stmt.cases {
             self.predeclare_lexical(&case.consequent)?;
             self.hoist_functions(&case.consequent)?;
@@ -331,14 +343,18 @@ impl<'b, 'a> Compiler<'b, 'a> {
         }
         let fallthrough_end = self.here();
         self.patch(dispatch_end, default_jump.unwrap_or(fallthrough_end));
-        self.emit_at(Op::PopScope, &[]);
+        if needs_env {
+            self.emit_at(Op::PopScope, &[]);
+        }
         let end = self.here();
         let context = self.controls.pop().expect("contexto de switch");
         for jump in context.break_patches {
             self.patch(jump, end);
         }
         self.builder.free_reg(discriminant);
-        self.depth -= 1;
+        if needs_env {
+            self.depth -= 1;
+        }
         Ok(())
     }
 
@@ -413,15 +429,23 @@ impl<'b, 'a> Compiler<'b, 'a> {
     }
 
     fn compile_catch(&mut self, handler: &'b CatchClause<'a>) -> CResult<()> {
-        self.emit_at(Op::PushScope, &[]);
-        self.depth += 1;
+        let needs_env = match &handler.param {
+            Some(param) => self.catch_param_needs_env(Some(&param.pattern)),
+            None => false,
+        };
+        if needs_env {
+            self.emit_scope_push_for_span(handler.span);
+            self.depth += 1;
+        }
         if let Some(param) = &handler.param {
             self.declare_pattern(&param.pattern, DeclKind::Let)?;
             self.bind_pattern(&param.pattern)?;
         }
         self.compile_block(&handler.body)?;
-        self.emit_at(Op::PopScope, &[]);
-        self.depth -= 1;
+        if needs_env {
+            self.emit_at(Op::PopScope, &[]);
+            self.depth -= 1;
+        }
         Ok(())
     }
 }

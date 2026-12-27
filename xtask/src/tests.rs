@@ -56,9 +56,9 @@ fn sample_workspace() -> Workspace {
             ],
         ),
         ("atom_runtime", &["atom_vm"]),
-        ("atom_node", &["atom_vm", "atom_runtime"]),
+        ("atom_node", &["atom_vm", "atom_runtime", "atom_objects"]),
         ("atom_napi", &["atom_vm"]),
-        ("atom_cli", &["atom_runtime", "atom_vm"]),
+        ("atom_cli", &["atom_node", "atom_runtime", "atom_vm"]),
         ("xtask", &[]),
     ])
 }
@@ -199,11 +199,14 @@ fn parse_git_status_handles_renames_and_quotes() {
 }
 
 #[test]
-fn plan_changed_node_does_not_select_engine_crates() {
+fn plan_changed_node_selects_node_and_cli() {
     let ws = sample_workspace();
     let map = sample_map();
     let plan = plan_changed(&ws, &map, &changed(&["crates/atom_node/src/lib.rs"]));
-    assert_eq!(plan.crates, vec!["atom_node".to_string()]);
+    assert_eq!(
+        plan.crates,
+        vec!["atom_cli".to_string(), "atom_node".to_string()]
+    );
     assert_eq!(
         plan.t262_filters,
         vec!["language/module-code/parse-err".to_string()]
@@ -214,11 +217,14 @@ fn plan_changed_node_does_not_select_engine_crates() {
 }
 
 #[test]
-fn plan_changed_node_js_selects_only_node() {
+fn plan_changed_node_js_selects_node_and_cli() {
     let ws = sample_workspace();
     let map = sample_map();
     let plan = plan_changed(&ws, &map, &changed(&["js/node/internal/fs.mjs"]));
-    assert_eq!(plan.crates, vec!["atom_node".to_string()]);
+    assert_eq!(
+        plan.crates,
+        vec!["atom_cli".to_string(), "atom_node".to_string()]
+    );
 }
 
 #[test]
@@ -270,16 +276,22 @@ fn real_workspace_graph_matches_expected_closure() {
         ]
     );
     let node_only = ws.reverse_closure(&["atom_node".to_string()]);
-    assert_eq!(node_only, vec!["atom_node".to_string()]);
+    assert_eq!(
+        node_only,
+        vec!["atom_cli".to_string(), "atom_node".to_string()]
+    );
 }
 
 #[test]
-fn real_map_keeps_node_isolated_and_gc_broad() {
+fn real_map_keeps_node_and_cli_and_gc_broad() {
     let root = workspace::find_root();
     let ws = workspace::load_workspace(&root);
     let map = workspace::load_test_map(&root);
     let node = plan_changed(&ws, &map, &changed(&["crates/atom_node/src/lib.rs"]));
-    assert_eq!(node.crates, vec!["atom_node".to_string()]);
+    assert_eq!(
+        node.crates,
+        vec!["atom_cli".to_string(), "atom_node".to_string()]
+    );
     assert!(!node.t262_filters.iter().any(|f| f == "built-ins/WeakRef"));
 
     let gc = plan_changed(&ws, &map, &changed(&["crates/atom_gc/src/lib.rs"]));

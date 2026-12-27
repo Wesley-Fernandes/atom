@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use atom_bytecode::FunctionInfo;
-use atom_gc::{RootArray, RootSet};
+use atom_gc::{RootSet, SlotArray};
 use atom_value::{CellId, Value};
 
 use crate::RuntimeError;
@@ -55,8 +55,9 @@ pub struct Frame {
     function: Rc<FunctionInfo>,
     kind: FrameKind,
     pc: usize,
-    slots: RootArray,
-    internal: RootArray,
+    /// Slots internos `0..INTERNAL_SLOTS`, acumulador em `INTERNAL_SLOTS` e
+    /// registradores a partir de `INTERNAL_SLOTS + 1` (um único buffer raiz).
+    slots: SlotArray,
     caller: Option<FrameIndex>,
     pub(crate) scope_depth: u16,
     pub(crate) fault_pc: usize,
@@ -66,6 +67,10 @@ pub struct Frame {
     pub(crate) pending_setter: bool,
     pub(crate) module_spec: Option<String>,
     pub(crate) module_placeholder: Value,
+    /// Quantidade de argumentos copiados para o buffer do frame.
+    pub(crate) arg_count: u16,
+    /// O JIT só pode ser tentado na primeira entrada do frame, em `pc == 0`.
+    pub(crate) entry_pending: bool,
 }
 
 /// Estado inicial de um frame de chamada.
@@ -106,36 +111,66 @@ impl Frame {
     }
 
     /// Valor atual do acumulador lógico.
+    #[inline]
     pub fn accumulator(&self) -> Value {
-        self.slots.get(ACCUMULATOR_SLOT).unwrap_or(Value::UNDEFINED)
+        self.slots
+            .get(INTERNAL_SLOTS + ACCUMULATOR_SLOT)
+            .unwrap_or(Value::UNDEFINED)
     }
 
     /// Escreve o acumulador lógico.
+    #[inline]
     pub fn set_accumulator(&self, value: Value) {
-        self.slots.set(ACCUMULATOR_SLOT, value);
+        self.slots.set(INTERNAL_SLOTS + ACCUMULATOR_SLOT, value);
     }
 
     /// Lê o registrador `index` (base zero, separado do acumulador).
+    #[inline]
     pub fn register(&self, index: u16) -> Option<Value> {
-        self.slots.get(usize::from(index) + 1)
+        self.slots.get(INTERNAL_SLOTS + 1 + usize::from(index))
     }
 
     /// Escreve o registrador `index`; retorna `false` fora da faixa.
+    #[inline]
     pub fn set_register(&self, index: u16, value: Value) -> bool {
-        self.slots.set(usize::from(index) + 1, value)
+        self.slots
+            .set(INTERNAL_SLOTS + 1 + usize::from(index), value)
     }
 
     /// Quantidade total de slots (acumulador + registradores).
     pub fn slot_count(&self) -> usize {
-        self.slots.len()
+        1 + usize::from(self.function.reg_count)
     }
 
+    /// Lê o argumento `index` passado na chamada (fora da faixa = `undefined`).
+    #[inline]
+    pub(crate) fn arg(&self, index: u32) -> Value {
+        let index = index as usize;
+        if index >= usize::from(self.arg_count) {
+            return Value::UNDEFINED;
+        }
+        let base = INTERNAL_SLOTS + 1 + usize::from(self.function.reg_count);
+        self.slots.get(base + index).unwrap_or(Value::UNDEFINED)
+    }
+
+    /// Copia os argumentos a partir de `start` (usado por `RestArgs`).
+    pub(crate) fn args_from(&self, start: u32) -> Vec<Value> {
+        let mut values = Vec::new();
+        let base = INTERNAL_SLOTS + 1 + usize::from(self.function.reg_count);
+        for index in (start as usize)..usize::from(self.arg_count) {
+            values.push(self.slots.get(base + index).unwrap_or(Value::UNDEFINED));
+        }
+        values
+    }
+
+    #[inline]
     pub(crate) fn internal(&self, slot: usize) -> Value {
-        self.internal.get(slot).unwrap_or(Value::UNDEFINED)
+        self.slots.get(slot).unwrap_or(Value::UNDEFINED)
     }
 
+    #[inline]
     pub(crate) fn set_internal(&self, slot: usize, value: Value) {
-        self.internal.set(slot, value);
+        let _ = self.slots.set(slot, value);
     }
 
     pub(crate) fn env(&self) -> Option<CellId> {
@@ -166,6 +201,7 @@ impl Frame {
         self.internal(INTERNAL_NEW_TARGET)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn arguments(&self) -> Value {
         self.internal(INTERNAL_ARGUMENTS)
     }
@@ -262,15 +298,15 @@ impl VmStack {
         if self.used_slots.saturating_add(slot_count) > self.slot_limit {
             return Err(RuntimeError::StackOverflow);
         }
-        let internal = self.roots.rooted_array(INTERNAL_SLOTS, Value::UNDEFINED);
-        let slots = self.roots.rooted_array(slot_count, Value::UNDEFINED);
+        let slots = self
+            .roots
+            .slot_array(INTERNAL_SLOTS + slot_count, Value::UNDEFINED);
         let index = self.frames.len();
         self.frames.push(Frame {
             function,
             kind: FrameKind::Interpreter,
             pc: 0,
             slots,
-            internal,
             caller,
             scope_depth: 0,
             fault_pc: 0,
@@ -280,30 +316,64 @@ impl VmStack {
             pending_setter: false,
             module_spec: None,
             module_placeholder: Value::UNDEFINED,
+            arg_count: 0,
+            entry_pending: true,
         });
         self.used_slots += slot_count;
         Ok(index)
     }
 
-    /// Empilha um frame de chamada com estado inicial (`env`, `this`, etc.).
+    /// Empilha um frame de chamada com estado inicial (`env`, `this`, etc.) e
+    /// os argumentos crus nos slots do frame.
     pub(crate) fn push_call(
         &mut self,
         function: Rc<FunctionInfo>,
         caller: Option<FrameIndex>,
         state: FrameState,
         nested_root: bool,
+        args: &[Value],
     ) -> Result<FrameIndex, RuntimeError> {
-        let index = self.push(function, caller)?;
+        if self.frames.len() >= self.limit {
+            return Err(RuntimeError::StackOverflow);
+        }
+        let slot_count = 1 + usize::from(function.reg_count);
+        if self.used_slots.saturating_add(slot_count) > self.slot_limit {
+            return Err(RuntimeError::StackOverflow);
+        }
+        let arg_count = u16::try_from(args.len()).unwrap_or(u16::MAX);
+        let buffer_len = INTERNAL_SLOTS + slot_count + usize::from(arg_count);
+        let slots = self.roots.slot_array(buffer_len, Value::UNDEFINED);
+        if !args.is_empty() {
+            let base = INTERNAL_SLOTS + slot_count;
+            for (offset, value) in args.iter().take(usize::from(arg_count)).enumerate() {
+                slots.set(base + offset, *value);
+            }
+        }
+        let index = self.frames.len();
+        self.frames.push(Frame {
+            function,
+            kind: FrameKind::Interpreter,
+            pc: 0,
+            slots,
+            caller,
+            scope_depth: 0,
+            fault_pc: 0,
+            is_construct: state.is_construct,
+            nested_root,
+            pending_super: false,
+            pending_setter: false,
+            module_spec: None,
+            module_placeholder: Value::UNDEFINED,
+            arg_count,
+            entry_pending: true,
+        });
+        self.used_slots += slot_count;
         let frame = self.top().expect("frame recém-empilhado");
         frame.set_env(state.env.as_cell());
         frame.set_internal(INTERNAL_CALLEE, state.callee);
         frame.set_internal(INTERNAL_THIS, state.this);
         frame.set_internal(INTERNAL_NEW_TARGET, state.new_target);
         frame.set_internal(INTERNAL_ARGUMENTS, state.arguments);
-        if let Some(top) = self.top_mut() {
-            top.is_construct = state.is_construct;
-            top.nested_root = nested_root;
-        }
         Ok(index)
     }
 
