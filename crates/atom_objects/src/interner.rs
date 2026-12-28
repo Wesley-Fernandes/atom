@@ -32,10 +32,10 @@ impl StringInterner {
 
     /// Interna uma sequência de unidades UTF-16 e retorna o `Value` canônico.
     pub fn intern_units(&mut self, heap: &mut JsHeap, units: &[u16]) -> Result<Value, GcError> {
-        let key = units.to_vec();
-        if let Some(entry) = self.entries.get(&key) {
+        if let Some(entry) = self.entries.get(units) {
             return Ok(entry.value);
         }
+        let key = units.to_vec();
         let value = alloc_string(heap, &key)?;
         let guard = self.roots.pin(value);
         self.entries.insert(

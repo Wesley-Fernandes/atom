@@ -498,21 +498,31 @@ pub(crate) fn execute(
         Op::Call | Op::CallSpread => {
             let function = register(interp, pc, args[0])?;
             let this = register(interp, pc, args[1])?;
-            let values = if op == Op::Call {
+            let result = if op == Op::Call {
                 let first = args[2] as u16;
                 let argc = args[3] as u16;
-                let mut values = Vec::with_capacity(argc as usize);
-                for index in 0..argc {
-                    values.push(register(interp, pc, u32::from(first + index))?);
+                // Até 8 argumentos ficam num buffer da pilha nativa (sem alocar).
+                if argc <= 8 {
+                    let mut buffer = [Value::UNDEFINED; 8];
+                    for index in 0..argc {
+                        buffer[usize::from(index)] =
+                            register(interp, pc, u32::from(first + index))?;
+                    }
+                    interp.call_value(function, this, &buffer[..usize::from(argc)], false)
+                } else {
+                    let mut values = Vec::with_capacity(argc as usize);
+                    for index in 0..argc {
+                        values.push(register(interp, pc, u32::from(first + index))?);
+                    }
+                    interp.call_value(function, this, &values, false)
                 }
-                values
             } else {
                 let array_value = register(interp, pc, args[2])?;
-                collect_array(interp, array_value)?
+                let values = collect_array(interp, array_value)?;
+                interp.call_value(function, this, &values, false)
             };
             // Os argumentos já estão nos registradores do frame chamador, que
             // continuam enraizados durante a chamada (A.5: sem pin por arg).
-            let result = interp.call_value(function, this, &values, false);
             result
         }
         Op::Construct | Op::ConstructSpread => {

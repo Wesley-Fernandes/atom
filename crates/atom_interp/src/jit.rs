@@ -64,6 +64,7 @@ struct OsrEntry {
 
 enum OsrAction {
     None,
+    Quiet,
     Compile,
     Run(Rc<CompiledJitFunction>),
 }
@@ -73,6 +74,11 @@ pub(crate) struct JitCache {
     compiler: JitCompiler,
     entries: HashMap<usize, JitEntry>,
     osr: HashMap<(usize, u32), OsrEntry>,
+    /// Último alvo de OSR desabilitado: evita consultar o `HashMap` a cada
+    /// salto de retorno de um laço que não pode ser promovido.
+    osr_quiet: Option<(usize, u32)>,
+    /// Último resultado de `compiled_for` (cache monomórfico por função).
+    last_compiled: Option<(usize, Rc<FunctionInfo>, Option<Rc<CompiledJitFunction>>)>,
     last_call: Option<DirectTarget>,
     fn_ctxs: Vec<(Rc<FunctionInfo>, Option<CellId>)>,
     fn_ctx_map: HashMap<(usize, Option<CellId>), u64>,
@@ -90,6 +96,8 @@ impl JitCache {
             compiler: JitCompiler::new(),
             entries: HashMap::new(),
             osr: HashMap::new(),
+            osr_quiet: None,
+            last_compiled: None,
             last_call: None,
             fn_ctxs: Vec::new(),
             fn_ctx_map: HashMap::new(),
@@ -122,28 +130,37 @@ impl JitCache {
 
     fn compiled_for(&mut self, function: &Rc<FunctionInfo>) -> Option<Rc<CompiledJitFunction>> {
         let key = Rc::as_ptr(function) as usize;
-        if let Some(entry) = self.entries.get(&key)
+        if let Some((cached_key, cached_function, compiled)) = &self.last_compiled
+            && *cached_key == key
+            && Rc::ptr_eq(cached_function, function)
+        {
+            return compiled.clone();
+        }
+        let compiled = if let Some(entry) = self.entries.get(&key)
             && Rc::ptr_eq(&entry.function, function)
         {
-            return entry.compiled.clone();
-        }
-        let compiled = match self.compiler.compile_baseline(function) {
-            Ok(code) => {
-                self.stats.compiled += 1;
-                Some(Rc::new(code))
-            }
-            Err(_) => {
-                self.stats.fallbacks += 1;
-                None
-            }
+            entry.compiled.clone()
+        } else {
+            let compiled = match self.compiler.compile_baseline(function) {
+                Ok(code) => {
+                    self.stats.compiled += 1;
+                    Some(Rc::new(code))
+                }
+                Err(_) => {
+                    self.stats.fallbacks += 1;
+                    None
+                }
+            };
+            self.entries.insert(
+                key,
+                JitEntry {
+                    function: function.clone(),
+                    compiled: compiled.clone(),
+                },
+            );
+            compiled
         };
-        self.entries.insert(
-            key,
-            JitEntry {
-                function: function.clone(),
-                compiled: compiled.clone(),
-            },
-        );
+        self.last_compiled = Some((key, function.clone(), compiled.clone()));
         compiled
     }
 }
@@ -454,7 +471,16 @@ impl Interpreter {
             return Ok(None);
         };
         let arg_count = compiled.arg_slots;
-        let mut regs = vec![0i64; compiled.register_count];
+        let register_count = compiled.register_count;
+        // Registradores em buffer da pilha nativa para funções pequenas.
+        let mut small = [0i64; 32];
+        let mut large;
+        let regs: &mut [i64] = if register_count <= small.len() {
+            &mut small[..register_count]
+        } else {
+            large = vec![0i64; register_count];
+            large.as_mut_slice()
+        };
         for index in 0..arg_count {
             let value = self.load_argument(index as u32)?;
             if !value.is_int32() {
@@ -475,7 +501,7 @@ impl Interpreter {
                     error: None,
                 };
                 let outcome = JitHostRuntime::with(&mut host as &mut dyn JitHost, |table| {
-                    compiler.execute_with_runtime_ctx(&compiled, &mut regs, table, 0)
+                    compiler.execute_with_runtime_ctx(&compiled, &mut *regs, table, 0)
                 });
                 (outcome, host.error.take())
             };
@@ -487,7 +513,7 @@ impl Interpreter {
             }
             outcome
         } else {
-            self.jit.compiler.execute(&compiled, &mut regs)
+            self.jit.compiler.execute(&compiled, &mut *regs)
         };
         match outcome {
             JitExecOutcome::Returned(ret) if regs[0] == 0 => {
@@ -514,11 +540,15 @@ impl Interpreter {
         if frame.kind() != FrameKind::Interpreter || frame.pc() != target as usize {
             return Ok(());
         }
+        let ptr = Rc::as_ptr(frame.function()) as usize;
+        if self.jit.osr_quiet == Some((ptr, target)) {
+            return Ok(());
+        }
         let function = frame.function().clone();
-        let key = (Rc::as_ptr(&function) as usize, target);
+        let key = (ptr, target);
         let action = match self.jit.osr.get_mut(&key) {
             Some(entry) if Rc::ptr_eq(&entry.function, &function) => match entry.state {
-                OsrState::Disabled => OsrAction::None,
+                OsrState::Disabled => OsrAction::Quiet,
                 OsrState::Compiled(ref compiled) => OsrAction::Run(compiled.clone()),
                 OsrState::Warming => {
                     entry.hits = entry.hits.saturating_add(1);
@@ -543,6 +573,10 @@ impl Interpreter {
         };
         match action {
             OsrAction::None => Ok(()),
+            OsrAction::Quiet => {
+                self.jit.osr_quiet = Some(key);
+                Ok(())
+            }
             OsrAction::Compile => match self.jit.compiler.compile_osr(&function, target as usize) {
                 Ok(code) => {
                     let compiled = Rc::new(code);
@@ -578,6 +612,7 @@ impl Interpreter {
         if let Some(entry) = self.jit.osr.get_mut(&key) {
             entry.state = OsrState::Disabled;
         }
+        self.jit.osr_quiet = Some(key);
     }
 
     fn run_osr(

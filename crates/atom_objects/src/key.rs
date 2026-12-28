@@ -1,19 +1,22 @@
+use std::rc::Rc;
+
 /// Chave de propriedade de objeto ou array, em unidades UTF-16.
 ///
 /// A chave permanece em UTF-16 para preservar surrogates isolados e evitar
-/// conversão para `String` do Rust dentro do motor (ADR 0001).
+/// conversão para `String` do Rust dentro do motor (ADR 0001). O conteúdo fica
+/// atrás de `Rc<[u16]>` para que clonar uma chave seja barato (sem alocar).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PropertyKey(Vec<u16>);
+pub struct PropertyKey(Rc<[u16]>);
 
 impl PropertyKey {
     /// Cria uma chave a partir de unidades UTF-16.
     pub fn from_utf16(units: &[u16]) -> Self {
-        Self(units.to_vec())
+        Self(Rc::from(units))
     }
 
     /// Cria uma chave a partir de texto UTF-8 (útil em testes e bordas).
     pub fn from_utf8(value: &str) -> Self {
-        Self(value.encode_utf16().collect())
+        Self(value.encode_utf16().collect::<Vec<u16>>().into())
     }
 
     /// Retorna as unidades UTF-16 da chave.
@@ -27,7 +30,7 @@ impl PropertyKey {
     /// entre `0` e `2^32 - 2` (`"0"` é válido; `"01"`, `"-0"` e `"4294967295"`
     /// não são índices de array).
     pub fn array_index(&self) -> Option<u32> {
-        let units = &self.0;
+        let units: &[u16] = &self.0;
         if units.is_empty() {
             return None;
         }

@@ -219,11 +219,17 @@ impl Frame {
 #[derive(Debug)]
 pub struct VmStack {
     frames: Vec<Frame>,
+    /// Frames desempilhados guardados para reutilização (os slots continuam
+    /// registrados no `RootSet`; evita realocar e registrar a cada chamada).
+    pool: Vec<Frame>,
     roots: RootSet,
     limit: usize,
     slot_limit: usize,
     used_slots: usize,
 }
+
+/// Máximo de frames mantidos no pool de reutilização.
+const RECYCLE_LIMIT: usize = 32;
 
 impl VmStack {
     /// Cria a pilha com limite de frames; o limite de slots usa o padrão.
@@ -235,6 +241,7 @@ impl VmStack {
     pub fn with_limits(roots: RootSet, frame_limit: usize, slot_limit: usize) -> Self {
         Self {
             frames: Vec::new(),
+            pool: Vec::new(),
             roots,
             limit: frame_limit,
             slot_limit,
@@ -298,27 +305,34 @@ impl VmStack {
         if self.used_slots.saturating_add(slot_count) > self.slot_limit {
             return Err(RuntimeError::StackOverflow);
         }
-        let slots = self
-            .roots
-            .slot_array(INTERNAL_SLOTS + slot_count, Value::UNDEFINED);
+        let frame = if let Some(mut frame) = self.take_recycled(INTERNAL_SLOTS + slot_count) {
+            frame.function = function;
+            frame.caller = caller;
+            frame
+        } else {
+            let slots = self
+                .roots
+                .slot_array(INTERNAL_SLOTS + slot_count, Value::UNDEFINED);
+            Frame {
+                function,
+                kind: FrameKind::Interpreter,
+                pc: 0,
+                slots,
+                caller,
+                scope_depth: 0,
+                fault_pc: 0,
+                is_construct: false,
+                nested_root: false,
+                pending_super: false,
+                pending_setter: false,
+                module_spec: None,
+                module_placeholder: Value::UNDEFINED,
+                arg_count: 0,
+                entry_pending: true,
+            }
+        };
         let index = self.frames.len();
-        self.frames.push(Frame {
-            function,
-            kind: FrameKind::Interpreter,
-            pc: 0,
-            slots,
-            caller,
-            scope_depth: 0,
-            fault_pc: 0,
-            is_construct: false,
-            nested_root: false,
-            pending_super: false,
-            pending_setter: false,
-            module_spec: None,
-            module_placeholder: Value::UNDEFINED,
-            arg_count: 0,
-            entry_pending: true,
-        });
+        self.frames.push(frame);
         self.used_slots += slot_count;
         Ok(index)
     }
@@ -342,31 +356,41 @@ impl VmStack {
         }
         let arg_count = u16::try_from(args.len()).unwrap_or(u16::MAX);
         let buffer_len = INTERNAL_SLOTS + slot_count + usize::from(arg_count);
-        let slots = self.roots.slot_array(buffer_len, Value::UNDEFINED);
+        let frame = if let Some(mut frame) = self.take_recycled(buffer_len) {
+            frame.function = function;
+            frame.caller = caller;
+            frame.is_construct = state.is_construct;
+            frame.nested_root = nested_root;
+            frame.arg_count = arg_count;
+            frame
+        } else {
+            let slots = self.roots.slot_array(buffer_len, Value::UNDEFINED);
+            Frame {
+                function,
+                kind: FrameKind::Interpreter,
+                pc: 0,
+                slots,
+                caller,
+                scope_depth: 0,
+                fault_pc: 0,
+                is_construct: state.is_construct,
+                nested_root,
+                pending_super: false,
+                pending_setter: false,
+                module_spec: None,
+                module_placeholder: Value::UNDEFINED,
+                arg_count,
+                entry_pending: true,
+            }
+        };
         if !args.is_empty() {
             let base = INTERNAL_SLOTS + slot_count;
             for (offset, value) in args.iter().take(usize::from(arg_count)).enumerate() {
-                slots.set(base + offset, *value);
+                frame.slots.set(base + offset, *value);
             }
         }
         let index = self.frames.len();
-        self.frames.push(Frame {
-            function,
-            kind: FrameKind::Interpreter,
-            pc: 0,
-            slots,
-            caller,
-            scope_depth: 0,
-            fault_pc: 0,
-            is_construct: state.is_construct,
-            nested_root,
-            pending_super: false,
-            pending_setter: false,
-            module_spec: None,
-            module_placeholder: Value::UNDEFINED,
-            arg_count,
-            entry_pending: true,
-        });
+        self.frames.push(frame);
         self.used_slots += slot_count;
         let frame = self.top().expect("frame recém-empilhado");
         frame.set_env(state.env.as_cell());
@@ -399,9 +423,42 @@ impl VmStack {
         Some(frame)
     }
 
+    /// Tira do pool um frame cujo buffer de slots comporte `buffer_len` e
+    /// devolve o frame já zerado (slots `undefined`, campos padrão).
+    fn take_recycled(&mut self, buffer_len: usize) -> Option<Frame> {
+        let pos = self
+            .pool
+            .iter()
+            .position(|frame| frame.slots.len() >= buffer_len)?;
+        let mut frame = self.pool.swap_remove(pos);
+        frame.slots.fill(Value::UNDEFINED);
+        frame.kind = FrameKind::Interpreter;
+        frame.pc = 0;
+        frame.scope_depth = 0;
+        frame.fault_pc = 0;
+        frame.is_construct = false;
+        frame.nested_root = false;
+        frame.pending_super = false;
+        frame.pending_setter = false;
+        frame.module_spec = None;
+        frame.module_placeholder = Value::UNDEFINED;
+        frame.arg_count = 0;
+        frame.entry_pending = true;
+        Some(frame)
+    }
+
+    /// Guarda um frame desempilhado para reutilização. Se o pool estiver cheio,
+    /// o frame é descartado (e seus slots saem das raízes do GC).
+    pub(crate) fn recycle(&mut self, frame: Frame) {
+        if self.pool.len() < RECYCLE_LIMIT {
+            self.pool.push(frame);
+        }
+    }
+
     /// Desempilha todos os frames, liberando seus slots das raízes do GC.
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.pool.clear();
         self.used_slots = 0;
     }
 

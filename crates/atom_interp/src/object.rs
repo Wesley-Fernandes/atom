@@ -156,7 +156,7 @@ pub(crate) fn alloc_object_with_proto(
 ) -> Result<Value, RuntimeError> {
     let value = alloc_object(&mut rt.heap)?;
     let guard = rt.roots.pin(proto);
-    hidden_set(rt, value, "proto", proto)?;
+    hidden_set_key(rt, value, rt.hidden_keys.proto.clone(), proto)?;
     drop(guard);
     Ok(value)
 }
@@ -172,13 +172,13 @@ pub(crate) fn alloc_array_with_proto(
 ) -> Result<Value, RuntimeError> {
     let value = alloc_array(&mut rt.heap)?;
     let guard = rt.roots.pin(proto);
-    hidden_set(rt, value, "proto", proto)?;
+    hidden_set_key(rt, value, rt.hidden_keys.proto.clone(), proto)?;
     drop(guard);
     Ok(value)
 }
 
 pub(crate) fn get_proto(rt: &Runtime, object: Value) -> Value {
-    hidden_get(rt, object, "proto").unwrap_or(Value::UNDEFINED)
+    hidden_get_key(rt, object, &rt.hidden_keys.proto).unwrap_or(Value::UNDEFINED)
 }
 
 pub(crate) fn set_proto(rt: &mut Runtime, object: Value, proto: Value) -> Result<(), RuntimeError> {
@@ -187,7 +187,7 @@ pub(crate) fn set_proto(rt: &mut Runtime, object: Value, proto: Value) -> Result
             "protótipo só pode ser definido em objeto".to_string(),
         ));
     }
-    hidden_set(rt, object, "proto", proto)
+    hidden_set_key(rt, object, rt.hidden_keys.proto.clone(), proto)
 }
 
 pub(crate) fn function_info(rt: &Runtime, value: Value) -> Option<Rc<FunctionInfo>> {

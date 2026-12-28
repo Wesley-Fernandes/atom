@@ -26,6 +26,7 @@ pub(crate) struct HiddenKeys {
     pub(crate) native: PropertyKey,
     pub(crate) host_native: PropertyKey,
     pub(crate) env: PropertyKey,
+    pub(crate) proto: PropertyKey,
 }
 
 /// Prótótipos e construtores fundamentais criados uma vez por runtime.
@@ -145,6 +146,7 @@ impl Runtime {
                 native: crate::object::hidden_key("native"),
                 host_native: crate::object::hidden_key("host_native"),
                 env: crate::object::hidden_key("env"),
+                proto: crate::object::hidden_key("proto"),
             },
             next_symbol_id: 1,
             global_object: Value::UNDEFINED,

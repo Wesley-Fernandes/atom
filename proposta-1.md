@@ -204,13 +204,64 @@ já é do interpretador. Testes de `atom_node`: 14/14 passaram.
 - Critério de aceite: medir req/s no Express e microbenchmark de acesso a
   propriedade antes e depois.
 
-### Fase 3 — Enxugar o laço do interpretador
+### ~~Fase 3 — Enxugar o laço do interpretador~~ — concluída em 28/12/2026
 
 - Estado em variáveis locais (pilha, frame, bytecode) em vez de acessos à
   estrutura a cada instrução; evitar `Result`/alocações no caminho quente.
 - Manter o `match` central, mas deixar o compilador gerar tabela de saltos e
   reduzir checagens por instrução.
 - Critério de aceite: microbenchmarks (`arith`, `obj`, `str`, `fn`) e req/s.
+
+O que mudou:
+
+- `PropertyKey` agora guarda `Rc<[u16]>`: clonar chave não aloca
+  (`crates/atom_objects/src/key.rs`).
+- `StringInterner::intern_units` consulta o mapa antes de copiar a string
+  (antes alocava um `Vec<u16>` a cada `LoadConst` de string em hit).
+- `VmStack` tem pool de frames (até 32): `push_call`/`push` reutilizam
+  slots já registrados no `RootSet`; `finish_frame` e o desenrolar de
+  exceções reciclam o frame em vez de liberar e realocar.
+- OSR: alvo já desabilitado fica num cache de 1 entrada (`osr_quiet`), sem
+  `HashMap` nem clone de `Rc` a cada salto de retorno.
+- JIT: `compiled_for` tem cache do último resultado; registradores do JIT
+  ficam num array da pilha para funções com até 32 registradores.
+- `Op::LoadConst` não clona mais `Rc<FunctionInfo>` (empréstimo disjunto de
+  `stack` e `runtime`); `LoadReg`/`StoreReg`/`LoadThis`/`LoadNewTarget` usam
+  o frame direto.
+- Chamada JS tem caminho rápido: o mapa `runtime.functions` é consultado
+  direto em `call_value`/`invoke_callable` (1 hash em vez de 3 buscas de
+  propriedade oculta); `Op::Call` usa buffer da pilha nativa para até 8
+  argumentos; `roots.pin` só é feito para valores de heap (sem pin/drop de
+  `undefined` e de retornos imediatos).
+- `#[inline]` em `execute`, `binary_op`, `jump`, `acc`/`set_acc`/`frame`.
+- `proto` virou chave pré-internada em `Runtime.hidden_keys` (cada `{}`/`[]`
+  não aloca mais `PropertyKey` para a propriedade oculta).
+
+Resultados (mesmos scripts; 100k iterações, 500k chamadas em `fn`):
+
+| Teste | Antes | Depois | Node padrão | Node `--jitless` |
+|---|---:|---:|---:|---:|
+| `arith` (1M, JIT OSR) | 6 ms | 6 ms | 1 ms | 21 ms |
+| `obj` | 456 ms | 422 ms | 4 ms | 8 ms |
+| `obj_empty` | 104 ms | 70 ms | — | 2 ms |
+| `str` | 132 ms | 123 ms | 6 ms | 7 ms |
+| `str_cat` | 81 ms | 57 ms | — | 1 ms |
+| `fn` | 568 ms | 345 ms | 2 ms | 17 ms |
+| `fn_empty` | 569 ms | 350 ms | — | 15 ms |
+
+Req/s (mesmo cliente `net.Socket`, 1 conexão, `GET /`):
+
+| Cenário | Antes | Depois |
+|---|---:|---:|
+| ATOM HTTP puro | 312 req/s (3,21 ms) | 340 req/s (2,94 ms) |
+| ATOM + Express | ~200 req/s | 220 req/s (4,54 ms) |
+
+Node HTTP puro com o mesmo cliente: 64.197 req/s. O Node `--jitless`
+(Ignition, sem JIT) ainda é 7× a 25× mais rápido nos microbenchmarks. O
+ganho maior ficou em chamadas de função (−39%); o laço em si ainda custa
+~35–45 ns por instrução (o interpretador não usa dispatch encadeado).
+Testes: `atom_objects` 14, `atom_bytecode` 5, `atom_interp` 40, `atom_vm` 11,
+`atom_runtime` 7, `atom_node` 14 — todos passaram.
 
 ### Fase 4 — Estender o JIT com feedback
 

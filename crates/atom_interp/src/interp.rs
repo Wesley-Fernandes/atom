@@ -236,6 +236,7 @@ impl Interpreter {
         self.run_loop()
     }
 
+    #[inline]
     fn execute(
         &mut self,
         pc: usize,
@@ -249,26 +250,38 @@ impl Interpreter {
             Op::LoadFalse => self.set_acc(Value::FALSE)?,
             Op::LoadConst => {
                 let index = args[0];
-                let function = self.current_function()?;
-                let value = match function.constants.get(index as usize) {
-                    Some(Constant::Number(number)) => Value::from_f64(*number),
-                    Some(Constant::String(units)) => self.runtime.intern_units(units)?,
-                    Some(Constant::BigInt(units)) => {
-                        let bi = crate::bigint::parse_bigint_units(units)?;
-                        crate::bigint::alloc_bigint(&mut self.runtime, &bi)?
+                // Empréstimo disjunto: a constante vem do frame (`stack`) e o
+                // internamento aloca no `runtime`. Sem clonar o `Rc<FunctionInfo>`.
+                let value = {
+                    let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                    let constants = &frame.function().constants;
+                    match constants.get(index as usize) {
+                        Some(Constant::Number(number)) => Value::from_f64(*number),
+                        Some(Constant::String(units)) => {
+                            self.runtime.intern_units(units)?
+                        }
+                        Some(Constant::BigInt(units)) => {
+                            let bi = crate::bigint::parse_bigint_units(units)?;
+                            crate::bigint::alloc_bigint(&mut self.runtime, &bi)?
+                        }
+                        None => return Err(RuntimeError::InvalidConstant { pc, index }),
                     }
-                    None => return Err(RuntimeError::InvalidConstant { pc, index }),
                 };
                 self.set_acc(value)?;
             }
             Op::LoadReg => {
-                let value = self.read_register(pc, args[0])?;
-                self.set_acc(value)?;
+                let register = args[0] as u16;
+                let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                let value = frame
+                    .register(register)
+                    .ok_or(RuntimeError::InvalidRegister { pc, register })?;
+                frame.set_accumulator(value);
             }
             Op::StoreReg => {
-                let value = self.acc()?;
                 let register = args[0] as u16;
-                if !self.frame()?.set_register(register, value) {
+                let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                let value = frame.accumulator();
+                if !frame.set_register(register, value) {
                     return Err(RuntimeError::InvalidRegister { pc, register });
                 }
             }
@@ -296,17 +309,19 @@ impl Interpreter {
                 return Err(RuntimeError::TypeError(String::from_utf16_lossy(units)));
             }
             Op::LoadThis => {
-                let this = self.frame()?.this();
+                let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                let this = frame.this();
                 if this.is_empty() {
                     return Err(RuntimeError::ReferenceError(
                         "this usado antes de super()".to_string(),
                     ));
                 }
-                self.set_acc(this)?;
+                frame.set_accumulator(this);
             }
             Op::LoadNewTarget => {
-                let value = self.frame()?.new_target();
-                self.set_acc(value)?;
+                let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                let value = frame.new_target();
+                frame.set_accumulator(value);
             }
             Op::Add
             | Op::Sub
@@ -486,20 +501,25 @@ impl Interpreter {
             return Err(RuntimeError::MissingFrame);
         };
         let mut value = value;
-        let mut value_guard = self.runtime.roots.pin(value);
+        // Valores imediatos (números, booleanos, `undefined`) não precisam de raiz.
+        let mut value_guard = if value.as_cell().is_some() {
+            Some(self.runtime.roots.pin(value))
+        } else {
+            None
+        };
         if crate::object::is_object_like(&self.runtime, frame.module_placeholder)
             && !frame.module_placeholder.is_undefined()
         {
             crate::module::merge_exports(&mut self.runtime, value, frame.module_placeholder)?;
             value = frame.module_placeholder;
-            value_guard = self.runtime.roots.pin(value);
+            value_guard = Some(self.runtime.roots.pin(value));
         }
         let nested_root = frame.nested_root;
         if nested_root {
             let generator = frame.generator();
             let is_generator = !generator.is_undefined()
                 && crate::object::hidden_get(&self.runtime, generator, "gen") == Some(Value::TRUE);
-            drop(frame);
+            self.stack.recycle(frame);
             if is_generator {
                 if let Some(cell) = generator.as_cell()
                     && let Some(state) = self.runtime.generators.get_mut(&cell)
@@ -536,7 +556,7 @@ impl Interpreter {
         if let Some(caller) = self.stack.top_mut() {
             caller.set_accumulator(value);
         }
-        drop(frame);
+        self.stack.recycle(frame);
         drop(value_guard);
         Ok(None)
     }
@@ -618,13 +638,13 @@ impl Interpreter {
                 continue;
             };
             if popped.nested_root && !self.stack.is_empty() {
-                drop(popped);
+                self.stack.recycle(popped);
                 drop(guard);
                 return Err(RuntimeError::Thrown(value));
             }
             if popped.nested_root {
                 let (name, message) = self.describe_thrown(value);
-                drop(popped);
+                self.stack.recycle(popped);
                 drop(guard);
                 return Err(RuntimeError::Uncaught {
                     name,
@@ -632,6 +652,7 @@ impl Interpreter {
                     stack: trace,
                 });
             }
+            self.stack.recycle(popped);
         }
     }
 
@@ -672,23 +693,28 @@ impl Interpreter {
         (text, String::new())
     }
 
+    #[inline]
     fn frame(&self) -> Result<&Frame, RuntimeError> {
         self.stack.top().ok_or(RuntimeError::MissingFrame)
     }
 
+    #[inline]
     fn frame_mut(&mut self) -> Result<&mut Frame, RuntimeError> {
         self.stack.top_mut().ok_or(RuntimeError::MissingFrame)
     }
 
+    #[inline]
     fn acc(&self) -> Result<Value, RuntimeError> {
         Ok(self.frame()?.accumulator())
     }
 
+    #[inline]
     fn set_acc(&self, value: Value) -> Result<(), RuntimeError> {
         self.frame()?.set_accumulator(value);
         Ok(())
     }
 
+    #[inline]
     fn read_register(&self, pc: usize, raw: u32) -> Result<Value, RuntimeError> {
         let register = raw as u16;
         self.frame()?
@@ -696,6 +722,7 @@ impl Interpreter {
             .ok_or(RuntimeError::InvalidRegister { pc, register })
     }
 
+    #[inline]
     fn binary_op(&mut self, pc: usize, op: Op, raw: u32) -> Result<(), RuntimeError> {
         let register = raw as u16;
         let (left, right) = {
@@ -740,6 +767,7 @@ impl Interpreter {
         Ok(())
     }
 
+    #[inline]
     fn jump(&mut self, pc: usize, target: u32) -> Result<(), RuntimeError> {
         let target = target as usize;
         if target <= pc && self.runtime.profiler.enabled {

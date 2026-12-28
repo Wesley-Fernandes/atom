@@ -1,0 +1,17 @@
+{
+    title: "Particles",
+    icon: "./assets/icons/particles.png",
+    version: "1.0.0",
+    window: {
+        max_width: 1920,
+        max_height: 1080,
+        min_width: 800,
+        min_height: 600,
+        background_color: "#000000",
+        text_color: "#ffffff",
+        icon_color: "#FFFFFF",
+        icon_hover_color: "#0646be",
+        background_icon_hover: "#080808",
+        logo: "./assets/icons/particles.png",
+    }
+}

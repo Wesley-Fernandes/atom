@@ -208,7 +208,12 @@ impl Interpreter {
             }
             None => Value::UNDEFINED,
         };
-        let arguments_guard = self.runtime.roots.pin(arguments_array);
+        // `undefined` é imediato: não precisa virar raiz do GC.
+        let arguments_guard = if arguments_array.as_cell().is_some() {
+            Some(self.runtime.roots.pin(arguments_array))
+        } else {
+            None
+        };
         let env_value = match env_cell {
             Some(cell) => Value::from_cell(cell),
             None => Value::UNDEFINED,
@@ -262,6 +267,12 @@ impl Interpreter {
         args: &[Value],
         construct: bool,
     ) -> Result<(), RuntimeError> {
+        // Caminho rápido: função JavaScript está no mapa `functions`.
+        if let Some(cell) = function.as_cell()
+            && let Some(info) = self.runtime.functions.get(&cell).cloned()
+        {
+            return self.call_js_value(function, info, this, args, construct);
+        }
         if let Some(host_idx) = object::host_native_id(&self.runtime, function) {
             let func = self.runtime.host_natives[host_idx];
             if construct {
@@ -303,6 +314,18 @@ impl Interpreter {
                 "valor não é uma função".to_string(),
             ));
         };
+        self.call_js_value(function, info, this, args, construct)
+    }
+
+    /// Chamada `Call`/`Construct` de uma função JavaScript (bytecode) já resolvida.
+    fn call_js_value(
+        &mut self,
+        function: Value,
+        info: Rc<FunctionInfo>,
+        this: Value,
+        args: &[Value],
+        construct: bool,
+    ) -> Result<(), RuntimeError> {
         if construct {
             if info.is_arrow || info.is_async || info.is_generator {
                 return Err(RuntimeError::TypeError(
@@ -373,6 +396,13 @@ impl Interpreter {
         construct: bool,
         limit_depth: bool,
     ) -> Result<Value, RuntimeError> {
+        // Caminho rápido: função JavaScript está no mapa `functions`. Evita
+        // três buscas de propriedade oculta (host/native/fun) por chamada.
+        if let Some(cell) = function.as_cell()
+            && let Some(info) = self.runtime.functions.get(&cell).cloned()
+        {
+            return self.invoke_js_function(function, info, this, args, construct, limit_depth);
+        }
         if let Some(host_idx) = object::host_native_id(&self.runtime, function) {
             let func = self.runtime.host_natives[host_idx];
             if construct {
@@ -405,6 +435,19 @@ impl Interpreter {
                 "valor não é uma função".to_string(),
             ));
         };
+        self.invoke_js_function(function, info, this, args, construct, limit_depth)
+    }
+
+    /// Executa uma chamada de função JavaScript (bytecode) já resolvida.
+    fn invoke_js_function(
+        &mut self,
+        function: Value,
+        info: Rc<FunctionInfo>,
+        this: Value,
+        args: &[Value],
+        construct: bool,
+        limit_depth: bool,
+    ) -> Result<Value, RuntimeError> {
         if limit_depth && self.native_depth >= MAX_NATIVE_DEPTH {
             return Err(RuntimeError::RangeError(
                 "limite de aninhamento de chamadas nativas excedido".to_string(),
@@ -512,7 +555,12 @@ impl Interpreter {
         } else {
             Value::UNDEFINED
         };
-        let arguments_guard = self.runtime.roots.pin(arguments_array);
+        // `undefined` é imediato: não precisa virar raiz do GC.
+        let arguments_guard = if arguments_array.as_cell().is_some() {
+            Some(self.runtime.roots.pin(arguments_array))
+        } else {
+            None
+        };
         let env_value = match env_cell {
             Some(cell) => Value::from_cell(cell),
             None => Value::UNDEFINED,
