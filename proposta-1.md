@@ -167,12 +167,31 @@ O que falta em relação ao que medimos ser o gargalo:
 
 ## Plano proposto (ordem de custo/benefício)
 
-### Fase 1 — Remover o hex dos sockets (ganho imediato)
+### ~~Fase 1 — Remover o hex dos sockets (ganho imediato)~~ — concluída em 28/12/2026
 
 - Expor leitura/escrita de bytes entre Rust e JS sem string hexadecimal
   (ex.: array de bytes ou buffer direto).
 - Critério de aceite: o TCP puro do ATOM deve passar dos atuais ~295 req/s
   para milhares de req/s (medir antes e depois com o mesmo cliente).
+
+Resultado (mesmo cliente, `GET /`, 3 s por nível):
+
+| Cenário | Antes | Depois |
+|---|---:|---:|
+| ATOM TCP puro, 1 conexão | 295 req/s (3,39 ms) | 1.329 req/s (0,75 ms) |
+| ATOM TCP puro, 10 conexões | 300 req/s | 1.503 req/s |
+| ATOM HTTP puro, 1 conexão | 119 req/s (8,40 ms) | 303 req/s (3,29 ms) |
+| ATOM + Express, 1 conexão | ~80 req/s (~12 ms) | 200 req/s (5,00 ms) |
+
+O hex saiu do caminho de sockets: `__atom_tcp_try_read_bytes` e
+`__atom_tcp_read_bytes` devolvem array de bytes; `__atom_tcp_write_utf8` e
+`__atom_tcp_write_bytes` recebem string UTF-8 ou array de bytes. O
+construtor do `Buffer` passou a preencher os indices num laco so (sem
+`Array.from` com callback por byte).
+
+O critério de "milhares" ficou parcialmente atendido (~1,5 mil req/s no TCP
+puro); o custo restante por request (~0,75 ms no TCP puro, 5 ms no Express)
+já é do interpretador. Testes de `atom_node`: 14/14 passaram.
 
 ### Fase 2 — Inline cache monomórfico de propriedades
 

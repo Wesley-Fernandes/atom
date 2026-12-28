@@ -219,11 +219,34 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                     const count = typeof length === "number" ? length : value.byteLength - offset;
                     bytes = Array.from(new Uint8Array(value, offset, count));
                 } else if (typeof value === "number") {
-                    bytes = new Array(Math.max(0, value | 0)).fill(0);
+                    const n = Math.max(0, value | 0);
+                    bytes = new Array(n);
+                    for (let i = 0; i < n; i++) { bytes[i] = 0; this[i] = 0; }
+                    this._bytes = bytes;
+                    this.length = n;
+                    return;
                 } else if (value instanceof Uint8Array || Array.isArray(value)) {
-                    bytes = Array.from(value, (byte) => byte & 0xff);
+                    const n = value.length;
+                    bytes = new Array(n);
+                    for (let i = 0; i < n; i++) {
+                        const b = value[i] & 0xff;
+                        bytes[i] = b;
+                        this[i] = b;
+                    }
+                    this._bytes = bytes;
+                    this.length = n;
+                    return;
                 } else if (value instanceof Buffer) {
-                    bytes = Array.from(value);
+                    const n = value.length;
+                    bytes = new Array(n);
+                    for (let i = 0; i < n; i++) {
+                        const b = value[i];
+                        bytes[i] = b;
+                        this[i] = b;
+                    }
+                    this._bytes = bytes;
+                    this.length = n;
+                    return;
                 } else {
                     bytes = [];
                 }

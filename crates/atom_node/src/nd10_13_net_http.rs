@@ -84,32 +84,36 @@ fn write_tcp_bytes(id: usize, bytes: &[u8]) -> Result<i32, String> {
     })
 }
 
-fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
-        return Err("hex input must have an even number of digits".to_string());
+/// Converte um array JS de bytes em um `Vec<u8>` (sem passar por texto hex).
+fn array_to_bytes(host: &dyn BuiltinHost, value: Value) -> Result<Vec<u8>, HostError> {
+    let len = atom_objects::array_length(host.heap(), value)
+        .ok_or_else(|| HostError::Error("expected byte array".to_string()))?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    for idx in 0..len {
+        let byte = atom_objects::array_get(host.heap(), value, idx)
+            .and_then(|item| item.as_f64().ok())
+            .map(|number| number as i64 as u8)
+            .unwrap_or(0);
+        bytes.push(byte);
     }
-    hex.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let hi = (pair[0] as char)
-                .to_digit(16)
-                .ok_or_else(|| "invalid hex input".to_string())?;
-            let lo = (pair[1] as char)
-                .to_digit(16)
-                .ok_or_else(|| "invalid hex input".to_string())?;
-            Ok(((hi << 4) | lo) as u8)
-        })
-        .collect()
+    Ok(bytes)
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+/// Converte bytes em um array JS de inteiros 0..255.
+fn bytes_to_array(host: &mut dyn BuiltinHost, bytes: &[u8]) -> Result<Value, HostError> {
+    let arr = host.alloc_array(bytes.len())?;
+    let guard = host.roots().pin(arr);
+    for (idx, &byte) in bytes.iter().enumerate() {
+        atom_objects::array_set(
+            host.heap_mut(),
+            arr,
+            idx as u32,
+            Value::from_i32(i32::from(byte)),
+        )
+        .map_err(HostError::from)?;
     }
-    encoded
+    drop(guard);
+    Ok(arr)
 }
 
 /// Tenta esvaziar o buffer de escrita sem bloquear. Retorna `true` se tudo
@@ -504,10 +508,17 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         Ok(Value::from_i32(status))
     })?;
 
-    ctx.register_global_fn("__atom_tcp_write_hex", 2, |host, _this, args| {
+    ctx.register_global_fn("__atom_tcp_write_utf8", 2, |host, _this, args| {
         let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
-        let hex = str_arg(host, args, 1)?;
-        let bytes = decode_hex(&hex).map_err(HostError::Error)?;
+        let text = str_arg(host, args, 1)?;
+        let status = write_tcp_bytes(id, text.as_bytes()).map_err(HostError::Error)?;
+        Ok(Value::from_i32(status))
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_write_bytes", 2, |host, _this, args| {
+        let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
+        let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let bytes = array_to_bytes(host, value)?;
         let status = write_tcp_bytes(id, &bytes).map_err(HostError::Error)?;
         Ok(Value::from_i32(status))
     })?;
@@ -595,7 +606,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         }
     })?;
 
-    ctx.register_global_fn("__atom_tcp_try_read_hex", 1, |host, _this, args| {
+    ctx.register_global_fn("__atom_tcp_try_read_bytes", 1, |host, _this, args| {
         let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
         const MAX: usize = 65536;
         let outcome: Result<Option<Vec<u8>>, String> = NET.with(|n| {
@@ -634,7 +645,13 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             read
         });
         match outcome {
-            Ok(Some(bytes)) => host.intern_utf8(&encode_hex(&bytes)),
+            Ok(Some(bytes)) => {
+                if bytes.is_empty() {
+                    host.intern_utf8("")
+                } else {
+                    bytes_to_array(host, &bytes)
+                }
+            }
             Ok(None) => Ok(Value::NULL),
             Err(error) => Err(HostError::Error(error)),
         }
@@ -671,7 +688,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         host.intern_utf8(&text)
     })?;
 
-    ctx.register_global_fn("__atom_tcp_read_hex", 1, |host, _this, args| {
+    ctx.register_global_fn("__atom_tcp_read_bytes", 1, |host, _this, args| {
         let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
         const MAX: usize = 8192;
         let outcome: Result<Vec<u8>, String> = NET.with(|n| {
@@ -702,7 +719,11 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             result.map_err(|error| format!("read error: {error}"))
         });
         let bytes = outcome.map_err(HostError::Error)?;
-        host.intern_utf8(&encode_hex(&bytes))
+        if bytes.is_empty() {
+            host.intern_utf8("")
+        } else {
+            bytes_to_array(host, &bytes)
+        }
     })?;
 
     ctx.register_global_fn("__atom_tcp_close", 1, |_host, _this, args| {
@@ -859,7 +880,16 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                     return false;
                 }
                 try {
-                    const status = __atom_tcp_write_hex(this._id, socketBytes(data).toString("hex"));
+                    let status;
+                    if (typeof data === "string") {
+                        status = __atom_tcp_write_utf8(this._id, data);
+                    } else {
+                        const bytes = socketBytes(data);
+                        const n = bytes.length;
+                        const arr = new Array(n);
+                        for (let i = 0; i < n; i++) arr[i] = bytes[i];
+                        status = __atom_tcp_write_bytes(this._id, arr);
+                    }
                     this._needsFlush = status === 0;
                     if (typeof callback === "function") {
                         if (this._needsFlush) this._writeCallbacks.push(callback);
@@ -879,11 +909,11 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             }
             _pump() {
                 while (!this._closed && !this._paused) {
-                    let hex;
-                    try { hex = __atom_tcp_try_read_hex(this._id); }
+                    let data;
+                    try { data = __atom_tcp_try_read_bytes(this._id); }
                     catch (e) { this._forceClose(); return; }
-                    if (hex === null) break;
-                    if (hex === "") {
+                    if (data === null) break;
+                    if (data === "") {
                         this.readable = false;
                         try { this.emit("end"); }
                         catch (e) {
@@ -895,7 +925,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                         return;
                     }
                     globalThis.__atom_io_work = (globalThis.__atom_io_work || 0) + 1;
-                    const chunk = Buffer.from(hex, "hex");
+                    const chunk = new Buffer(data);
                     if (this._dataHandler) {
                         try { this._dataHandler(chunk); }
                         catch (e) {
@@ -936,11 +966,11 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             }
             _pumpBlockingOnce() {
                 if (this._closed) return;
-                let hex;
-                try { hex = __atom_tcp_read_hex(this._id); }
+                let data;
+                try { data = __atom_tcp_read_bytes(this._id); }
                 catch (e) { this._forceClose(); return; }
-                if (!hex || hex.length === 0) { this._forceClose(); return; }
-                const chunk = Buffer.from(hex, "hex");
+                if (!data || data.length === 0) { this._forceClose(); return; }
+                const chunk = new Buffer(data);
                 if (this._dataHandler) {
                     try { this._dataHandler(chunk); }
                     catch (e) { this._forceClose(); }
