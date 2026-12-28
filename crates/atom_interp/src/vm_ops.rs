@@ -13,11 +13,11 @@ use crate::object::{
 };
 use crate::stack::{INTERNAL_PENDING, INTERNAL_RESERVED};
 
-pub(crate) fn constant_units_of<'a>(
-    function: &'a FunctionInfo,
+pub(crate) fn constant_units_of(
+    function: &FunctionInfo,
     pc: usize,
     index: u32,
-) -> Result<&'a [u16], RuntimeError> {
+) -> Result<&[u16], RuntimeError> {
     match function.constants.get(index as usize) {
         Some(Constant::String(units)) => Ok(units),
         Some(_) => Err(RuntimeError::TypeError(
@@ -386,14 +386,8 @@ pub(crate) fn execute(
             let parent = current_env(interp)?;
             let key = args[0] as u16;
             let count = args[1] as usize;
-            let new_env = env::create_env_slots(
-                &mut interp.runtime,
-                Some(parent),
-                false,
-                None,
-                key,
-                count,
-            )?;
+            let new_env =
+                env::create_env_slots(&mut interp.runtime, Some(parent), false, None, key, count)?;
             let frame = interp.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
             frame.set_env(Some(new_env));
             frame.scope_depth = frame.scope_depth.saturating_add(1);

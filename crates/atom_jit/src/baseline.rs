@@ -175,7 +175,8 @@ impl JitCompiler {
 
     /// Executa uma função ou região compilada pelo JIT (respeitando `force_deopt`).
     pub fn execute(&self, compiled: &CompiledJitFunction, regs: &mut [i64]) -> JitExecOutcome {
-        self.execute_with_runtime(compiled, regs, std::ptr::null())
+        // SAFETY: funções sem runtime recebem ponteiro nulo; o corpo valida `uses_runtime`.
+        unsafe { self.execute_inner(compiled, regs, std::ptr::null(), 0) }
     }
 
     /// Como `execute`, passando a tabela de helpers de runtime para funções
@@ -184,13 +185,29 @@ impl JitCompiler {
         &self,
         compiled: &CompiledJitFunction,
         regs: &mut [i64],
-        runtime: *const crate::JitRuntime,
+        runtime: &crate::JitRuntime,
     ) -> JitExecOutcome {
-        self.execute_with_runtime_ctx(compiled, regs, runtime, 0)
+        // SAFETY: a referência `runtime` permanece viva durante toda a chamada.
+        unsafe { self.execute_inner(compiled, regs, runtime as *const _, 0) }
     }
 
     /// Variante com handle de contexto de nome (`0` = frame do interpretador).
     pub fn execute_with_runtime_ctx(
+        &self,
+        compiled: &CompiledJitFunction,
+        regs: &mut [i64],
+        runtime: &crate::JitRuntime,
+        fn_ctx: u64,
+    ) -> JitExecOutcome {
+        // SAFETY: a referência `runtime` permanece viva durante toda a chamada.
+        unsafe { self.execute_inner(compiled, regs, runtime as *const _, fn_ctx) }
+    }
+
+    /// # Safety
+    ///
+    /// `runtime` deve ser nulo ou apontar para uma tabela `JitRuntime` viva
+    /// durante toda a chamada.
+    unsafe fn execute_inner(
         &self,
         compiled: &CompiledJitFunction,
         regs: &mut [i64],
@@ -211,9 +228,13 @@ impl JitCompiler {
         if compiled.uses_runtime && runtime.is_null() {
             return JitExecOutcome::Unsupported("JIT com chamadas exige runtime".to_string());
         }
-        let ret = compiled
-            .code
-            .call_win64_regs(regs, runtime, compiled.data_ptr(), fn_ctx);
+        // SAFETY: `runtime` é nulo ou válido pelo contrato de `execute_inner`;
+        // `regs` e `data_ptr()` apontam para buffers vivos durante a chamada.
+        let ret = unsafe {
+            compiled
+                .code
+                .call_win64_regs(regs, runtime, compiled.data_ptr(), fn_ctx)
+        };
         if !compiled.is_osr {
             return JitExecOutcome::Returned(ret);
         }

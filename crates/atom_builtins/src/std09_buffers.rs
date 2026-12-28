@@ -1,7 +1,9 @@
 use std::any::Any;
 
 use atom_gc::Tracer;
-use atom_objects::{BuiltinHost, BuiltinPayload, HeapCell, HostError, IndexedWrite, JsHeap, PropertyKey};
+use atom_objects::{
+    BuiltinHost, BuiltinPayload, HeapCell, HostError, IndexedWrite, JsHeap, PropertyKey,
+};
 use atom_value::{CellId, Value};
 
 use crate::helpers::{

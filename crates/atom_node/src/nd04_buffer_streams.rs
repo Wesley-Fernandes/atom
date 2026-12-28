@@ -53,9 +53,7 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                 && (0xDC00..=0xDFFF).contains(&units[i + 1])
             {
                 let lo = units[i + 1];
-                let cp = 0x1_0000u32
-                    + ((u32::from(u - 0xD800)) << 10)
-                    + u32::from(lo - 0xDC00);
+                let cp = 0x1_0000u32 + ((u32::from(u - 0xD800)) << 10) + u32::from(lo - 0xDC00);
                 bytes.push((0xf0 | (cp >> 18)) as u8);
                 bytes.push((0x80 | ((cp >> 12) & 0x3f)) as u8);
                 bytes.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
@@ -214,52 +212,64 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
         }
 
         class Buffer {
-            constructor(arr, trusted) {
-                if (trusted === true && Array.isArray(arr)) {
-                    this._bytes = arr;
-                } else if (Array.isArray(arr)) {
-                    const bytes = new Array(arr.length);
-                    for (let i = 0; i < arr.length; i++) bytes[i] = arr[i] & 0xff;
-                    this._bytes = bytes;
+            constructor(value, byteOffset, length) {
+                let bytes;
+                if (value instanceof ArrayBuffer) {
+                    const offset = typeof byteOffset === "number" ? byteOffset : 0;
+                    const count = typeof length === "number" ? length : value.byteLength - offset;
+                    bytes = Array.from(new Uint8Array(value, offset, count));
+                } else if (typeof value === "number") {
+                    bytes = new Array(Math.max(0, value | 0)).fill(0);
+                } else if (value instanceof Uint8Array || Array.isArray(value)) {
+                    bytes = Array.from(value, (byte) => byte & 0xff);
+                } else if (value instanceof Buffer) {
+                    bytes = Array.from(value);
                 } else {
-                    this._bytes = [];
+                    bytes = [];
                 }
-                this.length = this._bytes.length;
-                for (let i = 0; i < this._bytes.length; i++) this[i] = this._bytes[i];
+                this._bytes = bytes;
+                this.length = bytes.length;
+                for (let i = 0; i < bytes.length; i++) this[i] = bytes[i];
             }
+            get buffer() { return new Uint8Array(Array.from(this)).buffer; }
+            get byteOffset() { return 0; }
             static isBuffer(obj) { return obj instanceof Buffer; }
             static alloc(size, fill) {
                 const n = Math.max(0, size | 0);
                 const f = typeof fill === "number" ? (fill & 0xff) : 0;
-                const arr = new Array(n);
-                for (let i = 0; i < n; i++) arr[i] = f;
-                return new Buffer(arr, true);
+                const bytes = new Array(n);
+                for (let i = 0; i < n; i++) bytes[i] = f;
+                return new Buffer(bytes);
             }
             static allocUnsafe(size) { return Buffer.alloc(size, 0); }
-            static from(value, encoding) {
-                if (value instanceof Buffer) return new Buffer([...value._bytes], true);
+            static allocUnsafeSlow(size) { return Buffer.alloc(size, 0); }
+            static from(value, encoding, length) {
+                if (value instanceof ArrayBuffer) return new Buffer(value, encoding || 0, length);
+                if (value instanceof Uint8Array || value instanceof Buffer) return new Buffer(value);
                 if (Array.isArray(value)) return new Buffer(value);
                 if (typeof value === "string") {
                     const enc = (encoding || "utf8").toLowerCase();
-                    if (enc === "hex") return new Buffer(__hexDecode(value), true);
-                    if (enc === "base64") return new Buffer(__b64Decode(value), true);
+                    if (enc === "hex") return new Buffer(__hexDecode(value));
+                    if (enc === "base64") return new Buffer(__b64Decode(value));
                     if (enc === "latin1" || enc === "binary") {
                         const a = new Array(value.length);
                         for (let i = 0; i < value.length; i++) a[i] = value.charCodeAt(i) & 0xff;
-                        return new Buffer(a, true);
+                        return new Buffer(a);
                     }
-                    return new Buffer(__atom_utf8_encode_bytes(value), true);
+                    return new Buffer(__atom_utf8_encode_bytes(value));
                 }
-                return new Buffer([], true);
+                return new Buffer(0);
             }
             static concat(list, totalLength) {
                 const out = [];
                 for (const b of list) {
-                    const bytes = b instanceof Buffer ? b._bytes : [];
-                    for (let i = 0; i < bytes.length; i++) out.push(bytes[i]);
+                    if (!b || typeof b.length !== "number") continue;
+                    for (let i = 0; i < b.length; i++) out.push(b[i]);
                 }
-                if (typeof totalLength === "number") return new Buffer(out.slice(0, totalLength), true);
-                return new Buffer(out, true);
+                const length = typeof totalLength === "number" ? Math.max(0, totalLength | 0) : out.length;
+                const result = new Buffer(length);
+                for (let i = 0; i < Math.min(out.length, length); i++) result[i] = out[i];
+                return result;
             }
             static byteLength(str, encoding) {
                 if (typeof str === "string") {
@@ -281,7 +291,7 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
             toString(encoding, start, end) {
                 const from = start === undefined ? 0 : start;
                 const to = end === undefined ? this.length : end;
-                const slice = (from === 0 && to === this.length) ? this._bytes : this._bytes.slice(from, to);
+                const slice = Array.from(this).slice(from, to);
                 let enc = encoding === undefined || encoding === null ? "utf8" : (typeof encoding === "string" ? encoding : String(encoding));
                 if (enc !== "utf8" && enc !== "UTF-8" && enc !== "utf-8") enc = enc.toLowerCase();
                 if (enc === "hex") return __hexEncode(slice);
@@ -293,11 +303,17 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                 }
                 return __atom_utf8_decode_bytes(slice);
             }
-            slice(start, end) { return new Buffer(this._bytes.slice(start, end)); }
+            slice(start, end) { return new Buffer(Array.from(this).slice(start, end)); }
             subarray(start, end) { return this.slice(start, end); }
+            set(source, offset) {
+                const start = offset || 0;
+                for (let i = 0; i < source.length && start + i < this.length; i++) {
+                    this[start + i] = source[i] & 0xff;
+                }
+            }
             equals(other) {
                 if (!(other instanceof Buffer) || other.length !== this.length) return false;
-                for (let i = 0; i < this.length; i++) if (this._bytes[i] !== other._bytes[i]) return false;
+                for (let i = 0; i < this.length; i++) if (this[i] !== other[i]) return false;
                 return true;
             }
             copy(target, targetStart, sourceStart, sourceEnd) {
@@ -306,19 +322,22 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                 const se = sourceEnd === undefined ? this.length : sourceEnd;
                 let copied = 0;
                 for (let i = ss; i < se && ts + copied < target.length; i++) {
-                    target._bytes[ts + copied] = this._bytes[i];
-                    target[ts + copied] = this._bytes[i];
+                    target[ts + copied] = this[i];
                     copied++;
                 }
                 return copied;
             }
-            readUInt8(offset) { return this._bytes[offset || 0]; }
-            writeUInt8(val, offset) { const o = offset || 0; this._bytes[o] = val & 0xff; this[o] = this._bytes[o]; return o + 1; }
+            readUInt8(offset) { return this[offset || 0]; }
+            writeUInt8(val, offset) { const o = offset || 0; this[o] = val & 0xff; return o + 1; }
+            readUInt16BE(offset) { const o = offset || 0; return (this[o] << 8) | this[o + 1]; }
+            writeUInt16BE(val, offset) { const o = offset || 0; this[o] = (val >>> 8) & 0xff; this[o + 1] = val & 0xff; return o + 2; }
             readUInt32BE(offset) {
                 const o = offset || 0;
-                return ((this._bytes[o] << 24) | (this._bytes[o + 1] << 16) | (this._bytes[o + 2] << 8) | this._bytes[o + 3]) >>> 0;
+                return ((this[o] << 24) | (this[o + 1] << 16) | (this[o + 2] << 8) | this[o + 3]) >>> 0;
             }
+            writeUInt32BE(val, offset) { const o = offset || 0; this[o] = (val >>> 24) & 0xff; this[o + 1] = (val >>> 16) & 0xff; this[o + 2] = (val >>> 8) & 0xff; this[o + 3] = val & 0xff; return o + 4; }
         }
+        Object.defineProperty(Buffer, Symbol.species, { value: Buffer });
         globalThis.Buffer = Buffer;
         globalThis.__nodeModules.buffer = { Buffer };
 
@@ -365,20 +384,36 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                 super();
                 this.highWaterMark = (opts && opts.highWaterMark) || 16384;
                 this._buffered = 0;
+                this._needDrain = false;
                 this._writeFn = opts && opts.write;
                 this.writableEnded = false;
             }
             write(chunk, cb) {
                 const len = chunk && chunk.length ? chunk.length : 1;
                 this._buffered += len;
-                const finish = () => {
+                const canContinue = this._buffered < this.highWaterMark;
+                if (!canContinue) this._needDrain = true;
+                let finished = false;
+                const finish = (error) => {
+                    if (finished) return;
+                    finished = true;
                     this._buffered = Math.max(0, this._buffered - len);
-                    if (this._buffered < this.highWaterMark) this.emit("drain");
-                    if (typeof cb === "function") cb();
+                    if (this._needDrain && this._buffered < this.highWaterMark) {
+                        this._needDrain = false;
+                        this.emit("drain");
+                    }
+                    if (error !== undefined && error !== null) this.emit("error", error);
+                    if (typeof cb === "function") {
+                        if (error === undefined || error === null) cb();
+                        else cb(error);
+                    }
                 };
-                if (typeof this._writeFn === "function") this._writeFn(chunk, "utf8", finish);
-                else finish();
-                return this._buffered < this.highWaterMark;
+                const write = typeof this._writeFn === "function" ? this._writeFn : this._write;
+                if (typeof write === "function") {
+                    try { write.call(this, chunk, "utf8", finish); }
+                    catch (error) { finish(error); }
+                } else finish();
+                return canContinue;
             }
             end(chunk, cb) {
                 if (chunk !== undefined) this.write(chunk);

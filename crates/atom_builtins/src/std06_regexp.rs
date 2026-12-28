@@ -117,8 +117,11 @@ enum Atom {
         negated: bool,
         ranges: Vec<(u16, u16)>,
         digits: bool,
+        nondigits: bool,
         words: bool,
+        nonwords: bool,
         spaces: bool,
+        nonspaces: bool,
     },
     AnchorStart,
     AnchorEnd,
@@ -337,6 +340,7 @@ impl<'a> Parser<'a> {
             b'n' if esc < 128 => Ok(Atom::Literal(b'\n' as u16)),
             b'r' if esc < 128 => Ok(Atom::Literal(b'\r' as u16)),
             b't' if esc < 128 => Ok(Atom::Literal(b'\t' as u16)),
+            b'0' if esc < 128 => Ok(Atom::Literal(0)),
             b'1'..=b'9' if esc < 128 => {
                 let mut idx = (esc - b'0' as u16) as usize;
                 while let Some(next) = self.peek() {
@@ -350,7 +354,7 @@ impl<'a> Parser<'a> {
                 Ok(Atom::Backref(idx))
             }
             b'x' if esc < 128 => Ok(Atom::Literal(self.read_hex(2)?)),
-            b'u' if esc < 128 => Ok(Atom::Literal(self.read_hex(4)?)),
+            b'u' if esc < 128 => Ok(Atom::Literal(self.read_unicode_escape()?)),
             _ => Ok(Atom::Literal(esc)),
         }
     }
@@ -372,6 +376,37 @@ impl<'a> Parser<'a> {
         Ok(val)
     }
 
+    fn read_unicode_escape(&mut self) -> Result<u16, HostError> {
+        if self.peek() != Some(b'{' as u16) {
+            return self.read_hex(4);
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut code_point = 0u32;
+        while let Some(unit) = self.peek() {
+            let Some(digit) = char::from_u32(u32::from(unit)).and_then(|ch| ch.to_digit(16)) else {
+                break;
+            };
+            if self.pos - start == 6 {
+                return Err(HostError::SyntaxError("Invalid Unicode escape".to_string()));
+            }
+            code_point = code_point
+                .checked_mul(16)
+                .and_then(|value| value.checked_add(digit))
+                .ok_or_else(|| HostError::SyntaxError("Invalid Unicode escape".to_string()))?;
+            self.pos += 1;
+        }
+        if self.pos == start || self.peek() != Some(b'}' as u16) || code_point > 0x10FFFF {
+            return Err(HostError::SyntaxError("Invalid Unicode escape".to_string()));
+        }
+        self.pos += 1;
+        u16::try_from(code_point).map_err(|_| {
+            HostError::SyntaxError(
+                "Unicode code point escapes above U+FFFF are not supported".to_string(),
+            )
+        })
+    }
+
     fn parse_char_class(&mut self) -> Result<Atom, HostError> {
         let negated = if self.peek() == Some(b'^' as u16) {
             self.pos += 1;
@@ -381,8 +416,11 @@ impl<'a> Parser<'a> {
         };
         let mut ranges = Vec::new();
         let mut digits = false;
+        let mut nondigits = false;
         let mut words = false;
+        let mut nonwords = false;
         let mut spaces = false;
+        let mut nonspaces = false;
         while let Some(c) = self.peek() {
             if c == b']' as u16 {
                 self.pos += 1;
@@ -390,54 +428,44 @@ impl<'a> Parser<'a> {
                     negated,
                     ranges,
                     digits,
+                    nondigits,
                     words,
+                    nonwords,
                     spaces,
+                    nonspaces,
                 });
             }
-            let start = if c == b'\\' as u16 {
-                self.pos += 1;
-                match self.peek() {
-                    Some(e) if e == b'd' as u16 => {
-                        self.pos += 1;
-                        digits = true;
-                        continue;
-                    }
-                    Some(e) if e == b'w' as u16 => {
-                        self.pos += 1;
-                        words = true;
-                        continue;
-                    }
-                    Some(e) if e == b's' as u16 => {
-                        self.pos += 1;
-                        spaces = true;
-                        continue;
-                    }
-                    Some(e) => {
-                        self.pos += 1;
-                        e
-                    }
-                    None => {
-                        return Err(HostError::SyntaxError(
-                            "Unterminated character class".to_string(),
-                        ));
-                    }
-                }
-            } else {
-                self.pos += 1;
-                c
+            let Some(start) = self.parse_class_char(
+                &mut digits,
+                &mut nondigits,
+                &mut words,
+                &mut nonwords,
+                &mut spaces,
+                &mut nonspaces,
+            )?
+            else {
+                continue;
             };
             if self.peek() == Some(b'-' as u16)
                 && self.units.get(self.pos + 1).copied() != Some(b']' as u16)
             {
                 self.pos += 1;
                 let end = self
-                    .peek()
-                    .ok_or_else(|| HostError::SyntaxError("Unterminated class".to_string()))?;
-                self.pos += 1;
+                    .parse_class_char(
+                        &mut digits,
+                        &mut nondigits,
+                        &mut words,
+                        &mut nonwords,
+                        &mut spaces,
+                        &mut nonspaces,
+                    )?
+                    .ok_or_else(|| {
+                        HostError::SyntaxError("Invalid character class range".to_string())
+                    })?;
                 if end < start {
-                    return Err(HostError::SyntaxError(
-                        "Range out of order in character class".to_string(),
-                    ));
+                    return Err(HostError::SyntaxError(format!(
+                        "Range out of order in character class: U+{start:04X} > U+{end:04X}"
+                    )));
                 }
                 ranges.push((start, end));
             } else {
@@ -447,6 +475,68 @@ impl<'a> Parser<'a> {
         Err(HostError::SyntaxError(
             "Unterminated character class".to_string(),
         ))
+    }
+
+    fn parse_class_char(
+        &mut self,
+        digits: &mut bool,
+        nondigits: &mut bool,
+        words: &mut bool,
+        nonwords: &mut bool,
+        spaces: &mut bool,
+        nonspaces: &mut bool,
+    ) -> Result<Option<u16>, HostError> {
+        let Some(ch) = self.peek() else {
+            return Err(HostError::SyntaxError(
+                "Unterminated character class".to_string(),
+            ));
+        };
+        self.pos += 1;
+        if ch != b'\\' as u16 {
+            return Ok(Some(ch));
+        }
+        let Some(escape) = self.peek() else {
+            return Err(HostError::SyntaxError(
+                "Unterminated character class".to_string(),
+            ));
+        };
+        self.pos += 1;
+        match escape as u8 {
+            b'd' if escape < 128 => {
+                *digits = true;
+                Ok(None)
+            }
+            b'D' if escape < 128 => {
+                *nondigits = true;
+                Ok(None)
+            }
+            b'w' if escape < 128 => {
+                *words = true;
+                Ok(None)
+            }
+            b'W' if escape < 128 => {
+                *nonwords = true;
+                Ok(None)
+            }
+            b's' if escape < 128 => {
+                *spaces = true;
+                Ok(None)
+            }
+            b'S' if escape < 128 => {
+                *nonspaces = true;
+                Ok(None)
+            }
+            b'x' if escape < 128 => Ok(Some(self.read_hex(2)?)),
+            b'u' if escape < 128 => Ok(Some(self.read_unicode_escape()?)),
+            b'b' if escape < 128 => Ok(Some(0x0008)),
+            b'n' if escape < 128 => Ok(Some(b'\n' as u16)),
+            b'r' if escape < 128 => Ok(Some(b'\r' as u16)),
+            b't' if escape < 128 => Ok(Some(b'\t' as u16)),
+            b'f' if escape < 128 => Ok(Some(0x000C)),
+            b'v' if escape < 128 => Ok(Some(0x000B)),
+            b'0' if escape < 128 => Ok(Some(0)),
+            _ => Ok(Some(escape)),
+        }
     }
 
     fn parse_group(&mut self) -> Result<Atom, HostError> {
@@ -546,12 +636,18 @@ fn match_atom_char(atom: &Atom, u: u16, flags: &RegExpFlags) -> bool {
             negated,
             ranges,
             digits,
+            nondigits,
             words,
+            nonwords,
             spaces,
+            nonspaces,
         } => {
             let mut matched = (*digits && (0x30..=0x39).contains(&u))
+                || (*nondigits && !(0x30..=0x39).contains(&u))
                 || (*words && is_word_unit(u))
-                || (*spaces && is_space_unit(u));
+                || (*nonwords && !is_word_unit(u))
+                || (*spaces && is_space_unit(u))
+                || (*nonspaces && !is_space_unit(u));
             if !matched {
                 for &(lo, hi) in ranges {
                     let uc = if flags.ignore_case { fold_case(u) } else { u };
@@ -879,7 +975,7 @@ fn exec_internal(
         return Ok(None);
     }
     let max_start = if flags.sticky { last_idx } else { input.len() };
-    let mut found: Option<(usize, usize, Vec<Option<(usize, usize)>>, Vec<(usize, String)>)> = None;
+    let mut found: Option<ExecMatch> = None;
     {
         let cell = host.heap().get(id).expect("alive");
         let HeapCell::Builtin(b) = cell.data() else {

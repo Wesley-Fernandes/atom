@@ -40,6 +40,7 @@ impl Emitter {
     }
 
     /// `mov edx, imm32` (zera a parte alta de `rdx`).
+    #[allow(dead_code)]
     pub(crate) fn mov_edx_imm32(&mut self, imm: u32) {
         self.raw(&[0xBA]);
         self.bytes.extend_from_slice(&imm.to_le_bytes());

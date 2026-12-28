@@ -6,10 +6,7 @@ use crate::std05_collections::{MapData, SetData, payload_ref};
 pub(crate) const ITER_ITEMS: &str = "\0iter_items";
 const ITER_INDEX: &str = "\0iter_index";
 
-fn collection_items_array(
-    host: &mut dyn BuiltinHost,
-    items: &[Value],
-) -> Result<Value, HostError> {
+fn collection_items_array(host: &mut dyn BuiltinHost, items: &[Value]) -> Result<Value, HostError> {
     let array = host.alloc_array(items.len())?;
     let guard = host.roots().pin(array);
     for (index, &item) in items.iter().enumerate() {
@@ -19,10 +16,7 @@ fn collection_items_array(
     Ok(array)
 }
 
-fn make_collection_iterator(
-    host: &mut dyn BuiltinHost,
-    items: Value,
-) -> Result<Value, HostError> {
+fn make_collection_iterator(host: &mut dyn BuiltinHost, items: Value) -> Result<Value, HostError> {
     let items_guard = host.roots().pin(items);
     let proto = host.intrinsics().object_proto;
     let iter = host.alloc_object(proto)?;
@@ -40,7 +34,8 @@ fn make_collection_iterator(
     let next_guard = host.roots().pin(next);
     host.define_own_property(iter, &key("next"), hidden(next))?;
     drop(next_guard);
-    let self_iter = host.register_native("Symbol(Symbol.iterator)", 0, false, collection_iter_self)?;
+    let self_iter =
+        host.register_native("Symbol(Symbol.iterator)", 0, false, collection_iter_self)?;
     let self_guard = host.roots().pin(self_iter);
     host.define_own_property(iter, &key("Symbol(Symbol.iterator)"), hidden(self_iter))?;
     drop(self_guard);

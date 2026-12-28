@@ -389,10 +389,8 @@ impl Interpreter {
         self.jit.direct_depth += 1;
         let compiled = target.compiled.clone();
         let outcome = if compiled.uses_runtime {
-            let compiler = std::mem::replace(
-                &mut self.jit.compiler,
-                JitCompiler::with_force_deopt(false),
-            );
+            let compiler =
+                std::mem::replace(&mut self.jit.compiler, JitCompiler::with_force_deopt(false));
             let ran = {
                 let mut host = InterpJitHost {
                     interp: self,
@@ -432,9 +430,7 @@ impl Interpreter {
 
     /// Tenta executar o frame do topo pelo JIT. Retorna `None` para continuar
     /// no interpretador, ou `Some(resultado)` quando o frame terminou.
-    pub(crate) fn try_jit_top_frame(
-        &mut self,
-    ) -> Result<Option<Option<Value>>, RuntimeError> {
+    pub(crate) fn try_jit_top_frame(&mut self) -> Result<Option<Option<Value>>, RuntimeError> {
         if !self.jit.enabled {
             return Ok(None);
         }
@@ -471,10 +467,8 @@ impl Interpreter {
             // O host empresta o interpretador inteiro; o compilador sai por
             // empréstimo temporário (só carrega `force_deopt`).
             let force_deopt = self.jit.compiler.force_deopt;
-            let compiler = std::mem::replace(
-                &mut self.jit.compiler,
-                JitCompiler::with_force_deopt(false),
-            );
+            let compiler =
+                std::mem::replace(&mut self.jit.compiler, JitCompiler::with_force_deopt(false));
             let outcome = {
                 let mut host = InterpJitHost {
                     interp: self,
@@ -549,35 +543,33 @@ impl Interpreter {
         };
         match action {
             OsrAction::None => Ok(()),
-            OsrAction::Compile => {
-                match self.jit.compiler.compile_osr(&function, target as usize) {
-                    Ok(code) => {
-                        let compiled = Rc::new(code);
-                        self.jit.stats.osr_compiled += 1;
-                        self.jit.osr.insert(
-                            key,
-                            OsrEntry {
-                                function,
-                                hits: 0,
-                                state: OsrState::Compiled(compiled.clone()),
-                            },
-                        );
-                        self.run_osr(key, &compiled)
-                    }
-                    Err(_) => {
-                        self.jit.stats.fallbacks += 1;
-                        self.jit.osr.insert(
-                            key,
-                            OsrEntry {
-                                function,
-                                hits: 0,
-                                state: OsrState::Disabled,
-                            },
-                        );
-                        Ok(())
-                    }
+            OsrAction::Compile => match self.jit.compiler.compile_osr(&function, target as usize) {
+                Ok(code) => {
+                    let compiled = Rc::new(code);
+                    self.jit.stats.osr_compiled += 1;
+                    self.jit.osr.insert(
+                        key,
+                        OsrEntry {
+                            function,
+                            hits: 0,
+                            state: OsrState::Compiled(compiled.clone()),
+                        },
+                    );
+                    self.run_osr(key, &compiled)
                 }
-            }
+                Err(_) => {
+                    self.jit.stats.fallbacks += 1;
+                    self.jit.osr.insert(
+                        key,
+                        OsrEntry {
+                            function,
+                            hits: 0,
+                            state: OsrState::Disabled,
+                        },
+                    );
+                    Ok(())
+                }
+            },
             OsrAction::Run(compiled) => self.run_osr(key, &compiled),
         }
     }
@@ -607,7 +599,9 @@ impl Interpreter {
                 return Ok(());
             }
             let reg_count = usize::from(frame.function().reg_count);
-            if compiled.register_count <= 1 + reg_count || compiled.acc_slot >= compiled.register_count {
+            if compiled.register_count <= 1 + reg_count
+                || compiled.acc_slot >= compiled.register_count
+            {
                 valid = false;
             }
             if valid {
@@ -654,10 +648,7 @@ impl Interpreter {
                         if meta.entry_regs.contains(&register)
                             || meta.written_regs.contains(&register)
                         {
-                            let raw = regs
-                                .get(1 + usize::from(register))
-                                .copied()
-                                .unwrap_or(0);
+                            let raw = regs.get(1 + usize::from(register)).copied().unwrap_or(0);
                             if !frame.set_register(register, i64_to_value(raw)) {
                                 disable = true;
                             }

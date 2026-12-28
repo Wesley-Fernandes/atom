@@ -3,6 +3,7 @@
 //! Suporta `atom <arquivo>`, `atom -e <código>`, `atom -p <código>`,
 //! `atom init`, `atom i <pkg>`, `atom rm <pkg>`, `atom watch [--hot] <entrada>` e REPL interativo.
 
+mod app;
 mod pkg;
 
 use std::io::{self, BufRead, Write};
@@ -16,10 +17,13 @@ use atom_runtime::watch::{ChildSupervisor, WatchState, hot_reload_module};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliAction {
     Help,
+    Version,
     Repl,
     Init,
+    Build,
     Install {
         packages: Vec<String>,
+        dev: bool,
     },
     Remove {
         packages: Vec<String>,
@@ -42,6 +46,12 @@ enum CliAction {
         entry: String,
         hot: bool,
         env_files: Vec<PathBuf>,
+    },
+    App {
+        dir: String,
+        out: Option<String>,
+        entry: Option<String>,
+        terminal: bool,
     },
 }
 
@@ -72,13 +82,24 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
 
     match rest[0].as_str() {
         "help" | "-h" | "--help" => Ok(CliAction::Help),
+        "version" | "-v" | "--version" => Ok(CliAction::Version),
         "init" => Ok(CliAction::Init),
-        "i" | "install" | "add" => Ok(CliAction::Install {
-            packages: rest[1..].to_vec(),
-        }),
+        "i" | "install" | "add" => {
+            let mut packages = Vec::new();
+            let mut dev = false;
+            for arg in &rest[1..] {
+                if arg == "-D" || arg == "--save-dev" {
+                    dev = true;
+                } else {
+                    packages.push(arg.clone());
+                }
+            }
+            Ok(CliAction::Install { packages, dev })
+        }
         "rm" | "remove" | "uninstall" => Ok(CliAction::Remove {
             packages: rest[1..].to_vec(),
         }),
+        "build" => Ok(CliAction::Build),
         "run" => Ok(CliAction::RunScript {
             script: rest.get(1).cloned(),
             args: if rest.len() > 2 {
@@ -105,6 +126,47 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 code,
                 print: true,
                 bench,
+            })
+        }
+        "app" => {
+            let mut dir: Option<String> = None;
+            let mut out: Option<String> = None;
+            let mut entry: Option<String> = None;
+            let mut terminal = false;
+            let mut j = 1;
+            while j < rest.len() {
+                let arg = rest[j].as_str();
+                if arg == "--terminal" {
+                    terminal = true;
+                } else if arg == "--out" || arg == "-o" || arg == "--entry" {
+                    j += 1;
+                    let val = rest
+                        .get(j)
+                        .ok_or_else(|| format!("Falta valor apos {arg}"))?
+                        .clone();
+                    if arg == "--entry" {
+                        entry = Some(val);
+                    } else {
+                        out = Some(val);
+                    }
+                } else if let Some(val) = arg.strip_prefix("--out=") {
+                    out = Some(val.to_string());
+                } else if let Some(val) = arg.strip_prefix("--entry=") {
+                    entry = Some(val.to_string());
+                } else if arg.starts_with('-') {
+                    return Err(format!("Opcao desconhecida para 'atom app': {arg}"));
+                } else if dir.is_none() {
+                    dir = Some(arg.to_string());
+                } else {
+                    return Err(format!("Argumento inesperado para 'atom app': {arg}"));
+                }
+                j += 1;
+            }
+            Ok(CliAction::App {
+                dir: dir.unwrap_or_else(|| ".".to_string()),
+                out,
+                entry,
+                terminal,
             })
         }
         "watch" => {
@@ -149,17 +211,23 @@ fn print_help() {
 
 Comandos:
   help, -h, --help                 Mostra esta ajuda
+  version, -v, --version           Exibe a versão do ATOM
   <arquivo.ts|arquivo.js>          Executa um arquivo
   (sem comando)                    Inicia o REPL
   -e, --eval <código>              Avalia código
   -p, --print <código>             Avalia e imprime o resultado
   init                             Cria os arquivos iniciais do projeto
-  install, i, add <pacotes...>     Instala pacotes
+  install, i, add [-D|--save-dev] <pacotes...>
+                                   Instala pacotes (-D salva em devDependencies)
   remove, rm, uninstall <pacotes...>
                                    Remove pacotes
+  build                            Transpila o projeto para dist/
   run [script] [args...]           Executa um script do package.json
   start, dev, test [args...]       Atalhos para scripts do package.json
   watch [--hot] <entrada>          Executa e observa um arquivo
+  app [--terminal] [--entry <arquivo>] [--out <exe>] [dir]
+                                   Empacota um diretorio buildado (ex.: dist/) em
+                                   um executavel console autocontido
 
 Opções:
   --env-file <caminho>             Carrega variáveis de ambiente de um arquivo
@@ -293,6 +361,9 @@ fn run_watch(entry: &str, hot: bool, env_files: Vec<PathBuf>) -> i32 {
 }
 
 fn main() {
+    if let Some(code) = app::try_run_embedded() {
+        std::process::exit(code);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = match parse_args(&args) {
         Ok(a) => a,
@@ -306,6 +377,7 @@ fn main() {
 
     match action {
         CliAction::Help => print_help(),
+        CliAction::Version => println!("atom {}", env!("CARGO_PKG_VERSION")),
         CliAction::Repl => {
             let mut rt = AtomRuntime::new(cache_dir).expect("runtime");
             atom_node::install_node_compat(&mut rt.ctx).expect("node_compat");
@@ -318,9 +390,16 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        CliAction::Install { packages } => {
+        CliAction::Build => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            if let Err(err) = pkg::cmd_install(&cwd, &packages) {
+            if let Err(err) = pkg::cmd_build(&cwd) {
+                eprintln!("atom build: {err}");
+                std::process::exit(1);
+            }
+        }
+        CliAction::Install { packages, dev } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if let Err(err) = pkg::cmd_install(&cwd, &packages, dev) {
                 eprintln!("atom install: {err}");
                 std::process::exit(1);
             }
@@ -390,6 +469,24 @@ fn main() {
         } => {
             std::process::exit(run_watch(&entry, hot, env_files));
         }
+        CliAction::App {
+            dir,
+            out,
+            entry,
+            terminal,
+        } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if let Err(err) = app::cmd_app(
+                &cwd,
+                Path::new(&dir),
+                out.as_deref().map(Path::new),
+                entry.as_deref(),
+                terminal,
+            ) {
+                eprintln!("atom app: {err}");
+                std::process::exit(1);
+            }
+        }
     }
     let _ = Duration::from_millis(0);
 }
@@ -403,6 +500,12 @@ mod tests {
         assert_eq!(parse_args(&["help".into()]).unwrap(), CliAction::Help);
         assert_eq!(parse_args(&["-h".into()]).unwrap(), CliAction::Help);
         assert_eq!(parse_args(&["--help".into()]).unwrap(), CliAction::Help);
+        assert_eq!(parse_args(&["version".into()]).unwrap(), CliAction::Version);
+        assert_eq!(parse_args(&["-v".into()]).unwrap(), CliAction::Version);
+        assert_eq!(
+            parse_args(&["--version".into()]).unwrap(),
+            CliAction::Version
+        );
         assert_eq!(parse_args(&[]).unwrap(), CliAction::Repl);
         assert_eq!(
             parse_args(&["-e".into(), "1+1".into()]).unwrap(),
@@ -449,9 +552,24 @@ mod tests {
         assert_eq!(
             parse_args(&["i".into(), "express".into()]).unwrap(),
             CliAction::Install {
-                packages: vec!["express".into()]
+                packages: vec!["express".into()],
+                dev: false
             }
         );
+        assert_eq!(
+            parse_args(&[
+                "install".into(),
+                "-D".into(),
+                "vite".into(),
+                "--save-dev".into()
+            ])
+            .unwrap(),
+            CliAction::Install {
+                packages: vec!["vite".into()],
+                dev: true
+            }
+        );
+        assert_eq!(parse_args(&["build".into()]).unwrap(), CliAction::Build);
         assert_eq!(
             parse_args(&["rm".into(), "express".into()]).unwrap(),
             CliAction::Remove {
@@ -470,6 +588,31 @@ mod tests {
             CliAction::RunScript {
                 script: Some("start".into()),
                 args: vec![]
+            }
+        );
+        assert_eq!(
+            parse_args(&["app".into(), "--terminal".into(), "./dist".into()]).unwrap(),
+            CliAction::App {
+                dir: "./dist".into(),
+                out: None,
+                entry: None,
+                terminal: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&[
+                "app".into(),
+                "./dist".into(),
+                "--out=api.exe".into(),
+                "--entry".into(),
+                "server.js".into()
+            ])
+            .unwrap(),
+            CliAction::App {
+                dir: "./dist".into(),
+                out: Some("api.exe".into()),
+                entry: Some("server.js".into()),
+                terminal: false,
             }
         );
     }

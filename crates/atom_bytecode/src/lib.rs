@@ -14,9 +14,7 @@ mod op;
 #[cfg(test)]
 mod tests;
 
-pub use asm::{
-    BytecodeBuilder, decode_instruction, decode_verified, read_u16, read_u32,
-};
+pub use asm::{BytecodeBuilder, decode_instruction, decode_verified, read_u16, read_u32};
 pub use chunk::{Constant, ExceptionEntry, FunctionInfo, SourcePosition, escape_utf16};
 pub use disasm::{disassemble, verify};
 pub use op::{Op, OperandKind, instruction_len, operands};

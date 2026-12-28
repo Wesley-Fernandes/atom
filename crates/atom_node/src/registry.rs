@@ -5,9 +5,12 @@ pub fn install_node_require(ctx: &mut VmContext) -> Result<(), VmError> {
     ctx.eval_script(
         r#"
         globalThis.__nodeModules = globalThis.__nodeModules || {};
+        globalThis.global = globalThis;
         globalThis.require = function require(id) {
             const raw = String(id);
-            const name = raw.startsWith("node:") ? raw.slice(5) : raw;
+            const name = raw.startsWith("node:") || raw.startsWith("atom:")
+                ? raw.slice(5)
+                : raw;
             if (Object.prototype.hasOwnProperty.call(globalThis.__nodeModules, name)) {
                 return globalThis.__nodeModules[name];
             }

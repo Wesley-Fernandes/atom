@@ -1,0 +1,20 @@
+{
+  "createdAt": "2026-12-27T16:03:50.415Z",
+  "runtimes": {
+    "node": "v26.15.0 (--jitless)"
+  },
+  "node": [
+    {
+      "title": "Map/Set (tabelas hash)",
+      "description": "Inserção, lookup e iteração em Map e Set.",
+      "execution_time": 407,
+      "result": 3899999499500
+    },
+    {
+      "title": "TypedArray (inteiros 32 bits)",
+      "description": "Escrita e soma em Uint32Array.",
+      "execution_time": 548,
+      "result": 149999985000000
+    }
+  ]
+}

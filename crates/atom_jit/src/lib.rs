@@ -13,8 +13,7 @@ mod tests;
 
 pub use baseline::{CompiledJitFunction, JitCompiler, OptPassSummary, SpeculationPlan};
 pub use stackmap::{
-    DeoptMetadata, ExitValueKind, JitExecOutcome, LiveSite, OsrEntry, OsrMeta, SlotKind,
-    StackMap,
+    DeoptMetadata, ExitValueKind, JitExecOutcome, LiveSite, OsrEntry, OsrMeta, SlotKind, StackMap,
 };
 pub use wx_memory::ExecutableCode;
 
@@ -118,7 +117,7 @@ pub struct JitHostRuntime;
 impl JitHostRuntime {
     /// Executa `f` com uma tabela de runtime na pilha que empresta `host`.
     /// Nada é alocado no heap; a tabela só vale durante `f`.
-    pub fn with<R>(host: &mut dyn JitHost, f: impl FnOnce(*const JitRuntime) -> R) -> R {
+    pub fn with<R>(host: &mut dyn JitHost, f: impl FnOnce(&JitRuntime) -> R) -> R {
         let mut cell = HostCell { host };
         let ctx = (&mut cell as *mut HostCell<'_>).cast::<c_void>();
         let probe = 0u8;

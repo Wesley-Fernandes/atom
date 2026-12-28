@@ -557,6 +557,9 @@ impl BuiltinHost for TestHost {
         self.next_sym += 1;
         id
     }
+    fn eval_expression(&mut self, _source: &str) -> Result<Value, HostError> {
+        Ok(Value::UNDEFINED)
+    }
     fn eval_script(&mut self, _source: &str) -> Result<Value, HostError> {
         Ok(Value::UNDEFINED)
     }

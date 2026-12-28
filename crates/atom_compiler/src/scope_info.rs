@@ -124,6 +124,9 @@ impl ScopeContext {
         }
         let mut decl_bindings = HashMap::new();
         for binding in &analysis.bindings {
+            for span in &binding.declarations {
+                decl_bindings.entry(span_key(*span)).or_insert(binding.id);
+            }
             decl_bindings
                 .entry(span_key(binding.span))
                 .or_insert(binding.id);
@@ -242,10 +245,7 @@ impl ScopeContext {
     }
 
     fn scope_index(&self, id: ScopeId) -> Option<usize> {
-        self.analysis
-            .scopes
-            .iter()
-            .position(|scope| scope.id == id)
+        self.analysis.scopes.iter().position(|scope| scope.id == id)
     }
 
     pub(crate) fn children_of(&self, id: ScopeId) -> &[ScopeId] {
@@ -257,20 +257,20 @@ impl ScopeContext {
 
     /// Escopo de função/arrow cujo span é exatamente `span`.
     pub(crate) fn function_scope_at(&self, span: Span) -> Option<ScopeId> {
-        self.scopes_by_span.get(&span_key(span))?.iter().copied().find(
-            |id| {
-                matches!(
-                    self.scope(*id).kind,
-                    ScopeKind::Function | ScopeKind::Arrow
-                )
-            },
-        )
+        self.scopes_by_span
+            .get(&span_key(span))?
+            .iter()
+            .copied()
+            .find(|id| matches!(self.scope(*id).kind, ScopeKind::Function | ScopeKind::Arrow))
     }
 
     /// Escopo de bloco/laço/switch cujo span é exatamente `span`.
     pub(crate) fn block_scope_at(&self, span: Span) -> Option<ScopeId> {
-        self.scopes_by_span.get(&span_key(span))?.iter().copied().find(
-            |id| {
+        self.scopes_by_span
+            .get(&span_key(span))?
+            .iter()
+            .copied()
+            .find(|id| {
                 !matches!(
                     self.scope(*id).kind,
                     ScopeKind::Function
@@ -279,8 +279,7 @@ impl ScopeContext {
                         | ScopeKind::Class
                         | ScopeKind::ClassStaticBlock
                 )
-            },
-        )
+            })
     }
 
     pub(crate) fn binding_of_ref(&self, span: Span) -> Option<BindingId> {
@@ -307,11 +306,7 @@ impl ScopeContext {
             .unwrap_or(0)
     }
 
-    pub(crate) fn binding_in_scope_by_name(
-        &self,
-        scope: ScopeId,
-        name: &str,
-    ) -> Option<BindingId> {
+    pub(crate) fn binding_in_scope_by_name(&self, scope: ScopeId, name: &str) -> Option<BindingId> {
         self.scope(scope)
             .bindings
             .iter()
@@ -529,8 +524,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 });
                 self.unit_uses_arguments =
                     !is_arrow && ctx.has_named_ref_in_span(span, "arguments");
-                self.unit_has_env =
-                    root_has_env || (self.unit_uses_arguments && !is_arrow);
+                self.unit_has_env = root_has_env || (self.unit_uses_arguments && !is_arrow);
                 if root_has_slot_env {
                     self.unit_env_key = ctx.scope_key(scope);
                     self.unit_env_slots = ctx.scope_slot_count(scope);
@@ -602,10 +596,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 self.emit_at(Op::StoreReg, &[u32::from(local.reg)]);
             }
             BindingLoc::Slot(slot) => {
-                self.emit_at(
-                    Op::InitSlot,
-                    &[u32::from(slot.key), u32::from(slot.slot)],
-                );
+                self.emit_at(Op::InitSlot, &[u32::from(slot.key), u32::from(slot.slot)]);
             }
         }
     }

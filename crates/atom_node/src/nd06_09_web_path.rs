@@ -132,6 +132,10 @@ pub fn install_nd06_09(ctx: &mut VmContext) -> Result<(), VmError> {
                 this._entries.push([String(name), String(value)]);
             }
             delete(name) { this._entries = this._entries.filter(([k]) => k !== name); }
+            entries() { return this._entries.map(([k, v]) => [k, v])[Symbol.iterator](); }
+            keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
+            values() { return this._entries.map(([, v]) => v)[Symbol.iterator](); }
+            [Symbol.iterator]() { return this.entries()[Symbol.iterator](); }
             toString() {
                 return this._entries.map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
             }

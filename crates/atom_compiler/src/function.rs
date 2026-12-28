@@ -32,7 +32,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         inner.in_function = true;
         inner.in_generator = func.generator || func.r#async;
         inner.lower_await = func.r#async;
-        inner.builder.is_generator = func.generator || func.r#async;
+        inner.builder.is_generator = func.generator;
         inner.builder.is_async = func.r#async;
         inner.builder.is_arrow = kind == FnKind::Arrow;
         inner.builder.is_constructor =
@@ -83,7 +83,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
         inner.in_function = true;
         inner.in_generator = arrow.r#async;
         inner.lower_await = arrow.r#async;
-        inner.builder.is_generator = arrow.r#async;
+        inner.builder.is_generator = false;
         inner.builder.is_async = arrow.r#async;
         inner.builder.is_arrow = true;
         let param_count = arrow.params.items.len() + usize::from(arrow.params.rest.is_some());
@@ -155,10 +155,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 Some(BindingLoc::Reg(_)) => continue,
                 Some(BindingLoc::Slot(slot)) => {
                     self.emit_at(Op::LoadUndefined, &[]);
-                    self.emit_at(
-                        Op::InitSlot,
-                        &[u32::from(slot.key), u32::from(slot.slot)],
-                    );
+                    self.emit_at(Op::InitSlot, &[u32::from(slot.key), u32::from(slot.slot)]);
                 }
                 None => {
                     let index = self.name(&name);

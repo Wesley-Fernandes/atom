@@ -202,21 +202,18 @@ pub fn compile_expression(source: &str) -> Result<Rc<FunctionInfo>, CompileError
         atom_parser::analyze_scopes(&parsed.program),
         source,
     ));
-    let expression = parsed
-        .program
-        .body
-        .first()
-        .and_then(|statement| match statement {
-            oxc_ast::ast::Statement::ExpressionStatement(stmt) => {
-                Some(compile_expression_node(
-                    source,
-                    &stmt.expression,
-                    Some(scope_ctx),
-                ))
-            }
-            _ => None,
-        })
-        .ok_or_else(|| CompileError::new("esperado uma expressão"))??;
+    let expression =
+        parsed
+            .program
+            .body
+            .first()
+            .and_then(|statement| match statement {
+                oxc_ast::ast::Statement::ExpressionStatement(stmt) => Some(
+                    compile_expression_node(source, &stmt.expression, Some(scope_ctx)),
+                ),
+                _ => None,
+            })
+            .ok_or_else(|| CompileError::new("esperado uma expressão"))??;
     Ok(expression)
 }
 

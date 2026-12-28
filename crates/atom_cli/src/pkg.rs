@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use atom_parser::{Language, SourceKind, transpile};
+use atom_runtime::loader::{ModuleKind, detect_module_kind};
+
 /// Inicializa um projeto JS/TS com `package.json`, `index.ts` e `.gitignore` (`atom init`).
 pub fn cmd_init(dir: &Path) -> Result<(), String> {
     let folder_name = dir
@@ -46,7 +49,7 @@ pub fn cmd_init(dir: &Path) -> Result<(), String> {
 }
 
 /// Instala pacotes do registro npm (`atom i <pkg>` ou `atom i` para ler `package.json`).
-pub fn cmd_install(dir: &Path, packages: &[String]) -> Result<(), String> {
+pub fn cmd_install(dir: &Path, packages: &[String], dev: bool) -> Result<(), String> {
     let mut visited = HashSet::new();
     let pkg_path = dir.join("package.json");
 
@@ -57,11 +60,12 @@ pub fn cmd_install(dir: &Path, packages: &[String]) -> Result<(), String> {
         let raw = std::fs::read_to_string(&pkg_path)
             .map_err(|e| format!("Falha ao ler package.json: {e}"))?;
         let deps = extract_object_map(&raw, "dependencies");
-        if deps.is_empty() {
+        let dev_deps = extract_object_map(&raw, "devDependencies");
+        if deps.is_empty() && dev_deps.is_empty() {
             println!("Nenhuma dependencia em package.json.");
             return Ok(());
         }
-        for name in deps.keys() {
+        for name in deps.keys().chain(dev_deps.keys()) {
             install_recursive(dir, name, &mut visited)?;
         }
         return Ok(());
@@ -75,7 +79,12 @@ pub fn cmd_install(dir: &Path, packages: &[String]) -> Result<(), String> {
     }
 
     if pkg_path.is_file() {
-        update_package_json_deps(&pkg_path, &installed_versions, false)?;
+        let section = if dev {
+            "devDependencies"
+        } else {
+            "dependencies"
+        };
+        update_package_json_deps(&pkg_path, &installed_versions, section, false)?;
     }
     Ok(())
 }
@@ -99,9 +108,255 @@ pub fn cmd_remove(dir: &Path, packages: &[String]) -> Result<(), String> {
     }
     let pkg_path = dir.join("package.json");
     if pkg_path.is_file() {
-        update_package_json_deps(&pkg_path, &removed, true)?;
+        update_package_json_deps(&pkg_path, &removed, "dependencies", true)?;
     }
     Ok(())
+}
+
+pub fn cmd_build(dir: &Path) -> Result<(), String> {
+    let mut sources = Vec::new();
+    collect_build_sources(dir, dir, &mut sources)?;
+    if sources.is_empty() {
+        return Err("Nenhum arquivo JavaScript/TypeScript encontrado para compilar.".to_string());
+    }
+
+    let out_dir = dir.join("dist");
+    let mut built = 0usize;
+    let mut outputs = HashSet::new();
+    for source_path in sources {
+        let relative = source_path
+            .strip_prefix(dir)
+            .map_err(|e| format!("Falha ao resolver caminho '{}': {e}", source_path.display()))?;
+        let extension = relative
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("");
+        let is_typescript = matches!(extension, "ts" | "tsx" | "mts" | "cts");
+        let mut output_relative = relative.to_path_buf();
+        if is_typescript {
+            let output_extension = match extension {
+                "mts" => "mjs",
+                "cts" => "cjs",
+                _ => "js",
+            };
+            output_relative.set_extension(output_extension);
+        }
+        if !outputs.insert(output_relative.clone()) {
+            return Err(format!(
+                "Mais de um arquivo gera a mesma saída: {}",
+                output_relative.display()
+            ));
+        }
+
+        let output_path = out_dir.join(&output_relative);
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Falha ao criar '{}': {e}", parent.display()))?;
+        }
+
+        if is_typescript {
+            let source = std::fs::read_to_string(&source_path)
+                .map_err(|e| format!("Falha ao ler '{}': {e}", source_path.display()))?;
+            let kind = match detect_module_kind(&source_path, &source) {
+                ModuleKind::Esm => SourceKind::Module,
+                ModuleKind::CommonJs => SourceKind::Script,
+            };
+            let language = if extension == "tsx" {
+                Language::Tsx
+            } else {
+                Language::TypeScript
+            };
+            let map_source_path = source_map_source_path(&output_relative, relative);
+            let transpiled = transpile(&source, kind, language, &map_source_path)
+                .map_err(|e| format!("Falha ao transpilar '{}': {e}", source_path.display()))?;
+            let code = rewrite_ts_import_extensions(&transpiled.code);
+            let map_name = output_path
+                .file_name()
+                .map(|name| format!("{}.map", name.to_string_lossy()))
+                .ok_or_else(|| format!("Caminho de saída inválido: {}", output_path.display()))?;
+            let mut output = code;
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&format!("//# sourceMappingURL={map_name}\n"));
+            std::fs::write(&output_path, output)
+                .map_err(|e| format!("Falha ao gravar '{}': {e}", output_path.display()))?;
+            let output_extension = output_relative
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("js");
+            std::fs::write(
+                output_path.with_extension(format!("{output_extension}.map")),
+                transpiled.source_map,
+            )
+            .map_err(|e| format!("Falha ao gravar mapa de '{}': {e}", output_path.display()))?;
+        } else {
+            std::fs::copy(&source_path, &output_path).map_err(|e| {
+                format!(
+                    "Falha ao copiar '{}' para '{}': {e}",
+                    source_path.display(),
+                    output_path.display()
+                )
+            })?;
+        }
+        built += 1;
+    }
+
+    println!(
+        "Build concluído: {built} arquivo(s) em {}",
+        out_dir.display()
+    );
+    Ok(())
+}
+
+fn collect_build_sources(
+    root: &Path,
+    current: &Path,
+    sources: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut entries = std::fs::read_dir(current)
+        .map_err(|e| format!("Falha ao ler '{}': {e}", current.display()))?
+        .map(|entry| entry.map_err(|e| format!("Falha ao listar '{}': {e}", current.display())))
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("Falha ao consultar '{}': {e}", path.display()))?;
+        if file_type.is_dir() {
+            let name = entry.file_name();
+            if matches!(
+                name.to_str(),
+                Some("node_modules" | "dist" | "target" | ".git" | ".atom_cache")
+            ) {
+                continue;
+            }
+            collect_build_sources(root, &path, sources)?;
+        } else if file_type.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|e| format!("Falha ao resolver caminho '{}': {e}", path.display()))?;
+            if is_build_source(relative) {
+                sources.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_build_source(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts") {
+        return false;
+    }
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("ts" | "tsx" | "mts" | "cts" | "js" | "mjs" | "cjs")
+    )
+}
+
+fn source_map_source_path(output_relative: &Path, source_relative: &Path) -> PathBuf {
+    let mut path = PathBuf::from("..");
+    if let Some(parent) = output_relative.parent() {
+        for _ in parent.components() {
+            path.push("..");
+        }
+    }
+    path.push(source_relative);
+    path
+}
+
+fn rewrite_ts_import_extensions(code: &str) -> String {
+    let mut output = String::with_capacity(code.len());
+    let mut index = 0;
+    while index < code.len() {
+        let rest = &code[index..];
+        let Some(first) = rest.chars().next() else {
+            break;
+        };
+        if first == '\'' || first == '"' {
+            let quote = first;
+            let prefix = output.trim_end();
+            let is_module_specifier = ends_with_keyword(prefix, "from")
+                || ends_with_keyword(prefix, "import")
+                || prefix.ends_with("import(")
+                || prefix.ends_with("import (")
+                || prefix.ends_with("require(")
+                || prefix.ends_with("require (");
+            let mut end = index + quote.len_utf8();
+            let mut escaped = false;
+            let mut closed = false;
+            while end < code.len() {
+                let ch = code[end..].chars().next().unwrap();
+                end += ch.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                output.push_str(&code[index..]);
+                break;
+            }
+            let content_end = end.saturating_sub(quote.len_utf8());
+            let content = &code[index + quote.len_utf8()..content_end];
+            let replacement = if is_module_specifier {
+                rewrite_ts_specifier(content)
+            } else {
+                None
+            };
+            output.push(quote);
+            output.push_str(replacement.as_deref().unwrap_or(content));
+            output.push(quote);
+            index = end;
+        } else {
+            output.push(first);
+            index += first.len_utf8();
+        }
+    }
+    output
+}
+
+fn ends_with_keyword(value: &str, keyword: &str) -> bool {
+    value
+        .strip_suffix(keyword)
+        .is_some_and(|prefix| prefix.chars().last().is_none_or(char::is_whitespace))
+}
+
+fn rewrite_ts_specifier(specifier: &str) -> Option<String> {
+    if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+        return None;
+    }
+    let (from, to) = if specifier.ends_with(".tsx") || specifier.ends_with(".ts") {
+        (
+            if specifier.ends_with(".tsx") {
+                ".tsx"
+            } else {
+                ".ts"
+            },
+            ".js",
+        )
+    } else if specifier.ends_with(".mts") {
+        (".mts", ".mjs")
+    } else if specifier.ends_with(".cts") {
+        (".cts", ".cjs")
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{}{}",
+        &specifier[..specifier.len() - from.len()],
+        to
+    ))
 }
 
 /// Executa um script definido em `"scripts"` do `package.json` (`atom run <script>`).
@@ -337,11 +592,34 @@ pub fn extract_object_map(json: &str, key: &str) -> BTreeMap<String, String> {
 fn update_package_json_deps(
     pkg_path: &PathBuf,
     entries: &[(String, String)],
+    section: &str,
     remove: bool,
 ) -> Result<(), String> {
-    let raw =
+    let mut raw =
         std::fs::read_to_string(pkg_path).map_err(|e| format!("Falha ao ler package.json: {e}"))?;
-    let mut deps = extract_object_map(&raw, "dependencies");
+    if remove {
+        raw = update_json_section(&raw, "dependencies", entries, true);
+        raw = update_json_section(&raw, "devDependencies", entries, true);
+    } else {
+        raw = update_json_section(&raw, section, entries, false);
+        let other_section = if section == "devDependencies" {
+            "dependencies"
+        } else {
+            "devDependencies"
+        };
+        raw = update_json_section(&raw, other_section, entries, true);
+    }
+
+    std::fs::write(pkg_path, raw).map_err(|e| format!("Falha ao gravar package.json: {e}"))
+}
+
+fn update_json_section(
+    raw: &str,
+    section: &str,
+    entries: &[(String, String)],
+    remove: bool,
+) -> String {
+    let mut deps = extract_object_map(raw, section);
     for (name, ver) in entries {
         if remove {
             deps.remove(name);
@@ -349,6 +627,7 @@ fn update_package_json_deps(
             deps.insert(name.clone(), format!("^{ver}"));
         }
     }
+
     let deps_body = if deps.is_empty() {
         "{}".to_string()
     } else {
@@ -359,32 +638,119 @@ fn update_package_json_deps(
         format!("{{\n{}\n  }}", lines.join(",\n"))
     };
 
-    let updated = if let Some(idx) = raw.find("\"dependencies\"") {
+    if let Some(idx) = raw.find(&format!("\"{section}\"")) {
         let before = &raw[..idx];
         let after = &raw[idx..];
         if let Some(open) = after.find('{') {
             if let Some(close) = after[open..].find('}') {
-                format!(
-                    "{before}\"dependencies\": {deps_body}{}",
+                return format!(
+                    "{before}\"{section}\": {deps_body}{}",
                     &after[open + close + 1..]
-                )
+                );
             } else {
-                raw
+                return raw.to_string();
             }
         } else {
-            raw
+            return raw.to_string();
         }
-    } else if let Some(last_brace) = raw.rfind('}') {
+    }
+
+    if remove || deps.is_empty() {
+        return raw.to_string();
+    }
+    if let Some(last_brace) = raw.rfind('}') {
         let before = raw[..last_brace].trim_end();
         let comma = if before.ends_with('{') || before.ends_with(',') {
             ""
         } else {
             ","
         };
-        format!("{before}{comma}\n  \"dependencies\": {deps_body}\n}}\n")
+        format!("{before}{comma}\n  \"{section}\": {deps_body}\n}}\n")
     } else {
-        raw
-    };
+        raw.to_string()
+    }
+}
 
-    std::fs::write(pkg_path, updated).map_err(|e| format!("Falha ao gravar package.json: {e}"))
+#[cfg(test)]
+mod tests {
+    use super::{cmd_build, extract_object_map, update_package_json_deps};
+    use std::path::PathBuf;
+
+    fn test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("atom_cli_{name}_{}", std::process::id()))
+    }
+
+    #[test]
+    fn build_transpiles_project_files_to_dist() {
+        let dir = test_dir("build");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/index.ts"),
+            "import { value } from \"./value.ts\";\nexport const result: number = value;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/value.ts"),
+            "export const value: number = 42;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/native.js"), "module.exports = 7;\n").unwrap();
+        std::fs::write(
+            dir.join("src/types.d.ts"),
+            "declare const ignored: string;\n",
+        )
+        .unwrap();
+
+        cmd_build(&dir).unwrap();
+
+        let output = std::fs::read_to_string(dir.join("dist/src/index.js")).unwrap();
+        assert!(output.contains("from \"./value.js\""));
+        assert!(output.contains("sourceMappingURL=index.js.map"));
+        assert!(dir.join("dist/src/index.js.map").is_file());
+        assert!(dir.join("dist/src/native.js").is_file());
+        assert!(!dir.join("dist/src/types.d.js").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_updates_dev_dependencies_and_remove_clears_both_sections() {
+        let dir = test_dir("package_json");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let package_json = dir.join("package.json");
+        std::fs::write(
+            &package_json,
+            "{\n  \"dependencies\": {\"runtime\": \"^1.0.0\"}\n}\n",
+        )
+        .unwrap();
+
+        update_package_json_deps(
+            &package_json,
+            &[("vite".into(), "6.0.0".into())],
+            "devDependencies",
+            false,
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&package_json).unwrap();
+        assert_eq!(
+            extract_object_map(&raw, "devDependencies").get("vite"),
+            Some(&"^6.0.0".to_string())
+        );
+
+        update_package_json_deps(
+            &package_json,
+            &[
+                ("runtime".into(), String::new()),
+                ("vite".into(), String::new()),
+            ],
+            "dependencies",
+            true,
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&package_json).unwrap();
+        assert!(extract_object_map(&raw, "dependencies").is_empty());
+        assert!(extract_object_map(&raw, "devDependencies").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

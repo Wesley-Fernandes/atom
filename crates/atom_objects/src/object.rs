@@ -166,7 +166,7 @@ pub fn object_own_keys(
     let keys = shapes.keys(data.shape()).ok_or(ObjectError::InvalidShape)?;
     let mut indexed: Vec<(u32, PropertyKey)> = Vec::new();
     let mut named: Vec<PropertyKey> = Vec::new();
-    for key in keys {
+    for key in &keys {
         if let Some(index) = key.array_index() {
             indexed.push((index, key.clone()));
         } else {

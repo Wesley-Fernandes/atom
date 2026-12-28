@@ -43,6 +43,9 @@ pub(crate) struct Intrinsics {
     pub(crate) reference_error_proto: Value,
     pub(crate) syntax_error_proto: Value,
     pub(crate) generator_proto: Value,
+    pub(crate) generator_function_proto: Value,
+    pub(crate) async_function_proto: Value,
+    pub(crate) async_generator_function_proto: Value,
     pub(crate) promise_proto: Value,
 }
 
@@ -61,6 +64,9 @@ impl Intrinsics {
             reference_error_proto: Value::UNDEFINED,
             syntax_error_proto: Value::UNDEFINED,
             generator_proto: Value::UNDEFINED,
+            generator_function_proto: Value::UNDEFINED,
+            async_function_proto: Value::UNDEFINED,
+            async_generator_function_proto: Value::UNDEFINED,
             promise_proto: Value::UNDEFINED,
         }
     }

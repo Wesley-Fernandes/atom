@@ -109,14 +109,14 @@ Cada fase tem seu próprio arquivo em `docs/tasks/`, com as tarefas, dependênci
 | 1 — Front-end | [tasks/fase-1-front-end.md](tasks/fase-1-front-end.md) | 4 | 4 | parser, escopos, early errors, TypeScript/TSX |
 | 2 — Valores e memória | [tasks/fase-2-valores-e-memoria.md](tasks/fase-2-valores-e-memoria.md) | 7 | 7 | `Value`, handles, GC, shapes, arrays |
 | 3 — Bytecode e interpretador | [tasks/fase-3-bytecode-e-interpretador.md](tasks/fase-3-bytecode-e-interpretador.md) | 12 | 12 | bytecode, loop próprio, funções, módulos (**M1**) |
-| 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 12 | 0 | `Object` a `Intl` e test262 (**M2**) |
-| 5 — Runtime | [tasks/fase-5-runtime.md](tasks/fase-5-runtime.md) | 10 | 0 | event loop, loader, CLI, cache, `watch` (**M3**) |
-| 6 — Compatibilidade com Node | [tasks/fase-6-compatibilidade-node.md](tasks/fase-6-compatibilidade-node.md) | 19 | 0 | `fs`, `http`, `stream`, Express/Fastify (**M4**) |
-| 7 — Node-API | [tasks/fase-7-node-api.md](tasks/fase-7-node-api.md) | 5 | 0 | `.node`, addons, `sharp` (**M5**) |
-| 8 — Performance | [tasks/fase-8-performance.md](tasks/fase-8-performance.md) | 11 | 0 | ICs, GC geracional, JIT Cranelift (**M6**) |
-| 9 — Robustez | [tasks/fase-9-robustez.md](tasks/fase-9-robustez.md) | 5 | 0 | fuzzing, Miri, debugger, releases (**M7**) |
+| 4 — Biblioteca padrão | [tasks/fase-4-biblioteca-padrao.md](tasks/fase-4-biblioteca-padrao.md) | 12 | 12 | `Object` a `Intl` e test262 (**M2**) |
+| 5 — Runtime | [tasks/fase-5-runtime.md](tasks/fase-5-runtime.md) | 10 | 10 | event loop, loader, CLI, cache, `watch` (**M3**) |
+| 6 — Compatibilidade com Node | [tasks/fase-6-compatibilidade-node.md](tasks/fase-6-compatibilidade-node.md) | 19 | 19 | `fs`, `http`, `stream`, Express/Fastify/Koa (**M4**) |
+| 7 — Node-API | [tasks/fase-7-node-api.md](tasks/fase-7-node-api.md) | 5 | 5 | `.node`, addons, `sharp` (**M5**) |
+| 8 — Performance | [tasks/fase-8-performance.md](tasks/fase-8-performance.md) | 11 | 11 | ICs, GC geracional, JIT Cranelift (**M6**) |
+| 9 — Robustez | [tasks/fase-9-robustez.md](tasks/fase-9-robustez.md) | 5 | 5 | fuzzing, Miri, debugger, releases (**M7**) |
 
-Total: 95 tarefas; 35 concluídas (Fases 0, 1 e 2 completas e a Fase 3 concluída, BC-01 a BC-12). Versão atual do workspace: 0.1.15.
+Total: 95 tarefas; 95 concluídas (Fases 0 a 9). Versão atual do workspace: 0.1.16. A compatibilidade prática com Node.js e frameworks continua sendo exercitada em `tests/compat` e documentada em [testes-praticos-compatibilidade.md](testes-praticos-compatibilidade.md).
 
 ---
 

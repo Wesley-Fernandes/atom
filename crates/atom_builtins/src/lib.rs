@@ -14,6 +14,7 @@
 mod helpers;
 mod std01_core;
 mod std01_object;
+mod std01_object_annexb;
 mod std02_number_math_bigint;
 mod std03_string;
 mod std04_array;

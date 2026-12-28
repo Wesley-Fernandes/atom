@@ -338,7 +338,7 @@ fn function_ctor(
         value_to_utf8(host, args[args.len() - 1])?
     };
     let src = format!("(function({}) {{ {} }})", params.join(","), body);
-    host.eval_script(&src)
+    host.eval_expression(&src)
 }
 
 fn function_call(

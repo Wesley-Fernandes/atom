@@ -121,7 +121,9 @@ impl<'a> Codegen<'a> {
         acc_live: bool,
     ) -> Result<bool, String> {
         if matches!(self.mode, CompileMode::Whole) {
-            return Err(format!("Instrução em pc {pc} exige fallback do interpretador"));
+            return Err(format!(
+                "Instrução em pc {pc} exige fallback do interpretador"
+            ));
         }
         let kind = exit_kind(acc_kind, acc_live)?;
         let acc_disp = self.acc_disp();
@@ -205,7 +207,8 @@ impl<'a> Codegen<'a> {
                 Ok(true)
             }
             LoadUndefined => {
-                self.em.mov_rax_imm64(atom_value::Value::UNDEFINED.to_bits() as i64);
+                self.em
+                    .mov_rax_imm64(atom_value::Value::UNDEFINED.to_bits() as i64);
                 Ok(true)
             }
             LoadName => {
@@ -277,17 +280,9 @@ impl<'a> Codegen<'a> {
                 let this_reg = instruction.args[1];
                 let first_arg = instruction.args[2];
                 let argc = instruction.args[3];
-                let kinds = self
-                    .reg_in
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_default();
-                let kind_of = |reg: u32| {
-                    kinds
-                        .get(reg as usize)
-                        .copied()
-                        .unwrap_or(AccKind::Bottom)
-                };
+                let kinds = self.reg_in.get(index).cloned().unwrap_or_default();
+                let kind_of =
+                    |reg: u32| kinds.get(reg as usize).copied().unwrap_or(AccKind::Bottom);
                 if kind_of(func_reg) != AccKind::Raw || kind_of(this_reg) != AccKind::Raw {
                     return Err("Call no JIT exige callee e this crus em registradores".to_string());
                 }

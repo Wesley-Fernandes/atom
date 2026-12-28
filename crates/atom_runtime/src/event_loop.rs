@@ -134,8 +134,13 @@ pub struct EventLoop {
     pub(crate) active_pool_tasks: usize,
     pub(crate) io_poll: Option<Value>,
     io_poll_guard: Option<RootGuard>,
+    /// Instante do último tick em que o poll de I/O processou dados.
+    last_io_work: Option<Instant>,
     pub phase_trace: Vec<LoopPhase>,
 }
+
+/// Por quanto tempo o loop cede a CPU em vez de dormir depois de processar I/O.
+const IO_SPIN_WINDOW: Duration = Duration::from_millis(2);
 
 impl EventLoop {
     pub fn new() -> Self {
@@ -159,6 +164,7 @@ impl EventLoop {
             active_pool_tasks: 0,
             io_poll: None,
             io_poll_guard: None,
+            last_io_work: None,
             phase_trace: Vec::new(),
         }
     }
@@ -186,6 +192,22 @@ impl EventLoop {
         let global = ctx.global();
         let result = ctx.call(func, global, &[])?;
         Ok(result.as_bool().unwrap_or(false))
+    }
+
+    /// Consome o contador de trabalho de I/O do último `poll_io`.
+    fn take_io_work(&mut self, ctx: &mut VmContext) -> bool {
+        if self.io_poll.is_none() {
+            return false;
+        }
+        let worked = ctx
+            .get_global("__atom_io_work")
+            .ok()
+            .and_then(|value| value.as_f64().ok())
+            .is_some_and(|count| count > 0.0);
+        if worked {
+            let _ = ctx.set_global("__atom_io_work", Value::from_i32(0));
+        }
+        worked
     }
 
     pub fn enqueue_next_tick(&mut self, callback: Value, args: Vec<Value>) {
@@ -330,6 +352,9 @@ impl EventLoop {
         self.drain_next_ticks_and_microtasks(ctx)?;
         loop {
             let io_active = self.poll_io(ctx)?;
+            if self.take_io_work(ctx) {
+                self.last_io_work = Some(Instant::now());
+            }
             self.drain_next_ticks_and_microtasks(ctx)?;
             if self.is_idle() && !io_active {
                 break;
@@ -392,7 +417,20 @@ impl EventLoop {
                 } else {
                     None
                 };
-                if self.active_pool_tasks > 0 {
+                // Depois de processar I/O, dormir custa ~11-15 ms no Windows
+                // (resolucao do timer). Ceder a CPU por um instante permite
+                // pegar a proxima requisicao do keep-alive sem esperar o tick.
+                let spinning = self
+                    .last_io_work
+                    .is_some_and(|at| at.elapsed() < IO_SPIN_WINDOW);
+                if spinning {
+                    while let Ok(done) = self.pool_rx.try_recv() {
+                        self.active_pool_tasks = self.active_pool_tasks.saturating_sub(1);
+                        done(ctx)?;
+                        self.drain_next_ticks_and_microtasks(ctx)?;
+                    }
+                    thread::yield_now();
+                } else if self.active_pool_tasks > 0 {
                     let mut wait = self
                         .timers
                         .peek()

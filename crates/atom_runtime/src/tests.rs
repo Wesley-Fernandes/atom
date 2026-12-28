@@ -74,6 +74,42 @@ fn rt04_rt05_rt08_esm_cjs_and_extension_resolution() {
         "module.exports = { file: __filename, dir: __dirname, num: 77 };",
     )
     .unwrap();
+    std::fs::create_dir_all(tmp.join("node_modules/dual-entry")).unwrap();
+    std::fs::write(
+        tmp.join("node_modules/dual-entry/package.json"),
+        r#"{"main":"index.cjs","module":"index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("node_modules/dual-entry/index.cjs"),
+        "module.exports = 'commonjs-entry';",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("node_modules/dual-entry/index.mjs"),
+        "export default 'module-entry';",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("require-dual.cjs"),
+        "module.exports = require('dual-entry');",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("sub/lazy.cjs"),
+        "module.exports = function () { return require('./nested'); };",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("sub/nested.js"),
+        "module.exports = 'lazy-relative';",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("require-lazy.cjs"),
+        "module.exports = require('./sub/lazy.cjs')();",
+    )
+    .unwrap();
     std::fs::write(tmp.join("only.d.ts"), "export const nope: number;").unwrap();
     std::fs::write(tmp.join("sub/index.ts"), "export const ok = true;").unwrap();
 
@@ -103,6 +139,22 @@ fn rt04_rt05_rt08_esm_cjs_and_extension_resolution() {
         .get_property(cjs_exports, &atom_vm::PropertyKey::from_utf8("num"))
         .unwrap();
     assert_eq!(num.as_f64().unwrap(), 77.0);
+
+    let cjs_entry = rt
+        .loader
+        .load_file(&mut rt.ctx, &tmp.join("require-dual.cjs"))
+        .unwrap();
+    assert_eq!(rt.ctx.format_value(cjs_entry).unwrap(), "commonjs-entry");
+    let lazy_entry = rt
+        .loader
+        .load_file(&mut rt.ctx, &tmp.join("require-lazy.cjs"))
+        .unwrap();
+    assert_eq!(rt.ctx.format_value(lazy_entry).unwrap(), "lazy-relative");
+    assert!(
+        resolve_module_path("dual-entry", &tmp)
+            .unwrap()
+            .ends_with("index.mjs")
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

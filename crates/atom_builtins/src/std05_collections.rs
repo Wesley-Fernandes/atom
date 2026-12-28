@@ -1,10 +1,12 @@
 use std::any::Any;
 
 use atom_gc::Tracer;
-use atom_objects::{BuiltinHost, BuiltinIterable, BuiltinPayload, HeapCell, HostError};
+use atom_objects::{
+    BuiltinHost, BuiltinIterable, BuiltinPayload, HeapCell, HostError, PropertyKey,
+};
 use atom_value::{CellId, Value};
 
-use crate::helpers::{same_value_zero, set_ctor_prop, set_fn};
+use crate::helpers::{key, same_value_zero, set_ctor_prop, set_fn};
 use crate::std05_iter::{map_entries, map_keys, map_values, set_entries, set_values};
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -117,12 +119,7 @@ impl<V: Copy> OrderedHashTable<V> {
             .and_then(|i| self.entries[i].map(|(_, value)| value))
     }
 
-    pub fn contains<E: Fn(&Value, &Value) -> bool>(
-        &self,
-        hash: u64,
-        key: &Value,
-        eq: E,
-    ) -> bool {
+    pub fn contains<E: Fn(&Value, &Value) -> bool>(&self, hash: u64, key: &Value, eq: E) -> bool {
         self.find_index(hash, key, eq).is_some()
     }
 
@@ -223,10 +220,8 @@ impl<V: Copy> OrderedHashTable<V> {
     }
 
     pub fn for_each<F: FnMut(&Value, &V)>(&self, mut f: F) {
-        for entry in &self.entries {
-            if let Some((key, value)) = entry {
-                f(key, value);
-            }
+        for (key, value) in self.entries.iter().flatten() {
+            f(key, value);
         }
     }
 
@@ -491,9 +486,89 @@ fn with_payload_mut<T: 'static, R>(
     Err(HostError::TypeError(msg.to_string()))
 }
 
-fn map_ctor(host: &mut dyn BuiltinHost, _this: Value, _args: &[Value]) -> Result<Value, HostError> {
+fn for_each_iterable_value(
+    host: &mut dyn BuiltinHost,
+    iterable: Value,
+    mut visit: impl FnMut(&mut dyn BuiltinHost, Value) -> Result<(), HostError>,
+) -> Result<(), HostError> {
+    if iterable.is_undefined() || iterable.is_null() {
+        return Ok(());
+    }
+
+    let iterable_guard = host.roots().pin(iterable);
+    let iterator_method = host.get_property(iterable, &key("Symbol(Symbol.iterator)"))?;
+    if !host.is_callable(iterator_method) {
+        return Err(HostError::TypeError("Value is not iterable".to_string()));
+    }
+    let iterator_method_guard = host.roots().pin(iterator_method);
+    let iterator = host.call(iterator_method, iterable, &[])?;
+    let iterator_guard = host.roots().pin(iterator);
+    if !host.is_object(iterator) && !host.is_callable(iterator) {
+        return Err(HostError::TypeError(
+            "Iterator is not an object".to_string(),
+        ));
+    }
+
+    loop {
+        let next_method = host.get_property(iterator, &key("next"))?;
+        if !host.is_callable(next_method) {
+            return Err(HostError::TypeError(
+                "Iterator next is not a function".to_string(),
+            ));
+        }
+        let next_method_guard = host.roots().pin(next_method);
+        let step = host.call(next_method, iterator, &[])?;
+        let step_guard = host.roots().pin(step);
+        if !host.is_object(step) && !host.is_callable(step) {
+            return Err(HostError::TypeError(
+                "Iterator result is not an object".to_string(),
+            ));
+        }
+        let done = host.get_property(step, &key("done"))?;
+        if host.to_boolean(done) {
+            drop(step_guard);
+            drop(next_method_guard);
+            break;
+        }
+
+        let value = host.get_property(step, &key("value"))?;
+        let value_guard = host.roots().pin(value);
+        visit(host, value)?;
+        drop(value_guard);
+        drop(step_guard);
+        drop(next_method_guard);
+    }
+
+    drop(iterator_guard);
+    drop(iterator_method_guard);
+    drop(iterable_guard);
+    Ok(())
+}
+
+fn map_ctor(host: &mut dyn BuiltinHost, _this: Value, args: &[Value]) -> Result<Value, HostError> {
     let proto = host.intrinsics().map_proto;
-    host.alloc_builtin(Box::new(MapData::default()), proto)
+    let map = host.alloc_builtin(Box::new(MapData::default()), proto)?;
+    let map_guard = host.roots().pin(map);
+    let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
+    for_each_iterable_value(host, iterable, |host, entry| {
+        if !host.is_object(entry) && !host.is_callable(entry) {
+            return Err(HostError::TypeError(
+                "Iterator value is not an entry object".to_string(),
+            ));
+        }
+        let entry_guard = host.roots().pin(entry);
+        let map_key = host.get_property(entry, &PropertyKey::from_utf8("0"))?;
+        let key_guard = host.roots().pin(map_key);
+        let value = host.get_property(entry, &PropertyKey::from_utf8("1"))?;
+        let value_guard = host.roots().pin(value);
+        map_set(host, map, &[map_key, value])?;
+        drop(value_guard);
+        drop(key_guard);
+        drop(entry_guard);
+        Ok(())
+    })?;
+    drop(map_guard);
+    Ok(map)
 }
 
 fn normalize_map_key(k: Value) -> Value {
@@ -625,9 +700,17 @@ fn map_for_each(
     Ok(Value::UNDEFINED)
 }
 
-fn set_ctor(host: &mut dyn BuiltinHost, _this: Value, _args: &[Value]) -> Result<Value, HostError> {
+fn set_ctor(host: &mut dyn BuiltinHost, _this: Value, args: &[Value]) -> Result<Value, HostError> {
     let proto = host.intrinsics().set_proto;
-    host.alloc_builtin(Box::new(SetData::default()), proto)
+    let set = host.alloc_builtin(Box::new(SetData::default()), proto)?;
+    let set_guard = host.roots().pin(set);
+    let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
+    for_each_iterable_value(host, iterable, |host, value| {
+        set_add(host, set, &[value])?;
+        Ok(())
+    })?;
+    drop(set_guard);
+    Ok(set)
 }
 
 fn set_add(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Value, HostError> {
@@ -644,9 +727,7 @@ fn set_add(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Va
             .contains(hash, &val, |a, b| same_value_zero(host, *a, *b))
     };
     if !exists {
-        with_payload_mut::<SetData, _>(host, this, "Set", |s| {
-            s.table.push_new(hash, val, ())
-        })?;
+        with_payload_mut::<SetData, _>(host, this, "Set", |s| s.table.push_new(hash, val, ()))?;
     }
     Ok(this)
 }
@@ -660,10 +741,9 @@ fn set_has(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Va
     };
     let set = b.as_any().downcast_ref::<SetData>().expect("SetData");
     let hash = hash_value(host, val);
-    Ok(Value::from_bool(
-        set.table
-            .contains(hash, &val, |a, b| same_value_zero(host, *a, *b)),
-    ))
+    Ok(Value::from_bool(set.table.contains(hash, &val, |a, b| {
+        same_value_zero(host, *a, *b)
+    })))
 }
 
 fn set_delete(host: &mut dyn BuiltinHost, this: Value, args: &[Value]) -> Result<Value, HostError> {

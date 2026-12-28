@@ -11,7 +11,9 @@ use crate::RuntimeError;
 use crate::builtins::ErrorKind;
 use crate::ops;
 use crate::runtime::Runtime;
-use crate::stack::{DEFAULT_SLOT_LIMIT, DEFAULT_STACK_LIMIT, Frame, FrameKind, FrameState, VmStack};
+use crate::stack::{
+    DEFAULT_SLOT_LIMIT, DEFAULT_STACK_LIMIT, Frame, FrameKind, FrameState, VmStack,
+};
 
 /// Máquina virtual de bytecode do ATOM.
 pub struct Interpreter {

@@ -197,9 +197,7 @@ pub(crate) fn execute(
         Op::GetElem => {
             let object_value = register(interp, pc, args[0])?;
             let key_value = register(interp, pc, args[1])?;
-            if let Some(index) = key_value
-                .as_int32()
-                .and_then(|i| u32::try_from(i).ok())
+            if let Some(index) = key_value.as_int32().and_then(|i| u32::try_from(i).ok())
                 && let Some(value) =
                     object::builtin_indexed_get(&interp.runtime, object_value, index)?
             {
@@ -213,9 +211,7 @@ pub(crate) fn execute(
             let object_value = register(interp, pc, args[0])?;
             let key_value = register(interp, pc, args[1])?;
             let value = acc(interp)?;
-            if let Some(index) = key_value
-                .as_int32()
-                .and_then(|i| u32::try_from(i).ok())
+            if let Some(index) = key_value.as_int32().and_then(|i| u32::try_from(i).ok())
                 && object::builtin_indexed_set(&mut interp.runtime, object_value, index, value)?
             {
                 return set_acc(interp, value);

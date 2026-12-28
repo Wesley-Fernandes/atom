@@ -47,7 +47,7 @@ ids! {
     ErrorCtor, TypeErrorCtor, RangeErrorCtor, ReferenceErrorCtor, SyntaxErrorCtor,
     ErrorToString, GlobalIsNaN, GlobalIsFinite,
     FunctionPrototypeCall, FunctionPrototypeApply,
-    PromiseCtor, PromiseThen, PromiseResolve, PromiseReject, PromiseCatch,
+    PromiseCtor, PromiseThen, PromiseResolve, PromiseReject, PromiseRace, PromiseCatch,
     PromiseResolveFn, PromiseRejectFn, AsyncResumeFn,
     Eval, FunctionCtor,
     GeneratorNext, GeneratorReturn, GeneratorThrow,
@@ -140,6 +140,23 @@ fn define_method(
     define_own_data(rt, target, &PropertyKey::from_utf8(key), function)?;
     drop(guard);
     Ok(())
+}
+
+fn create_function_kind_proto(
+    rt: &mut crate::runtime::Runtime,
+    name: &str,
+) -> Result<Value, RuntimeError> {
+    let parent = rt.intrinsics.function_proto;
+    let proto = plain_object_with_proto(rt, parent)?;
+    let guard = rt.roots.pin(proto);
+    let ctor = create_native_function(rt, NativeId::FunctionCtor, name, 1, true)?;
+    let ctor_guard = rt.roots.pin(ctor);
+    define_own_data(rt, ctor, &PropertyKey::from_utf8("prototype"), proto)?;
+    define_own_data(rt, proto, &PropertyKey::from_utf8("constructor"), ctor)?;
+    drop(ctor_guard);
+    drop(guard);
+    rt.keep(proto);
+    Ok(proto)
 }
 
 fn define_constructor(
@@ -238,9 +255,7 @@ pub(crate) fn init(rt: &mut crate::runtime::Runtime) {
 
     let eval_fn = create_native_function(rt, NativeId::Eval, "eval", 1, false).expect("eval");
     define_global(rt, "eval", eval_fn);
-    let function_ctor =
-        create_native_function(rt, NativeId::FunctionCtor, "Function", 1, true).expect("Function");
-    define_global(rt, "Function", function_ctor);
+    let _ = define_constructor(rt, "Function", NativeId::FunctionCtor, 1, function_proto);
     let print = create_native_function(rt, NativeId::Print, "print", 0, false).expect("print");
     define_global(rt, "print", print);
     let console = plain_object_with_proto(rt, object_proto).expect("console");
@@ -319,6 +334,14 @@ pub(crate) fn init(rt: &mut crate::runtime::Runtime) {
     let _ = define_method(rt, generator_proto, "return", NativeId::GeneratorReturn, 1);
     let _ = define_method(rt, generator_proto, "throw", NativeId::GeneratorThrow, 1);
 
+    rt.intrinsics.generator_function_proto =
+        create_function_kind_proto(rt, "GeneratorFunction").expect("GeneratorFunction proto");
+    rt.intrinsics.async_function_proto =
+        create_function_kind_proto(rt, "AsyncFunction").expect("AsyncFunction proto");
+    rt.intrinsics.async_generator_function_proto =
+        create_function_kind_proto(rt, "AsyncGeneratorFunction")
+            .expect("AsyncGeneratorFunction proto");
+
     let promise_proto = plain_object_with_proto(rt, object_proto).expect("promise proto");
     rt.keep(promise_proto);
     rt.intrinsics.promise_proto = promise_proto;
@@ -329,6 +352,7 @@ pub(crate) fn init(rt: &mut crate::runtime::Runtime) {
     {
         let _ = define_method(rt, promise_ctor, "resolve", NativeId::PromiseResolve, 1);
         let _ = define_method(rt, promise_ctor, "reject", NativeId::PromiseReject, 1);
+        let _ = define_method(rt, promise_ctor, "race", NativeId::PromiseRace, 1);
     }
 
     let _ = install_methods(rt);
@@ -509,6 +533,7 @@ pub(crate) fn call_native(
         | NativeId::PromiseThen
         | NativeId::PromiseResolve
         | NativeId::PromiseReject
+        | NativeId::PromiseRace
         | NativeId::PromiseCatch
         | NativeId::PromiseResolveFn
         | NativeId::PromiseRejectFn
@@ -793,6 +818,7 @@ pub(crate) fn call_native(
         | NativeId::PromiseThen
         | NativeId::PromiseResolve
         | NativeId::PromiseReject
+        | NativeId::PromiseRace
         | NativeId::PromiseCatch
         | NativeId::PromiseResolveFn
         | NativeId::PromiseRejectFn

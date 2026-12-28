@@ -16,6 +16,7 @@ pub fn install_cjs_require(ctx: &mut VmContext) -> Result<(), VmError> {
     CJS_DIR_STACK.with(|s| s.borrow_mut().clear());
     CJS_CACHE_TL.with(|c| c.borrow_mut().clear());
     ctx.register_global_fn("__atom_require", 1, js_atom_require)?;
+    ctx.register_global_fn("__atom_require_from", 2, js_atom_require_from)?;
     ctx.eval_script(
         r#"
         globalThis.__atom_cjs_cache = globalThis.__atom_cjs_cache || {};
@@ -35,18 +36,53 @@ fn js_atom_require(
     args: &[Value],
 ) -> Result<Value, HostError> {
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let str_val = host.to_string(val)?;
+    let base_dir = CJS_DIR_STACK
+        .with(|s| s.borrow().last().cloned())
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    require_commonjs_from(host, val, &base_dir)
+}
+
+fn js_atom_require_from(
+    host: &mut dyn BuiltinHost,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, HostError> {
+    let base_value = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let specifier_value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let base_string = host.to_string(base_value)?;
+    let base_units = host
+        .string_units(base_string)
+        .ok_or_else(|| HostError::TypeError("require base path must be a string".into()))?;
+    let base_dir = PathBuf::from(String::from_utf16_lossy(&base_units));
+    require_commonjs_from(host, specifier_value, &base_dir)
+}
+
+fn require_commonjs_from(
+    host: &mut dyn BuiltinHost,
+    specifier_value: Value,
+    base_dir: &Path,
+) -> Result<Value, HostError> {
+    let str_val = host.to_string(specifier_value)?;
     let units = host
         .string_units(str_val)
         .ok_or_else(|| HostError::TypeError("require(id) expects a string".into()))?;
     let specifier = String::from_utf16_lossy(&units);
 
-    let base_dir = CJS_DIR_STACK
-        .with(|s| s.borrow().last().cloned())
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let builtin_name = specifier
+        .strip_prefix("node:")
+        .or_else(|| specifier.strip_prefix("atom:"))
+        .unwrap_or(&specifier);
+    let global = host.global_object();
+    let node_modules = host.get_property(global, &PropertyKey::from_utf8("__nodeModules"))?;
+    if host.is_object(node_modules) {
+        let builtin = host.get_property(node_modules, &PropertyKey::from_utf8(builtin_name))?;
+        if !builtin.is_undefined() {
+            return Ok(builtin);
+        }
+    }
 
-    let canon =
-        resolve_module_path(&specifier, &base_dir).map_err(|e| HostError::Error(e.to_string()))?;
+    let canon = resolve_commonjs_module_path(&specifier, base_dir)
+        .map_err(|e| HostError::Error(e.to_string()))?;
 
     if let Some(cached) = CJS_CACHE_TL.with(|c| c.borrow().get(&canon).copied()) {
         return Ok(cached);
@@ -141,7 +177,7 @@ fn prepare_cjs_frame(
     CJS_DIR_STACK.with(|s| s.borrow_mut().push(parent_dir.to_path_buf()));
 
     let wrapped = format!(
-        "(function(exports, require, module, __filename, __dirname) {{\n{js_code}\n}})(globalThis.__atom_cjs_exports, globalThis.require, globalThis.__atom_cjs_module, \"{file_str}\", \"{dir_str}\");"
+        "(function(exports, require, module, __filename, __dirname) {{\n{js_code}\n}})(globalThis.__atom_cjs_exports, function require(id) {{ return globalThis.__atom_require_from(\"{dir_str}\", String(id)); }}, globalThis.__atom_cjs_module, \"{file_str}\", \"{dir_str}\");"
     );
     Ok(CjsFrame {
         prev_mod,
@@ -240,6 +276,8 @@ const NODE_BUILTINS: &[&str] = &[
     "stream/web",
     "string_decoder",
     "test",
+    "timers",
+    "timers/promises",
     "tls",
     "tty",
     "url",
@@ -251,10 +289,11 @@ const NODE_BUILTINS: &[&str] = &[
 
 /// `true` quando o especificador é um builtin do Node (`node:*` ou nome nu).
 pub fn is_node_builtin(specifier: &str) -> bool {
-    match specifier.strip_prefix("node:") {
-        Some(name) => NODE_BUILTINS.contains(&name),
-        None => NODE_BUILTINS.contains(&specifier),
-    }
+    let name = specifier
+        .strip_prefix("node:")
+        .or_else(|| specifier.strip_prefix("atom:"))
+        .unwrap_or(specifier);
+    NODE_BUILTINS.contains(&name)
 }
 
 /// Resolve um especificador de módulo a partir de `base_dir` seguindo RT-04/RT-05/RT-08.
@@ -303,6 +342,18 @@ pub fn resolve_module_path(specifier: &str, base_dir: &Path) -> Result<PathBuf, 
 }
 
 fn resolve_node_modules(specifier: &str, start_dir: &Path) -> Option<PathBuf> {
+    resolve_node_modules_with_entry(specifier, start_dir, true)
+}
+
+fn resolve_node_modules_commonjs(specifier: &str, start_dir: &Path) -> Option<PathBuf> {
+    resolve_node_modules_with_entry(specifier, start_dir, false)
+}
+
+fn resolve_node_modules_with_entry(
+    specifier: &str,
+    start_dir: &Path,
+    prefer_module: bool,
+) -> Option<PathBuf> {
     let mut dir = Some(start_dir);
     while let Some(cur) = dir {
         let nm = cur.join("node_modules").join(specifier);
@@ -312,7 +363,7 @@ fn resolve_node_modules(specifier: &str, start_dir: &Path) -> Option<PathBuf> {
         if nm.is_dir() {
             let pkg = nm.join("package.json");
             if let Ok(raw) = std::fs::read_to_string(&pkg) {
-                if let Some(main_field) = extract_package_main(&raw) {
+                if let Some(main_field) = extract_package_entry(&raw, prefer_module) {
                     let target = nm.join(main_field);
                     if target.is_file() {
                         return Some(normalize_path(&target));
@@ -337,8 +388,23 @@ fn resolve_node_modules(specifier: &str, start_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn extract_package_main(json_text: &str) -> Option<String> {
-    for key in ["\"module\"", "\"main\""] {
+fn resolve_commonjs_module_path(specifier: &str, base_dir: &Path) -> Result<PathBuf, VmError> {
+    let clean = specifier.replace('/', std::path::MAIN_SEPARATOR_STR);
+    if !Path::new(&clean).is_absolute() && !clean.starts_with('.') {
+        if let Some(found) = resolve_node_modules_commonjs(specifier, base_dir) {
+            return Ok(found);
+        }
+    }
+    resolve_module_path(specifier, base_dir)
+}
+
+fn extract_package_entry(json_text: &str, prefer_module: bool) -> Option<String> {
+    let keys = if prefer_module {
+        ["\"module\"", "\"main\""]
+    } else {
+        ["\"main\"", "\"module\""]
+    };
+    for key in keys {
         if let Some(idx) = json_text.find(key) {
             let after = &json_text[idx + key.len()..];
             if let Some(colon) = after.find(':') {
@@ -454,10 +520,7 @@ impl ModuleLoader {
                     if is_node_builtin(&spec) {
                         let require_call = format!("globalThis.require({spec:?})");
                         if let Some(binding) = lhs.strip_prefix("* as ") {
-                            out.push_str(&format!(
-                                "const {} = {require_call};\n",
-                                binding.trim()
-                            ));
+                            out.push_str(&format!("const {} = {require_call};\n", binding.trim()));
                         } else {
                             out.push_str(&format!("const {lhs} = {require_call};\n"));
                         }

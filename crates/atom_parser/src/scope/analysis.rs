@@ -95,15 +95,37 @@ pub fn analyze_scopes(program: &Program<'_>) -> ScopeAnalysis {
                 .or_default()
                 .insert(name.clone(), id);
         }
+        let span = scoping.symbol_span(symbol_id);
         bindings.push(Binding {
             id,
             name,
             kind,
             scope,
-            span: scoping.symbol_span(symbol_id),
+            span,
+            declarations: vec![span],
             captured: false,
             tdz: binding_requires_tdz(nodes, declaration, kind),
         });
+    }
+
+    // `var` redeclarando um parâmetro (ou outra declaração `var`) compartilha o
+    // mesmo símbolo no oxc, mas cada `BindingIdentifier` tem seu próprio span.
+    // Registra todos para que o compilador resolva a declaração para a mesma
+    // ligação local em vez de cair no caminho por nome.
+    for node in nodes.iter() {
+        let AstKind::BindingIdentifier(identifier) = node.kind() else {
+            continue;
+        };
+        let Some(symbol_id) = identifier.symbol_id.get() else {
+            continue;
+        };
+        let Some(&binding_id) = binding_by_symbol.get(&symbol_id) else {
+            continue;
+        };
+        let declarations = &mut bindings[binding_id.index()].declarations;
+        if !declarations.contains(&identifier.span) {
+            declarations.push(identifier.span);
+        }
     }
 
     let mut references = Vec::new();

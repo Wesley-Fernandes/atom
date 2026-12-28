@@ -1,0 +1,25 @@
+{
+  "running": false,
+  "startedAt": "2026-12-27T16:03:50.416Z",
+  "updatedAt": "2026-12-27T16:03:51.585Z",
+  "finishedAt": "2026-12-27T16:03:51.585Z",
+  "aborted": false,
+  "runtimes": [
+    {
+      "id": "node",
+      "version": "v26.15.0 (--jitless)"
+    }
+  ],
+  "runtime": null,
+  "benchmark": null,
+  "completed": 2,
+  "total": 2,
+  "percent": 100,
+  "elapsedMs": 1169,
+  "lastResult": {
+    "runtime": "node",
+    "file": "typedarray.ts",
+    "execution_time": 548,
+    "error": null
+  }
+}

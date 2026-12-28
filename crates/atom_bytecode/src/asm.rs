@@ -368,10 +368,9 @@ pub fn decode_verified(code: &[u8], pc: usize) -> (Op, [u32; 5], usize) {
             let mut cursor = base;
             for (index, kind) in kinds.iter().enumerate() {
                 values[index] = match kind {
-                    Reg | Slot | U16 => u32::from(u16::from_le_bytes([
-                        code[cursor],
-                        code[cursor + 1],
-                    ])),
+                    Reg | Slot | U16 => {
+                        u32::from(u16::from_le_bytes([code[cursor], code[cursor + 1]]))
+                    }
                     Index | Jump => u32::from_le_bytes([
                         code[cursor],
                         code[cursor + 1],

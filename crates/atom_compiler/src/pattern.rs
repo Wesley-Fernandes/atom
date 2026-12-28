@@ -83,31 +83,38 @@ impl<'b, 'a> Compiler<'b, 'a> {
     fn bind_object_pattern(&mut self, pattern: &'b ObjectPattern<'a>) -> CResult<()> {
         let obj = self.builder.alloc_reg();
         self.emit_at(Op::StoreReg, &[u32::from(obj)]);
-        let mut used_keys: Vec<u32> = Vec::new();
+        let used_keys = if pattern.rest.is_some() {
+            let keys = self.builder.alloc_reg();
+            self.emit_at(Op::NewArray, &[]);
+            self.emit_at(Op::StoreReg, &[u32::from(keys)]);
+            Some(keys)
+        } else {
+            None
+        };
         for property in &pattern.properties {
             if property.computed {
                 let key = self.builder.alloc_reg();
-                self.compile_expr_in_property_key(&property.key)?;
+                self.compile_property_key_expr(&property.key)?;
                 self.emit_at(Op::StoreReg, &[u32::from(key)]);
+                if let Some(keys) = used_keys {
+                    self.emit_at(Op::LoadReg, &[u32::from(key)]);
+                    self.emit_at(Op::ArrayAppend, &[u32::from(keys)]);
+                }
                 let fb = u32::from(self.builder.alloc_feedback());
                 self.emit_at(Op::GetElem, &[u32::from(obj), u32::from(key), fb]);
                 self.builder.free_reg(key);
             } else {
                 let key = self.key_index(&property.key)?;
-                used_keys.push(key);
+                if let Some(keys) = used_keys {
+                    self.emit_at(Op::LoadConst, &[key]);
+                    self.emit_at(Op::ArrayAppend, &[u32::from(keys)]);
+                }
                 let fb = u32::from(self.builder.alloc_feedback());
                 self.emit_at(Op::GetProp, &[u32::from(obj), key, fb]);
             }
             self.bind_pattern(&property.value)?;
         }
-        if let Some(rest) = &pattern.rest {
-            let keys = self.builder.alloc_reg();
-            self.emit_at(Op::NewArray, &[]);
-            self.emit_at(Op::StoreReg, &[u32::from(keys)]);
-            for key in used_keys {
-                self.emit_at(Op::LoadConst, &[key]);
-                self.emit_at(Op::ArrayAppend, &[u32::from(keys)]);
-            }
+        if let (Some(rest), Some(keys)) = (&pattern.rest, used_keys) {
             self.emit_at(Op::ObjectRest, &[u32::from(obj), u32::from(keys)]);
             self.builder.free_reg(keys);
             self.bind_pattern(&rest.argument)?;
@@ -143,30 +150,6 @@ impl<'b, 'a> Compiler<'b, 'a> {
         self.builder.free_reg(iter);
         self.builder.free_reg(value);
         Ok(())
-    }
-
-    /// Avalia uma chave computada de propriedade em padrão de objeto.
-    fn compile_expr_in_property_key(&mut self, key: &'b PropertyKey<'a>) -> CResult<()> {
-        use PropertyKey::*;
-        match key {
-            StaticIdentifier(name) => {
-                let index = self.name(name.name.as_str());
-                self.emit_at(Op::LoadConst, &[index]);
-                Ok(())
-            }
-            StringLiteral(literal) => {
-                let text = literal.value.as_str();
-                let index = self.builder.string_constant(text);
-                self.emit_at(Op::LoadConst, &[index]);
-                Ok(())
-            }
-            NumericLiteral(literal) => {
-                let index = self.builder.number_constant(literal.value);
-                self.emit_at(Op::LoadConst, &[index]);
-                Ok(())
-            }
-            _ => Err(CompileError::new("chave computada não suportada em padrão")),
-        }
     }
 
     /// Atribui o valor no acumulador a um alvo de atribuição.
@@ -263,13 +246,23 @@ impl<'b, 'a> Compiler<'b, 'a> {
 
     fn assign_object_target(&mut self, target: &'b ObjectAssignmentTarget<'a>) -> CResult<()> {
         let obj = self.store_acc();
-        let mut used_keys: Vec<u32> = Vec::new();
+        let used_keys = if target.rest.is_some() {
+            let keys = self.builder.alloc_reg();
+            self.emit_at(Op::NewArray, &[]);
+            self.emit_at(Op::StoreReg, &[u32::from(keys)]);
+            Some(keys)
+        } else {
+            None
+        };
         for property in &target.properties {
             match property {
                 AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(ident) => {
                     let name = ident.binding.name.as_str().to_string();
                     let key = self.name(&name);
-                    used_keys.push(key);
+                    if let Some(keys) = used_keys {
+                        self.emit_at(Op::LoadConst, &[key]);
+                        self.emit_at(Op::ArrayAppend, &[u32::from(keys)]);
+                    }
                     let fb = u32::from(self.builder.alloc_feedback());
                     self.emit_at(Op::GetProp, &[u32::from(obj), key, fb]);
                     if let Some(init) = &ident.init {
@@ -292,12 +285,19 @@ impl<'b, 'a> Compiler<'b, 'a> {
                     let computed = prop.computed;
                     if computed {
                         let key_reg = self.eval_to_reg_from_key(&prop.name)?;
+                        if let Some(keys) = used_keys {
+                            self.emit_at(Op::LoadReg, &[u32::from(key_reg)]);
+                            self.emit_at(Op::ArrayAppend, &[u32::from(keys)]);
+                        }
                         let fb = u32::from(self.builder.alloc_feedback());
                         self.emit_at(Op::GetElem, &[u32::from(obj), u32::from(key_reg), fb]);
                         self.builder.free_reg(key_reg);
                     } else {
                         let key = self.key_index(&prop.name)?;
-                        used_keys.push(key);
+                        if let Some(keys) = used_keys {
+                            self.emit_at(Op::LoadConst, &[key]);
+                            self.emit_at(Op::ArrayAppend, &[u32::from(keys)]);
+                        }
                         let fb = u32::from(self.builder.alloc_feedback());
                         self.emit_at(Op::GetProp, &[u32::from(obj), key, fb]);
                     }
@@ -305,14 +305,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
                 }
             }
         }
-        if let Some(rest) = &target.rest {
-            let keys = self.builder.alloc_reg();
-            self.emit_at(Op::NewArray, &[]);
-            self.emit_at(Op::StoreReg, &[u32::from(keys)]);
-            for key in used_keys {
-                self.emit_at(Op::LoadConst, &[key]);
-                self.emit_at(Op::ArrayAppend, &[u32::from(keys)]);
-            }
+        if let (Some(rest), Some(keys)) = (&target.rest, used_keys) {
             self.emit_at(Op::ObjectRest, &[u32::from(obj), u32::from(keys)]);
             self.builder.free_reg(keys);
             self.assign_target(&rest.target)?;
@@ -322,7 +315,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
     }
 
     fn eval_to_reg_from_key(&mut self, key: &'b PropertyKey<'a>) -> CResult<u16> {
-        self.compile_expr_in_property_key(key)?;
+        self.compile_property_key_expr(key)?;
         Ok(self.store_acc())
     }
 

@@ -354,11 +354,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
                         BindingLoc::Slot(slot) => {
                             self.emit_at(
                                 Op::StoreSlot,
-                                &[
-                                    u32::from(slot.key),
-                                    u32::from(slot.slot),
-                                    name_index,
-                                ],
+                                &[u32::from(slot.key), u32::from(slot.slot), name_index],
                             );
                         }
                     }

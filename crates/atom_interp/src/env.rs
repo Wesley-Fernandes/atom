@@ -98,9 +98,9 @@ pub(crate) fn create_env(
         bindings: HashMap::new(),
     };
     let value = rt.heap.alloc(HeapCell::Builtin(Box::new(data)))?;
-    value.as_cell().ok_or_else(|| {
-        RuntimeError::TypeError("registro de ambiente inv�lido".to_string())
-    })
+    value
+        .as_cell()
+        .ok_or_else(|| RuntimeError::TypeError("registro de ambiente inv�lido".to_string()))
 }
 
 /// Cria um registro de ambiente com chave de escopo e tabela de slots
@@ -126,9 +126,9 @@ pub(crate) fn create_env_slots(
         bindings: HashMap::new(),
     };
     let value = rt.heap.alloc(HeapCell::Builtin(Box::new(data)))?;
-    value.as_cell().ok_or_else(|| {
-        RuntimeError::TypeError("registro de ambiente invalido".to_string())
-    })
+    value
+        .as_cell()
+        .ok_or_else(|| RuntimeError::TypeError("registro de ambiente invalido".to_string()))
 }
 
 /// Procura o ambiente com a chave de escopo dada subindo a cadeia de pais.
@@ -219,9 +219,7 @@ pub(crate) fn declare_binding(
     value: Value,
 ) -> Result<(), RuntimeError> {
     let Some(data) = env_data_mut(rt, env) else {
-        return Err(RuntimeError::TypeError(
-            "ambiente inv�lido".to_string(),
-        ));
+        return Err(RuntimeError::TypeError("ambiente inv�lido".to_string()));
     };
     if data.bindings.contains_key(name) {
         return Ok(());
@@ -244,9 +242,7 @@ pub(crate) fn set_binding_value(
     value: Value,
 ) -> Result<(), RuntimeError> {
     let Some(data) = env_data_mut(rt, env) else {
-        return Err(RuntimeError::TypeError(
-            "ambiente inv�lido".to_string(),
-        ));
+        return Err(RuntimeError::TypeError("ambiente inv�lido".to_string()));
     };
     if let Some(binding) = data.bindings.get_mut(name) {
         binding.value = value;

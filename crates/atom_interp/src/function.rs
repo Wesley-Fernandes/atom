@@ -31,7 +31,7 @@ impl Interpreter {
 
     /// Cria um objeto função a partir de uma função compilada.
     pub(crate) fn create_closure(&mut self, info: Rc<FunctionInfo>) -> Result<Value, RuntimeError> {
-        let (frame_env, frame_this, frame_new_target) = {
+        let (frame_env, frame_this, frame_new_target, frame_callee) = {
             let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
             (
                 frame
@@ -40,9 +40,12 @@ impl Interpreter {
                     .unwrap_or(Value::UNDEFINED),
                 frame.this(),
                 frame.new_target(),
+                frame.callee(),
             )
         };
-        self.create_closure_in(info, frame_env, frame_this, frame_new_target)
+        let frame_home =
+            hidden_get(&self.runtime, frame_callee, "home").unwrap_or(Value::UNDEFINED);
+        self.create_closure_in(info, frame_env, frame_this, frame_new_target, frame_home)
     }
 
     pub(crate) fn create_closure_in(
@@ -51,9 +54,18 @@ impl Interpreter {
         frame_env: Value,
         frame_this: Value,
         frame_new_target: Value,
+        frame_home: Value,
     ) -> Result<Value, RuntimeError> {
         let rt = &mut self.runtime;
-        let function_proto = rt.intrinsics.function_proto;
+        let function_proto = if info.is_generator && info.is_async {
+            rt.intrinsics.async_generator_function_proto
+        } else if info.is_generator {
+            rt.intrinsics.generator_function_proto
+        } else if info.is_async {
+            rt.intrinsics.async_function_proto
+        } else {
+            rt.intrinsics.function_proto
+        };
         let function = alloc_object_with_proto(rt, function_proto)?;
         let guard = rt.roots.pin(function);
         hidden_set(rt, function, "fun", Value::TRUE)?;
@@ -62,7 +74,16 @@ impl Interpreter {
             .ok_or_else(|| RuntimeError::TypeError("função inválida".to_string()))?;
         rt.functions.insert(cell, info.clone());
         hidden_set(rt, function, "env", frame_env)?;
-        hidden_set(rt, function, "home", Value::UNDEFINED)?;
+        hidden_set(
+            rt,
+            function,
+            "home",
+            if info.is_arrow {
+                frame_home
+            } else {
+                Value::UNDEFINED
+            },
+        )?;
         if info.is_arrow {
             hidden_set(rt, function, "this", frame_this)?;
             hidden_set(rt, function, "newtarget", frame_new_target)?;
@@ -206,7 +227,8 @@ impl Interpreter {
         } else {
             Value::UNDEFINED
         };
-        self.stack.push_call(info, caller_index, state, false, args)?;
+        self.stack
+            .push_call(info, caller_index, state, false, args)?;
         if let Some(frame) = self.stack.top() {
             frame.set_generator(Value::UNDEFINED);
             frame.set_internal(crate::stack::INTERNAL_RESERVED, derived_fields);
@@ -504,7 +526,8 @@ impl Interpreter {
             is_construct: construct,
         };
         let caller_index = self.stack.depth().checked_sub(1);
-        self.stack.push_call(info, caller_index, state, true, args)?;
+        self.stack
+            .push_call(info, caller_index, state, true, args)?;
         drop(arguments_guard);
         drop(env_guard);
         drop(func_env_guard);

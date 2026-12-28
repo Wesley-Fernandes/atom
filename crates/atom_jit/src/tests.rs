@@ -438,7 +438,10 @@ fn jit_whole_call_uses_runtime_and_passes_int_args() {
     b.emit(Op::StoreReg, &[u32::from(r_fn)]);
     b.emit(Op::LoadUndefined, &[]);
     b.emit(Op::StoreReg, &[u32::from(r_this)]);
-    b.emit(Op::Call, &[u32::from(r_fn), u32::from(r_this), u32::from(r_arg), 1, 0]);
+    b.emit(
+        Op::Call,
+        &[u32::from(r_fn), u32::from(r_this), u32::from(r_arg), 1, 0],
+    );
     b.emit(Op::Return, &[]);
     let info = b.finish(vec![]);
 
@@ -475,6 +478,7 @@ fn jit_whole_call_uses_runtime_and_passes_int_args() {
 
     // Fallback (status 1) e abort (status 2) gravam a flag correspondente.
     host.outcome = crate::JIT_CALL_FALLBACK;
+    let _ = host.outcome;
     assert_eq!(
         jit.execute_with_runtime(&compiled, &mut regs, &runtime),
         JitExecOutcome::Returned(0)
@@ -482,6 +486,7 @@ fn jit_whole_call_uses_runtime_and_passes_int_args() {
     assert_eq!(regs[0], crate::JIT_WHOLE_DEOPT);
 
     host.outcome = crate::JIT_CALL_ABORT;
+    let _ = host.outcome;
     let _ = jit.execute_with_runtime(&compiled, &mut regs, &runtime);
     assert_eq!(regs[0], crate::JIT_WHOLE_ABORT);
 }

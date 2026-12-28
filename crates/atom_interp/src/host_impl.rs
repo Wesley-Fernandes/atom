@@ -7,7 +7,6 @@ use atom_objects::{
 use atom_value::Value;
 
 use crate::RuntimeError;
-use crate::convert::Hint;
 use crate::interp::Interpreter;
 use crate::object::{
     self, PropertyLookup, alloc_array_value, alloc_object_with_proto, define_own_data,
@@ -283,6 +282,17 @@ impl BuiltinHost for Interpreter {
         if !object::has_own_property(&self.runtime, target, key) {
             return None;
         }
+        let getter = object::own_getter(&self.runtime, target, key);
+        let setter = object::own_setter(&self.runtime, target, key);
+        if getter.is_some() || setter.is_some() {
+            return Some(PropertyDescriptor {
+                get: getter,
+                set: setter,
+                enumerable: Some(true),
+                configurable: Some(true),
+                ..Default::default()
+            });
+        }
         let v = atom_objects::object_get(&self.runtime.heap, &self.runtime.shapes, target, key)
             .unwrap_or(Value::UNDEFINED);
         Some(PropertyDescriptor {
@@ -392,26 +402,43 @@ impl BuiltinHost for Interpreter {
     }
 
     fn to_number(&mut self, value: Value) -> Result<f64, HostError> {
+        let primitive = self.to_primitive(value, PrimitiveHint::Number)?;
         self.runtime
-            .coerce_number(value)
+            .coerce_number(primitive)
             .map_err(runtime_error_to_host)
     }
 
     fn to_string(&mut self, value: Value) -> Result<Value, HostError> {
+        let primitive = self.to_primitive(value, PrimitiveHint::String)?;
         self.runtime
-            .coerce_string(value)
+            .coerce_string(primitive)
             .map_err(runtime_error_to_host)
     }
 
     fn to_primitive(&mut self, value: Value, hint: PrimitiveHint) -> Result<Value, HostError> {
-        let h = match hint {
-            PrimitiveHint::Default => Hint::Default,
-            PrimitiveHint::Number => Hint::Number,
-            PrimitiveHint::String => Hint::String,
+        if !object::is_object_like(&self.runtime, value) {
+            return Ok(value);
+        }
+
+        let names = match hint {
+            PrimitiveHint::String => ["toString", "valueOf"],
+            PrimitiveHint::Default | PrimitiveHint::Number => ["valueOf", "toString"],
         };
-        self.runtime
-            .coerce_primitive(value, h)
-            .map_err(runtime_error_to_host)
+        let _value_guard = self.runtime.roots.pin(value);
+        for name in names {
+            let method = self.get_property(value, &PropertyKey::from_utf8(name))?;
+            if !self.is_callable(method) {
+                continue;
+            }
+            let _method_guard = self.runtime.roots.pin(method);
+            let result = self.call(method, value, &[])?;
+            if !object::is_object_like(&self.runtime, result) {
+                return Ok(result);
+            }
+        }
+        Err(HostError::TypeError(
+            "Cannot convert object to primitive value".to_string(),
+        ))
     }
 
     fn to_property_key(&mut self, value: Value) -> Result<PropertyKey, HostError> {
@@ -460,6 +487,14 @@ impl BuiltinHost for Interpreter {
         let id = self.runtime.next_symbol_id;
         self.runtime.next_symbol_id += 1;
         id
+    }
+
+    fn eval_expression(&mut self, source: &str) -> Result<Value, HostError> {
+        let info = atom_compiler::compile_expression(source)
+            .map_err(|e| HostError::SyntaxError(e.to_string()))?;
+        let fun = self.create_closure(info).map_err(runtime_error_to_host)?;
+        self.invoke_callable(fun, self.runtime.global_object, &[], false)
+            .map_err(runtime_error_to_host)
     }
 
     fn eval_script(&mut self, source: &str) -> Result<Value, HostError> {

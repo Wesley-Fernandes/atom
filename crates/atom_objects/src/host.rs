@@ -282,5 +282,6 @@ pub trait BuiltinHost {
     fn enqueue_microtask(&mut self, job: Value, args: Vec<Value>) -> Result<(), HostError>;
     fn print(&mut self, text: &str);
     fn next_symbol_id(&mut self) -> u64;
+    fn eval_expression(&mut self, source: &str) -> Result<Value, HostError>;
     fn eval_script(&mut self, source: &str) -> Result<Value, HostError>;
 }

@@ -72,7 +72,9 @@ pub enum ExitValueKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum JitExecOutcome {
     Returned(i64),
-    Deopt { resume_pc: u32 },
+    Deopt {
+        resume_pc: u32,
+    },
     OsrExit {
         resume_pc: u32,
         value_kind: ExitValueKind,

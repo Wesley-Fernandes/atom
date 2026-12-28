@@ -423,5 +423,5 @@ pub fn array_named_keys(
     let keys = shapes
         .keys(data.props().shape())
         .ok_or(ObjectError::InvalidShape)?;
-    Ok(keys.to_vec())
+    Ok(keys)
 }

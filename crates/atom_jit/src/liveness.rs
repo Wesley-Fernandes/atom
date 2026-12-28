@@ -63,10 +63,7 @@ impl Liveness {
                     let target = target_index(&index_by_pc, instruction.args[0] as usize)?;
                     next.push(target);
                 }
-                Op::JumpIfFalse
-                | Op::JumpIfTrue
-                | Op::JumpIfNullish
-                | Op::JumpIfNotUndefined => {
+                Op::JumpIfFalse | Op::JumpIfTrue | Op::JumpIfNullish | Op::JumpIfNotUndefined => {
                     let target = target_index(&index_by_pc, instruction.args[0] as usize)?;
                     next.push(target);
                     if let Some(fall) = fallthrough() {
@@ -232,8 +229,8 @@ fn use_def(instruction: &Instruction, reg_count: usize) -> (Vec<bool>, Vec<bool>
                 }
             }
             match instruction.op {
-                GetProp | GetElem | DeleteProp | DeleteElem | GetProto | ObjectRest
-                | SuperCall | SuperCallSpread => {
+                GetProp | GetElem | DeleteProp | DeleteElem | GetProto | ObjectRest | SuperCall
+                | SuperCallSpread => {
                     set(&mut defs, acc);
                 }
                 SetProto | DefineProp | DefineElem | SetProp | SetElem | DefineGetter

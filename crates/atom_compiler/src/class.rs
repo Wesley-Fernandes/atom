@@ -19,6 +19,16 @@ impl<'b, 'a> Compiler<'b, 'a> {
     /// Compila uma declaração ou expressão de classe; o construtor fica no
     /// acumulador.
     pub fn compile_class(&mut self, class: &'b Class<'a>) -> CResult<()> {
+        let class_expression_name = (class.r#type == ClassType::ClassExpression)
+            .then_some(class.id.as_ref())
+            .flatten();
+        let class_expression_name_key = class_expression_name.map(|id| {
+            let key = self.name(id.name.as_str());
+            self.emit_at(Op::PushScope, &[]);
+            self.depth += 1;
+            self.emit_at(Op::DeclareLet, &[key]);
+            key
+        });
         let super_reg = match &class.super_class {
             Some(expr) => Some(self.eval_to_reg(expr)?),
             None => None,
@@ -45,6 +55,10 @@ impl<'b, 'a> Compiler<'b, 'a> {
         let constructor_index = self.builder.add_function(constructor_info);
         self.emit_at(Op::CreateClosure, &[constructor_index]);
         let constructor = self.store_acc();
+        if let Some(name) = class_expression_name_key {
+            self.emit_at(Op::LoadReg, &[u32::from(constructor)]);
+            self.emit_at(Op::InitName, &[name]);
+        }
         if let Some(super_reg) = super_reg {
             self.emit_at(Op::LoadReg, &[u32::from(super_reg)]);
             self.emit_at(Op::SetProto, &[u32::from(constructor)]);
@@ -59,6 +73,7 @@ impl<'b, 'a> Compiler<'b, 'a> {
             self.emit_at(Op::GetProp, &[u32::from(super_reg), key, fb]);
             self.emit_at(Op::SetProto, &[u32::from(prototype)]);
         }
+        self.emit_at(Op::SetHome, &[u32::from(constructor), u32::from(prototype)]);
         self.emit_at(Op::LoadReg, &[u32::from(prototype)]);
         let prototype_key = self.name("prototype");
         self.emit_at(Op::DefineProp, &[u32::from(constructor), prototype_key]);
@@ -153,6 +168,10 @@ impl<'b, 'a> Compiler<'b, 'a> {
             }
         }
         self.emit_at(Op::LoadReg, &[u32::from(constructor)]);
+        if class_expression_name_key.is_some() {
+            self.emit_at(Op::PopScope, &[]);
+            self.depth -= 1;
+        }
         self.builder.free_reg(prototype);
         self.builder.free_reg(constructor);
         if let Some(super_reg) = super_reg {

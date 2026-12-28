@@ -116,6 +116,9 @@ pub struct Binding {
     pub scope: ScopeId,
     /// Span do identificador que declara a ligação, em bytes UTF-8.
     pub span: Span,
+    /// Spans de todas as declarações que compartilham esta ligação (por
+    /// exemplo, parâmetro e `var` com o mesmo nome).
+    pub declarations: Vec<Span>,
     /// `true` se alguma referência de valor parte de outra função (closure).
     pub captured: bool,
     /// `true` se a ligação começa não inicializada e exige checagem de TDZ.

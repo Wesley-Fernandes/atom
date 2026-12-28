@@ -100,10 +100,7 @@ pub(crate) struct Codegen<'a> {
 }
 
 pub(crate) fn fits_i32(value: f64) -> Option<i32> {
-    if value.fract() != 0.0
-        || value < f64::from(i32::MIN)
-        || value > f64::from(i32::MAX)
-    {
+    if value.fract() != 0.0 || value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
         return None;
     }
     Some(value as i32)
@@ -124,10 +121,10 @@ pub(crate) fn static_supported(
     use Op::*;
     match instruction.op {
         LoadConst => const_i32(func, instruction).is_some(),
-        LoadReg | LoadRegTdz | StoreReg | LoadTdz | LoadTrue | LoadFalse | Add | Sub | Mul | Div
-        | Mod | BitOr | BitXor | BitAnd | Shl | Shr | Ushr | Eq | Ne | StrictEq | StrictNe | Lt
-        | Le | Gt | Ge | Neg | Pos | Not | BitNot | Inc | Dec | ToNumber | Jump | JumpIfFalse
-        | JumpIfTrue => true,
+        LoadReg | LoadRegTdz | StoreReg | LoadTdz | LoadTrue | LoadFalse | Add | Sub | Mul
+        | Div | Mod | BitOr | BitXor | BitAnd | Shl | Shr | Ushr | Eq | Ne | StrictEq
+        | StrictNe | Lt | Le | Gt | Ge | Neg | Pos | Not | BitNot | Inc | Dec | ToNumber | Jump
+        | JumpIfFalse | JumpIfTrue => true,
         LoadArg | Return | LoadUndefined | LoadName | Call => matches!(mode, CompileMode::Whole),
         _ => false,
     }
@@ -334,8 +331,8 @@ pub(crate) fn compile(
                 }
             }
             let uses = liveness.uses(index);
-            for reg in 0..reg_count {
-                if uses[reg] && entry_live_set.contains(&(reg as u16)) {
+            for (reg, &used) in uses.iter().take(reg_count).enumerate() {
+                if used && entry_live_set.contains(&(reg as u16)) {
                     entry_regs.insert(reg as u16);
                 }
             }

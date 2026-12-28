@@ -23,6 +23,95 @@ fn close_stream(tables: &mut NetTables, id: usize) {
     tables.ending.remove(&id);
 }
 
+fn write_tcp_bytes(id: usize, bytes: &[u8]) -> Result<i32, String> {
+    NET.with(|n| {
+        let mut tables = n.borrow_mut();
+        if tables
+            .streams
+            .get(id)
+            .and_then(|stream| stream.as_ref())
+            .is_none()
+        {
+            return Err("Invalid stream".to_string());
+        }
+
+        let mut written = 0usize;
+        let has_pending = tables.outbox.get(&id).is_some_and(|buf| !buf.is_empty());
+        if !has_pending {
+            let mut error = None;
+            {
+                let stream = tables
+                    .streams
+                    .get_mut(id)
+                    .and_then(|stream| stream.as_mut())
+                    .expect("validated stream");
+                while written < bytes.len() {
+                    match stream.write(&bytes[written..]) {
+                        Ok(0) => break,
+                        Ok(count) => written += count,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(write_error) => {
+                            error = Some(write_error);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(error) = error {
+                close_stream(&mut tables, id);
+                return Err(format!("write error: {error}"));
+            }
+            if written == bytes.len() {
+                tables.outbox.remove(&id);
+                return Ok(1);
+            }
+        }
+
+        tables
+            .outbox
+            .entry(id)
+            .or_default()
+            .extend_from_slice(&bytes[written..]);
+        match flush_stream(&mut tables, id) {
+            Ok(true) => Ok(1),
+            Ok(false) => Ok(0),
+            Err(error) => {
+                close_stream(&mut tables, id);
+                Err(format!("write error: {error}"))
+            }
+        }
+    })
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+    if hex.len() % 2 != 0 {
+        return Err("hex input must have an even number of digits".to_string());
+    }
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let hi = (pair[0] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex input".to_string())?;
+            let lo = (pair[1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex input".to_string())?;
+            Ok(((hi << 4) | lo) as u8)
+        })
+        .collect()
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
 /// Tenta esvaziar o buffer de escrita sem bloquear. Retorna `true` se tudo
 /// foi escrito (ou se não há nada pendente).
 fn flush_stream(tables: &mut NetTables, id: usize) -> Result<bool, std::io::Error> {
@@ -322,8 +411,9 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         let _ = listener.set_nonblocking(true);
         match listener.accept() {
             Ok((stream, _)) => {
-                // Sockets aceitos pelo caminho assíncrono continuam não
-                // bloqueantes; o event loop faz o polling de leitura/escrita.
+                stream
+                    .set_nonblocking(true)
+                    .map_err(|error| HostError::Error(format!("socket setup failed: {error}")))?;
                 let sid = NET.with(|n| {
                     let mut t = n.borrow_mut();
                     let sid = t.streams.len();
@@ -387,60 +477,38 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         Ok(Value::from_f64(sid as f64))
     })?;
 
+    ctx.register_global_fn("__atom_tcp_connect_nonblocking", 2, |host, _this, args| {
+        let addr_host = str_arg(host, args, 0)?;
+        let port = args
+            .get(1)
+            .and_then(|v| host.to_number(*v).ok())
+            .unwrap_or(80.0) as u16;
+        let stream = TcpStream::connect((addr_host.as_str(), port))
+            .map_err(|e| HostError::Error(format!("ECONNREFUSED: {e}")))?;
+        stream
+            .set_nonblocking(true)
+            .map_err(|e| HostError::Error(format!("socket setup failed: {e}")))?;
+        let sid = NET.with(|n| {
+            let mut t = n.borrow_mut();
+            let sid = t.streams.len();
+            t.streams.push(Some(stream));
+            sid
+        });
+        Ok(Value::from_f64(sid as f64))
+    })?;
+
     ctx.register_global_fn("__atom_tcp_write", 2, |host, _this, args| {
         let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
         let text = str_arg(host, args, 1)?;
-        let bytes = text.as_bytes();
-        let status = NET.with(|n| {
-            let mut t = n.borrow_mut();
-            if t.streams.get(id).and_then(|o| o.as_ref()).is_none() {
-                return Err(HostError::Error("Invalid stream".to_string()));
-            }
-            let mut written = 0usize;
-            let has_pending = t.outbox.get(&id).is_some_and(|b| !b.is_empty());
-            if !has_pending {
-                let mut error: Option<std::io::Error> = None;
-                {
-                    let stream = t
-                        .streams
-                        .get_mut(id)
-                        .and_then(|o| o.as_mut())
-                        .expect("stream checked");
-                    while written < bytes.len() {
-                        match stream.write(&bytes[written..]) {
-                            Ok(0) => break,
-                            Ok(n) => written += n,
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(e) => {
-                                error = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = error {
-                    close_stream(&mut t, id);
-                    return Err(HostError::Error(format!("write error: {err}")));
-                }
-                if written == bytes.len() {
-                    t.outbox.remove(&id);
-                    return Ok(1);
-                }
-            }
-            t.outbox
-                .entry(id)
-                .or_default()
-                .extend_from_slice(&bytes[written..]);
-            match flush_stream(&mut t, id) {
-                Ok(true) => Ok(1),
-                Ok(false) => Ok(0),
-                Err(e) => {
-                    close_stream(&mut t, id);
-                    Err(HostError::Error(format!("write error: {e}")))
-                }
-            }
-        })?;
+        let status = write_tcp_bytes(id, text.as_bytes()).map_err(HostError::Error)?;
+        Ok(Value::from_i32(status))
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_write_hex", 2, |host, _this, args| {
+        let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
+        let hex = str_arg(host, args, 1)?;
+        let bytes = decode_hex(&hex).map_err(HostError::Error)?;
+        let status = write_tcp_bytes(id, &bytes).map_err(HostError::Error)?;
         Ok(Value::from_i32(status))
     })?;
 
@@ -527,6 +595,51 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         }
     })?;
 
+    ctx.register_global_fn("__atom_tcp_try_read_hex", 1, |host, _this, args| {
+        let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
+        const MAX: usize = 65536;
+        let outcome: Result<Option<Vec<u8>>, String> = NET.with(|n| {
+            let mut tables = n.borrow_mut();
+            if tables
+                .streams
+                .get(id)
+                .and_then(|stream| stream.as_ref())
+                .is_none()
+            {
+                return Ok(Some(Vec::new()));
+            }
+            let mut buf = std::mem::take(&mut tables.read_buf);
+            if buf.len() < MAX {
+                buf.resize(MAX, 0);
+            }
+            let read = {
+                let stream = tables
+                    .streams
+                    .get_mut(id)
+                    .and_then(|stream| stream.as_mut())
+                    .expect("validated stream");
+                loop {
+                    match stream.read(&mut buf[..MAX]) {
+                        Ok(0) => break Ok(Some(Vec::new())),
+                        Ok(count) => break Ok(Some(buf[..count].to_vec())),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            break Ok(None);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Err(format!("read error: {error}")),
+                    }
+                }
+            };
+            tables.read_buf = buf;
+            read
+        });
+        match outcome {
+            Ok(Some(bytes)) => host.intern_utf8(&encode_hex(&bytes)),
+            Ok(None) => Ok(Value::NULL),
+            Err(error) => Err(HostError::Error(error)),
+        }
+    })?;
+
     ctx.register_global_fn("__atom_tcp_read", 1, |host, _this, args| {
         let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
         const MAX: usize = 8192;
@@ -556,6 +669,40 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         });
         let text = outcome.map_err(HostError::Error)?;
         host.intern_utf8(&text)
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_read_hex", 1, |host, _this, args| {
+        let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
+        const MAX: usize = 8192;
+        let outcome: Result<Vec<u8>, String> = NET.with(|n| {
+            let mut tables = n.borrow_mut();
+            if tables
+                .streams
+                .get(id)
+                .and_then(|stream| stream.as_ref())
+                .is_none()
+            {
+                return Err("Invalid stream".to_string());
+            }
+            let mut buf = std::mem::take(&mut tables.read_buf);
+            if buf.len() < MAX {
+                buf.resize(MAX, 0);
+            }
+            let result = {
+                let stream = tables
+                    .streams
+                    .get_mut(id)
+                    .and_then(|stream| stream.as_mut())
+                    .expect("validated stream");
+                stream
+                    .read(&mut buf[..MAX])
+                    .map(|count| buf[..count].to_vec())
+            };
+            tables.read_buf = buf;
+            result.map_err(|error| format!("read error: {error}"))
+        });
+        let bytes = outcome.map_err(HostError::Error)?;
+        host.intern_utf8(&encode_hex(&bytes))
     })?;
 
     ctx.register_global_fn("__atom_tcp_close", 1, |_host, _this, args| {
@@ -686,8 +833,8 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         const EventEmitter = globalThis.__nodeModules.events;
 
         // ND-10: net
-        function socketText(data) {
-            return Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
+        function socketBytes(data) {
+            return Buffer.isBuffer(data) ? data : Buffer.from(String(data), "utf8");
         }
         class NetSocket extends EventEmitter {
             constructor(id, blocking) {
@@ -697,17 +844,31 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 this._closed = false;
                 this._ending = false;
                 this._needsFlush = false;
+                this._paused = false;
+                this._writeCallbacks = [];
+                this.destroyed = false;
+                this.readable = true;
+                this.writable = true;
                 this._dataHandler = null;
                 this._eofHandler = null;
             }
-            write(data) {
-                if (this._closed) return false;
+            write(data, encoding, callback) {
+                if (typeof encoding === "function") callback = encoding;
+                if (this._closed) {
+                    if (typeof callback === "function") callback(new Error("Socket is closed"));
+                    return false;
+                }
                 try {
-                    const status = __atom_tcp_write(this._id, socketText(data));
+                    const status = __atom_tcp_write_hex(this._id, socketBytes(data).toString("hex"));
                     this._needsFlush = status === 0;
+                    if (typeof callback === "function") {
+                        if (this._needsFlush) this._writeCallbacks.push(callback);
+                        else callback();
+                    }
                     return true;
                 } catch (e) {
                     this._forceClose();
+                    if (typeof callback === "function") callback(e);
                     return false;
                 }
             }
@@ -717,20 +878,47 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 return txt;
             }
             _pump() {
-                while (!this._closed) {
-                    let chunk;
-                    try { chunk = __atom_tcp_try_read(this._id); }
+                while (!this._closed && !this._paused) {
+                    let hex;
+                    try { hex = __atom_tcp_try_read_hex(this._id); }
                     catch (e) { this._forceClose(); return; }
-                    if (chunk === null) break;
-                    if (chunk === "") { this._forceClose(); return; }
+                    if (hex === null) break;
+                    if (hex === "") {
+                        this.readable = false;
+                        try { this.emit("end"); }
+                        catch (e) {
+                            console.error("Atom socket end listener failed:", e && e.stack ? e.stack : e);
+                            this._forceClose();
+                            return;
+                        }
+                        this._forceClose();
+                        return;
+                    }
+                    globalThis.__atom_io_work = (globalThis.__atom_io_work || 0) + 1;
+                    const chunk = Buffer.from(hex, "hex");
                     if (this._dataHandler) {
                         try { this._dataHandler(chunk); }
-                        catch (e) { this._forceClose(); return; }
+                        catch (e) {
+                            console.error("Atom socket data handler failed:", e && e.stack ? e.stack : e);
+                            this._forceClose();
+                            return;
+                        }
                     } else {
-                        this.emit("data", Buffer.from(chunk, "utf8"));
+                        try { this.emit("data", chunk); }
+                        catch (e) {
+                            console.error("Atom socket data listener failed:", e && e.stack ? e.stack : e);
+                            this._forceClose();
+                            return;
+                        }
                     }
                 }
-                if (!this._closed && (this._needsFlush || this._ending)) this._flush();
+                if (!this._closed && (this._needsFlush || this._ending)) {
+                    try { this._flush(); }
+                    catch (e) {
+                        console.error("Atom socket write callback failed:", e && e.stack ? e.stack : e);
+                        this._forceClose();
+                    }
+                }
             }
             _flush() {
                 if (this._closed || (!this._needsFlush && !this._ending)) return;
@@ -739,6 +927,8 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 catch (e) { this._forceClose(); return; }
                 if (status === 1) {
                     this._needsFlush = false;
+                    const callbacks = this._writeCallbacks.splice(0);
+                    for (const callback of callbacks) callback();
                     if (this._ending) this._finishClose();
                 } else if (status < 0) {
                     this._forceClose();
@@ -746,14 +936,15 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             }
             _pumpBlockingOnce() {
                 if (this._closed) return;
-                let txt;
-                try { txt = __atom_tcp_read(this._id); }
+                let hex;
+                try { hex = __atom_tcp_read_hex(this._id); }
                 catch (e) { this._forceClose(); return; }
-                if (!txt || txt.length === 0) { this._forceClose(); return; }
+                if (!hex || hex.length === 0) { this._forceClose(); return; }
+                const chunk = Buffer.from(hex, "hex");
                 if (this._dataHandler) {
-                    try { this._dataHandler(txt); }
+                    try { this._dataHandler(chunk); }
                     catch (e) { this._forceClose(); }
-                }
+                } else this.emit("data", chunk);
             }
             _notifyClose() {
                 const h = this._eofHandler;
@@ -764,18 +955,31 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             _finishClose() {
                 if (this._closed) return;
                 this._closed = true;
+                this.destroyed = true;
+                this.writable = false;
+                this.readable = false;
                 __atom_tcp_close(this._id);
+                if (this._ending) this.emit("finish");
                 if (this._events && this._events.close) this.emit("close");
                 this._notifyClose();
             }
             _forceClose() {
                 if (this._closed) return;
                 this._closed = true;
+                this.destroyed = true;
+                this.writable = false;
+                this.readable = false;
                 __atom_tcp_close(this._id);
+                for (const callback of this._writeCallbacks.splice(0)) {
+                    callback(new Error("Socket closed before write completed"));
+                }
                 if (this._events && this._events.close) this.emit("close");
                 this._notifyClose();
             }
-            end(data) {
+            end(data, encoding, callback) {
+                if (typeof data === "function") { callback = data; data = undefined; }
+                else if (typeof encoding === "function") callback = encoding;
+                if (typeof callback === "function") this.once("finish", callback);
                 if (this._closed) return;
                 if (data !== undefined && data !== null) this.write(data);
                 if (this._closed) return;
@@ -786,19 +990,37 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 if (status === 1) this._finishClose();
                 else if (status < 0) this._forceClose();
             }
-            destroy() { this._forceClose(); }
+            destroy(error) {
+                if (error) this.emit("error", error);
+                this._forceClose();
+                return this;
+            }
+            pause() { this._paused = true; return this; }
+            resume() { this._paused = false; return this; }
+            setTimeout() { return this; }
+            setNoDelay() { return this; }
+            setKeepAlive() { return this; }
+            cork() {}
+            uncork() {}
+            ref() { return this; }
+            unref() { return this; }
         }
         globalThis.__atom_active_servers = globalThis.__atom_active_servers || [];
         globalThis.__atom_active_sockets = globalThis.__atom_active_sockets || [];
         globalThis.__atom_poll_io = () => {
             for (const s of globalThis.__atom_active_servers.slice()) {
-                try { s._pollAccepts(); } catch (e) {}
+                try { s._pollAccepts(); }
+                catch (e) { console.error("Atom server accept callback failed:", e); }
             }
             const socks = globalThis.__atom_active_sockets;
             for (let i = 0; i < socks.length; i++) {
                 const sock = socks[i];
                 if (!sock._closed) {
-                    try { sock._pump(); } catch (e) { sock._forceClose(); }
+                    try { sock._pump(); }
+                    catch (e) {
+                        console.error("Atom socket I/O callback failed:", e && e.stack ? e.stack : e);
+                        sock._forceClose();
+                    }
                 }
             }
             let w = 0;
@@ -832,7 +1054,14 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 this._v6_id = info.v6_id ?? -1;
                 this._port = info.port;
                 globalThis.__atom_active_servers.push(this);
-                if (typeof cb === "function") cb();
+                const server = this;
+                const notify = () => {
+                    server.emit("listening");
+                    if (typeof cb === "function") cb.call(server);
+                };
+                if (typeof process !== "undefined" && typeof process.nextTick === "function") process.nextTick(notify);
+                else if (typeof queueMicrotask === "function") queueMicrotask(notify);
+                else notify();
                 return this;
             }
             _pollAccepts() {
@@ -843,11 +1072,24 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                         if (sid < 0) break;
                         const sock = new NetSocket(sid, false);
                         globalThis.__atom_active_sockets.push(sock);
+                        globalThis.__atom_io_work = (globalThis.__atom_io_work || 0) + 1;
                         this.emit("connection", sock);
                     }
                 }
             }
             address() { return { port: this._port, family: "IPv4", address: "127.0.0.1" }; }
+            setTimeout(msecs = 0, callback) {
+                const timeout = Number(msecs);
+                if (!Number.isFinite(timeout) || timeout < 0) {
+                    throw new RangeError("timeout must be a non-negative finite number");
+                }
+                if (timeout !== 0) {
+                    throw new Error("Nonzero HTTP server timeouts are not supported");
+                }
+                this.timeout = timeout;
+                if (typeof callback === "function") this.on("timeout", callback);
+                return this;
+            }
             acceptOne() {
                 const sid = __atom_tcp_accept_one(this._id);
                 const sock = new NetSocket(sid, true);
@@ -897,10 +1139,17 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         };
         globalThis.__nodeModules.dns = dnsMod;
         globalThis.__nodeModules["dns/promises"] = dnsMod.promises;
+        const tlsUnavailable = () => {
+            throw new Error("TLS is not supported by this runtime");
+        };
+        class TLSSocket {
+            constructor() { tlsUnavailable(); }
+        }
         globalThis.__nodeModules.tls = {
-            createServer: (opts, cb) => new NetServer(cb),
-            connect: (opts) => new NetSocket(__atom_tcp_connect((opts && opts.host) || "127.0.0.1", opts && opts.port), true),
-            TLSSocket: NetSocket,
+            createServer: tlsUnavailable,
+            connect: tlsUnavailable,
+            createSecureContext: tlsUnavailable,
+            TLSSocket,
         };
 
         // ND-12: http, https, fetch
@@ -918,10 +1167,35 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 this.complete = true;
                 this.socket = sock || null;
                 this.connection = sock || null;
+                this._bodyScheduled = false;
+                this._bodyEmitted = false;
             }
-            resume() { return this; }
+            _scheduleBody() {
+                if (!this._bodyScheduled) {
+                    this._bodyScheduled = true;
+                    Promise.resolve().then(() => {
+                        if (this._bodyEmitted) return;
+                        this._bodyEmitted = true;
+                        if (this.body) this.emit("data", Buffer.from(this.body, "utf8"));
+                        this.emit("end");
+                    });
+                }
+            }
+            on(event, listener) {
+                EventEmitter.prototype.on.call(this, event, listener);
+                if (event === "data" || event === "end") this._scheduleBody();
+                return this;
+            }
+            resume() {
+                this._scheduleBody();
+                return this;
+            }
             pause() { return this; }
-            pipe(dest) { return dest; }
+            pipe(dest) {
+                this.on("data", (chunk) => dest.write(chunk));
+                this.on("end", () => dest.end());
+                return dest;
+            }
         }
         class ServerResponse extends EventEmitter {
             constructor(sock, keepAlive) {
@@ -1004,23 +1278,27 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             METHODS: ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
             STATUS_CODES: { 200: "OK", 201: "Created", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error" },
             parseRequestStrict: (raw) => JSON.parse(__atom_http_parse_strict(String(raw))),
-            createServer: (handler) => {
-                const srv = new NetServer((sock) => {
+            createServer: (options, handler) => {
+                if (typeof options === "function") handler = options;
+                const srv = new NetServer();
+                if (typeof handler === "function") srv.on("request", handler);
+                srv.on("connection", (sock) => {
                     const conn = {
-                        buffer: "",
+                        buffer: Buffer.alloc(0),
                         closed: false,
                         onData(chunk) {
                             if (this.closed) return;
-                            this.buffer += chunk;
+                            const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+                            this.buffer = Buffer.concat([this.buffer, bytes]);
                             this.process();
                         },
                         onClose() {
                             this.closed = true;
-                            this.buffer = "";
+                            this.buffer = Buffer.alloc(0);
                         },
                         process() {
                             while (!this.closed) {
-                                const outcome = JSON.parse(__atom_http_try_parse(this.buffer));
+                                const outcome = JSON.parse(__atom_http_try_parse(this.buffer.toString("utf8")));
                                 if (outcome.status === "incomplete") return;
                                 if (outcome.status === "error") {
                                     this.closed = true;
@@ -1029,15 +1307,30 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                                 }
                                 this.buffer = this.buffer.slice(outcome.consumed);
                                 const connHeader = outcome.headers && outcome.headers.connection ? String(outcome.headers.connection).toLowerCase() : "";
+                                const upgradeHeader = outcome.headers && outcome.headers.upgrade ? String(outcome.headers.upgrade).toLowerCase() : "";
+                                if (connHeader.split(",").some((token) => token.trim() === "upgrade") && upgradeHeader) {
+                                    const req = new IncomingMessage(outcome, sock);
+                                    const head = this.buffer;
+                                    this.buffer = Buffer.alloc(0);
+                                    this.closed = true;
+                                    sock._dataHandler = null;
+                                    if (!srv.emit("upgrade", req, sock, head)) {
+                                        sock.end("HTTP/1.1 426 Upgrade Required\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+                                    }
+                                    return;
+                                }
                                 const keepAlive = outcome.version === "HTTP/1.1" ? !connHeader.includes("close") : connHeader.includes("keep-alive");
                                 const req = new IncomingMessage(outcome, sock);
                                 const res = new ServerResponse(sock, keepAlive);
                                 req.res = res;
                                 res.req = req;
                                 try {
-                                    if (typeof handler === "function") handler(req, res);
-                                    else { res.statusCode = 404; res.end(); }
+                                    if (!srv.emit("request", req, res)) {
+                                        res.statusCode = 404;
+                                        res.end();
+                                    }
                                 } catch (e) {
+                                    console.error("Atom HTTP request handler failed:", e && e.stack ? e.stack : e);
                                     try { res.statusCode = 500; res.end("Internal Server Error"); } catch (e2) {}
                                     return;
                                 }
@@ -1056,7 +1349,11 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             ServerResponse,
         };
         globalThis.__nodeModules.http = httpMod;
-        globalThis.__nodeModules.https = httpMod;
+        globalThis.__nodeModules.https = {
+            createServer: tlsUnavailable,
+            request: tlsUnavailable,
+            get: tlsUnavailable,
+        };
 
         class Headers {
             constructor(init) {
@@ -1103,19 +1400,266 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         };
 
         // ND-13: http2, WebSocket, dgram
+        const http2Unavailable = () => {
+            throw new Error("HTTP/2 is not supported by this runtime");
+        };
         globalThis.__nodeModules.http2 = {
-            createServer: (handler) => httpMod.createServer(handler),
+            createServer: http2Unavailable,
+            createSecureServer: http2Unavailable,
+            connect: http2Unavailable,
             constants: { HTTP2_HEADER_PATH: ":path", HTTP2_HEADER_METHOD: ":method", HTTP2_HEADER_STATUS: ":status" },
         };
         class WebSocket extends EventEmitter {
-            constructor(url) {
+            constructor(address, protocols) {
                 super();
-                this.url = String(url);
-                this.readyState = 1;
+                const target = new URL(String(address));
+                if (target.protocol !== "ws:") {
+                    throw new TypeError("Only ws:// is supported until TLS transport is available");
+                }
+                this.url = String(address);
+                this.protocol = "";
+                this.extensions = "";
+                this.readyState = WebSocket.CONNECTING;
+                this.bufferedAmount = 0;
+                this.binaryType = "nodebuffer";
+                this._target = target;
+                this._buffer = Buffer.alloc(0);
+                this._fragmentOpcode = 0;
+                this._fragments = [];
+                this._fragmentLength = 0;
+                this._closeSent = false;
+                this._closeReceived = false;
+                this._protocols = protocols === undefined ? [] :
+                    (Array.isArray(protocols) ? protocols.map(String) : [String(protocols)]);
+                const crypto = globalThis.__nodeModules.crypto;
+                this._key = crypto.randomBytes(16).toString("base64");
+                const port = Number(target.port) || 80;
+                const host = target.hostname;
+                const socketId = __atom_tcp_connect_nonblocking(host, port);
+                this._socket = new NetSocket(socketId, false);
+                globalThis.__atom_active_sockets.push(this._socket);
+                this._socket.on("data", (chunk) => this._consume(chunk));
+                this._socket.on("close", () => this._finishClose());
+                const resource = target.pathname + target.search;
+                const request =
+                    "GET " + (resource || "/") + " HTTP/1.1\r\n" +
+                    "Host: " + target.host + "\r\n" +
+                    "Upgrade: websocket\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "Sec-WebSocket-Key: " + this._key + "\r\n" +
+                    "Sec-WebSocket-Version: 13\r\n" +
+                    (this._protocols.length ? "Sec-WebSocket-Protocol: " + this._protocols.join(", ") + "\r\n" : "") +
+                    "\r\n";
+                this._socket.write(request);
             }
-            send(data) { this.emit("message", { data }); }
-            close() { this.readyState = 3; this.emit("close"); }
+            _consume(chunk) {
+                this._buffer = Buffer.concat([this._buffer, chunk]);
+                if (this.readyState === WebSocket.CONNECTING) {
+                    const responseText = this._buffer.toString("utf8");
+                    const end = responseText.indexOf("\r\n\r\n");
+                    if (end < 0) {
+                        if (this._buffer.length > 65536) this._fail("WebSocket handshake headers exceed limit");
+                        return;
+                    }
+                    const headerEnd = end + 4;
+                    const lines = responseText.slice(0, end).split("\r\n");
+                    const status = lines.shift() || "";
+                    const headers = Object.create(null);
+                    for (const line of lines) {
+                        const colon = line.indexOf(":");
+                        if (colon <= 0) { this._fail("Invalid WebSocket handshake response"); return; }
+                        const name = line.slice(0, colon).trim().toLowerCase();
+                        const value = line.slice(colon + 1).trim();
+                        headers[name] = headers[name] ? headers[name] + ", " + value : value;
+                    }
+                    const expected = globalThis.__nodeModules.crypto
+                        .createHash("sha1")
+                        .update(this._key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+                        .digest("base64");
+                    if (!/^HTTP\/1\.[01] 101(?: |$)/.test(status) ||
+                        (headers.upgrade || "").toLowerCase() !== "websocket" ||
+                        !(headers.connection || "").toLowerCase().split(",").some((v) => v.trim() === "upgrade") ||
+                        headers["sec-websocket-accept"] !== expected) {
+                        this._fail("WebSocket handshake rejected");
+                        return;
+                    }
+                    this.protocol = headers["sec-websocket-protocol"] || "";
+                    if (this.protocol && !this._protocols.includes(this.protocol)) {
+                        this._fail("Server selected an unrequested WebSocket subprotocol");
+                        return;
+                    }
+                    this._buffer = this._buffer.slice(headerEnd);
+                    this.readyState = WebSocket.OPEN;
+                    this.emit("open");
+                    if (typeof this.onopen === "function") this.onopen({ target: this });
+                }
+                if (this.readyState === WebSocket.OPEN || this.readyState === WebSocket.CLOSING) {
+                    this._parseFrames();
+                }
+            }
+            _parseFrames() {
+                while (this._buffer.length >= 2) {
+                    const first = this._buffer[0];
+                    const second = this._buffer[1];
+                    const fin = (first & 0x80) !== 0;
+                    const opcode = first & 0x0f;
+                    if ((first & 0x70) !== 0 || (second & 0x80) !== 0) {
+                        this._fail("Invalid WebSocket frame flags");
+                        return;
+                    }
+                    let length = second & 0x7f;
+                    let offset = 2;
+                    if (length === 126) {
+                        if (this._buffer.length < 4) return;
+                        length = this._buffer[2] * 256 + this._buffer[3];
+                        offset = 4;
+                    } else if (length === 127) {
+                        if (this._buffer.length < 10) return;
+                        length = 0;
+                        for (let i = 2; i < 10; i++) {
+                            if (length > 0x1fffff) { this._fail("WebSocket frame too large"); return; }
+                            length = length * 256 + this._buffer[i];
+                        }
+                        offset = 10;
+                    }
+                    const control = opcode >= 8;
+                    if (length > 16 * 1024 * 1024 ||
+                        (control && (!fin || length > 125)) ||
+                        (opcode !== 0 && opcode !== 1 && opcode !== 2 && opcode !== 8 && opcode !== 9 && opcode !== 10)) {
+                        this._fail("Invalid or oversized WebSocket frame");
+                        return;
+                    }
+                    if (this._buffer.length < offset + length) return;
+                    const payload = this._buffer.slice(offset, offset + length);
+                    this._buffer = this._buffer.slice(offset + length);
+                    if (opcode === 9) {
+                        this._sendFrame(10, payload);
+                        this.emit("ping", payload);
+                        continue;
+                    }
+                    if (opcode === 10) {
+                        this.emit("pong", payload);
+                        continue;
+                    }
+                    if (opcode === 8) {
+                        this._closeReceived = true;
+                        let code = 1005;
+                        let reason = "";
+                        if (payload.length === 1) { this._fail("Invalid WebSocket close frame"); return; }
+                        if (payload.length >= 2) {
+                            code = payload[0] * 256 + payload[1];
+                            reason = payload.slice(2).toString("utf8");
+                        }
+                        this._closeCode = code;
+                        this._closeReason = reason;
+                        if (!this._closeSent) this._sendClose(payload);
+                        this._socket.end();
+                        this.readyState = WebSocket.CLOSING;
+                        continue;
+                    }
+                    if (opcode === 0) {
+                        if (this._fragmentOpcode === 0) { this._fail("Unexpected WebSocket continuation frame"); return; }
+                        this._fragments.push(payload);
+                        this._fragmentLength += payload.length;
+                        if (this._fragmentLength > 16 * 1024 * 1024) { this._fail("WebSocket message too large"); return; }
+                        if (fin) {
+                            const complete = Buffer.concat(this._fragments, this._fragmentLength);
+                            const originalOpcode = this._fragmentOpcode;
+                            this._fragmentOpcode = 0;
+                            this._fragments = [];
+                            this._fragmentLength = 0;
+                            this._deliver(originalOpcode, complete);
+                        }
+                        continue;
+                    }
+                    if (this._fragmentOpcode !== 0) { this._fail("Interleaved WebSocket data messages"); return; }
+                    if (fin) this._deliver(opcode, payload);
+                    else {
+                        this._fragmentOpcode = opcode;
+                        this._fragments = [payload];
+                        this._fragmentLength = payload.length;
+                    }
+                }
+            }
+            _deliver(opcode, payload) {
+                const isBinary = opcode === 2;
+                const data = isBinary ? payload : payload.toString("utf8");
+                this.emit("message", data, isBinary);
+                if (typeof this.onmessage === "function") this.onmessage({ data, target: this });
+            }
+            _sendFrame(opcode, payload, fin) {
+                if (this.readyState !== WebSocket.OPEN && !(opcode === 8 && this.readyState === WebSocket.CLOSING)) return;
+                const length = payload.length;
+                const mask = globalThis.__nodeModules.crypto.randomBytes(4);
+                const header = [];
+                header.push((fin === false ? 0 : 0x80) | opcode);
+                if (length < 126) header.push(0x80 | length);
+                else if (length <= 65535) header.push(0x80 | 126, (length >>> 8) & 0xff, length & 0xff);
+                else {
+                    header.push(0x80 | 127, 0, 0, 0, 0,
+                        Math.floor(length / 0x1000000) & 0xff,
+                        (length >>> 16) & 0xff,
+                        (length >>> 8) & 0xff,
+                        length & 0xff);
+                }
+                const masked = [];
+                for (let i = 0; i < length; i++) masked.push(payload[i] ^ mask[i & 3]);
+                this._socket.write(Buffer.concat([Buffer.from(header), mask, Buffer.from(masked)]));
+            }
+            _sendClose(payload) {
+                if (this._closeSent) return;
+                this._closeSent = true;
+                this.readyState = WebSocket.CLOSING;
+                this._sendFrame(8, payload);
+            }
+            _fail(message) {
+                const error = new Error(message);
+                this.emit("error", error);
+                if (typeof this.onerror === "function") this.onerror({ error, message, target: this });
+                this.readyState = WebSocket.CLOSING;
+                if (this._socket) this._socket.destroy();
+            }
+            send(data) {
+                if (this.readyState !== WebSocket.OPEN) throw new Error("WebSocket is not open");
+                const binary = Buffer.isBuffer(data) || data instanceof Uint8Array;
+                const payload = binary ? Buffer.from(data) : Buffer.from(String(data), "utf8");
+                this._sendFrame(binary ? 2 : 1, payload);
+            }
+            ping(data) {
+                if (this.readyState !== WebSocket.OPEN) throw new Error("WebSocket is not open");
+                const payload = Buffer.isBuffer(data) ? data : Buffer.from(String(data), "utf8");
+                if (payload.length > 125) throw new RangeError("WebSocket control payload exceeds 125 bytes");
+                this._sendFrame(9, payload);
+            }
+            close(code, reason) {
+                if (this.readyState === WebSocket.CLOSED || this.readyState === WebSocket.CLOSING) return;
+                let payload = Buffer.alloc(0);
+                if (code !== undefined) {
+                    const message = reason === undefined ? "" : String(reason);
+                    payload = Buffer.from([((code >>> 8) & 0xff), code & 0xff]);
+                    payload = Buffer.concat([payload, Buffer.from(message, "utf8")]);
+                    if (payload.length > 125) throw new RangeError("WebSocket close reason exceeds 123 bytes");
+                }
+                this._sendClose(payload);
+                if (this._closeReceived) this._socket.end();
+            }
+            terminate() { if (this._socket) this._socket.destroy(); }
+            _finishClose() {
+                if (this.readyState === WebSocket.CLOSED) return;
+                this.readyState = WebSocket.CLOSED;
+                this.emit("close", this._closeCode || 1006, this._closeReason || "");
+                if (typeof this.onclose === "function") {
+                    this.onclose({ code: this._closeCode || 1006, reason: this._closeReason || "", wasClean: this._closeReceived, target: this });
+                }
+            }
+            addEventListener(type, listener) { this.on(type, listener); }
+            removeEventListener(type, listener) { this.off(type, listener); }
         }
+        WebSocket.CONNECTING = 0;
+        WebSocket.OPEN = 1;
+        WebSocket.CLOSING = 2;
+        WebSocket.CLOSED = 3;
+        globalThis.WebSocket = WebSocket;
         globalThis.WebSocket = WebSocket;
         globalThis.__nodeModules.dgram = {
             createSocket: () => {

@@ -5,3 +5,7 @@ node_modules/
 *.rs.bk
 .DS_Store
 Thumbs.db
+
+# artefatos de build
+/dist/
+/installer/target/

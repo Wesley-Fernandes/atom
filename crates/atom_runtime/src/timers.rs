@@ -34,11 +34,7 @@ struct SharedQueues {
 }
 
 /// Fixa o callback e os argumentos extra no conjunto de raízes do GC.
-fn pin_callback(
-    host: &dyn BuiltinHost,
-    callback: Value,
-    args: &[Value],
-) -> Vec<RootGuard> {
+fn pin_callback(host: &dyn BuiltinHost, callback: Value, args: &[Value]) -> Vec<RootGuard> {
     let roots = host.roots();
     let mut guards = Vec::with_capacity(args.len() + 1);
     guards.push(roots.pin(callback));

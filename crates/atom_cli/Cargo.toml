@@ -10,6 +10,7 @@ name = "atom"
 path = "src/main.rs"
 
 [dependencies]
+atom_parser = { path = "../atom_parser" }
 atom_node = { path = "../atom_node" }
 atom_runtime = { path = "../atom_runtime" }
 atom_vm = { path = "../atom_vm" }

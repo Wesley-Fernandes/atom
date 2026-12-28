@@ -1,18 +1,18 @@
 # STATUS
 
-Atualizado em: 2026-12-25.
+Atualizado em: 2026-12-28.
 
 ## Resumo
 
-- **Versão do workspace: `0.1.15`** — o número de patch sobe a cada tarefa concluída (próxima: `0.1.16`).
-- **Fase 0 (Fundação) concluída: 10 de 10 tarefas.**
-- **Fase 1 (Front-end) concluída: 4 de 4 tarefas (FE-01, FE-02, FE-03 e FE-04).**
-- **Fase 2 (Valores e memória) concluída: 7 de 7 tarefas (MEM-01 a MEM-07).**
-- **Fase 3 (Bytecode e interpretador) concluída: 12 de 12 tarefas (BC-01 a BC-12).**
-- Total: 35 de 95 tarefas concluídas; faltam 60. A Fase 3 está concluída e as fases 4 a 9 ainda não iniciadas.
-- Próxima tarefa recomendada: **BC-13** (primeira tarefa da Fase 4, biblioteca padrão).
-- Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`) e CI verde no GitHub (último run verificado `50324920322`, Windows e Linux).
-- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards (23 `Done`, 72 `Todo` no último sync; BC-03 pendente de `cargo xtask project sync`), campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync` (executado a cada entrega).
+- **Versão do workspace: `0.1.16`** — o número de patch sobe a cada entrega (próxima: `0.1.17`).
+- **Fases 0 a 9 concluídas: 95 de 95 tarefas** marcadas nos arquivos de `docs/tasks/`.
+  - 0 — Fundação: 10/10; 1 — Front-end: 4/4; 2 — Valores e memória: 7/7; 3 — Bytecode e interpretador: 12/12.
+  - 4 — Biblioteca padrão: 12/12; 5 — Runtime: 10/10; 6 — Compatibilidade com Node: 19/19.
+  - 7 — Node-API: 5/5; 8 — Performance: 11/11; 9 — Robustez: 5/5.
+- **Compatibilidade prática atual:** `cargo xtask check`, `cargo xtask lint` e `cargo xtask test --changed` passam; os testes reais em `tests/compat` passam para Express 4.21.2, Koa 2.16.0, Fastify 5.2.1, `ws@8.18.3` e Socket.IO 4.8.1; `npm run diagnose:frameworks` carrega todos os pacotes fixados. Detalhes e limitações em [testes-praticos-compatibilidade.md](testes-praticos-compatibilidade.md).
+- **Próxima prioridade:** não há tarefa planejada pendente nas fases; o foco passa a ser ampliar a compatibilidade prática (TLS/HTTPS, HTTP/2, testes de framework mais completos e regressões de APIs Node).
+- Repositório publicado em `https://github.com/Wesley-Fernandes/atom.git`: branch `main` rastreando `origin/main` (commit inicial `5df98d7`). O CI no GitHub Actions cobre Windows e Linux com `check`, `lint` e `test --all`, além de um job dedicado de Miri e GC stress.
+- Pendências organizadas no [GitHub Project ATOM](https://github.com/Wesley-Fernandes/atom/projects): 95 cards, campos `Status` e `Fase` e views `Todas as tarefas`, `Board`, `Pendências` e `Fase 1 — Front-end`. A regra de conclusão em `docs/AGENTS.md` exige sincronizar os cards com `cargo xtask project sync`; o último sync local não foi executado nesta entrega porque o token do GitHub está ausente no ambiente (`GH_TOKEN`, `gh auth login` ou credential helper).
 
 ## Progresso por fase
 
@@ -28,6 +28,25 @@ Atualizado em: 2026-12-25.
 | 7 — Node-API | [tasks/fase-7-node-api.md](tasks/fase-7-node-api.md) | 5 | 5 |
 | 8 — Performance | [tasks/fase-8-performance.md](tasks/fase-8-performance.md) | 11 | 11 |
 | 9 — Robustez | [tasks/fase-9-robustez.md](tasks/fase-9-robustez.md) | 5 | 5 |
+
+Total: 95 tarefas; 95 concluídas.
+
+## O que as Fases 4 a 9 entregaram
+
+- **Fase 4 — Biblioteca padrão (`atom_builtins`)**: `Object`, `Function`, `Error`, `Symbol`, `globalThis`, `Number`, `Math`, `BigInt`, `String`, `Array`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `RegExp`, `JSON`, `Date`, `Temporal`, `ArrayBuffer`, `SharedArrayBuffer`, TypedArrays, `DataView`, `Atomics`, `Proxy`, `Reflect` e `Intl`, com cobertura em testes unitários e nas pastas mapeadas do test262. Inclui os métodos legados do Anexo B em `std01_object_annexb.rs` e a instalação do `Function` como construtor real com `Function.prototype.constructor`.
+- **Fase 5 — Runtime (`atom_vm`, `atom_runtime`, `atom_cli`)**: API pública do `VmContext`, event loop com fases do Node e threadpool, `nextTick`/timers/`setImmediate`, loader ESM com `oxc_resolver`, CommonJS e interop ESM, cache de bytecode em disco, CLI (`atom arquivo`, `-e`, `-p`, REPL, `init`/`install`/`remove`/`run`), resolução sem extensão, `watch` e `watch --hot`.
+- **Fase 6 — Compatibilidade com Node (`atom_node`)**: módulos `node:*` e aliases `atom:*` para `console`, `util`, `process`, `events`, `AbortController`, `Buffer`, `stream`/`stream/web`, `path`, `url`, `querystring`, `string_decoder`, `assert`, `fs`/`fs/promises`, `async_hooks`, `TextEncoder`/`TextDecoder`/`Blob`/`structuredClone`, `net`, `dns`, `tls`, `http`, `https`, `fetch`, `http2`, `WebSocket`, `dgram`, `child_process`, `os`, `tty`, `readline`, `worker_threads`, `cluster`, `crypto`, `zlib`, `vm`, `node:test`, `node:sqlite` e `WebAssembly`. Os fixtures `tests/compat` exercitam servidores e clientes reais para Express, Koa, Fastify, `ws` e Socket.IO.
+- **Fase 7 — Node-API (`atom_napi`)**: exportação dos símbolos `napi_*`, tratamento do delay-load de `node.exe`, valores/objetos/funções/erros, references/finalizers/handle scopes, async work/threadsafe functions e carregamento de addons `.node`; `unsafe` fica restrito ao crate e os testes passam com GC stress.
+- **Fase 8 — Performance (`atom_jit`, `atom_bytecode`, `atom_gc`, `atom_interp`)**: contadores e profiling, inline caches de propriedades e chamadas, caminhos rápidos de inteiros, GC geracional com write barriers, JIT baseline com Cranelift e stack maps/W^X, OSR, desotimização, otimizador com especulação de tipos, inlining/escape analysis e melhorias de startup.
+- **Fase 9 — Robustez**: fuzzing diferencial, Miri e GC stress no CI, debugger com Chrome DevTools, portabilidade Linux/macOS e fluxo de releases/`COMPAT.md`.
+
+## Correções de compatibilidade recentes (2026-12-28)
+
+- **Anexo B em `Object.prototype`**: adicionados `__defineGetter__`, `__defineSetter__`, `__lookupGetter__` e `__lookupSetter__` em `crates/atom_builtins/src/std01_object_annexb.rs`, com busca no protótipo e erros `TypeError` para acessores não chamáveis. `get_own_property_descriptor` em `crates/atom_interp/src/host_impl.rs` passou a devolver descritores de acesso (`get`/`set`) em vez de dados.
+- **`net.Server.listen`**: `listening` e o callback agora são notificados de forma assíncrona (`process.nextTick`, com fallback `queueMicrotask`), com `this` ligado ao servidor e retorno do próprio servidor; antes o callback era síncrono, quebrando o bootstrap de frameworks.
+- **`Buffer`**: adicionado `Buffer.allocUnsafeSlow` e ajustado o `Buffer` para `safe-buffer`/Express (`res.json()`/ETag).
+- **Funções async e geradoras**: `atom_compiler` separa `is_generator` de `is_async`; `atom_interp` cria protótipos distintos para `GeneratorFunction`, `AsyncFunction` e `AsyncGeneratorFunction` e liga `Function.prototype.constructor`. Isso corrige `is-generator-function` e o caminho de `depd` usado pelo Koa.
+- **Regressões**: `crates/atom_node/src/compat_tests.rs` cobre Anexo B, `listen`, `Buffer.allocUnsafeSlow`; `crates/atom_interp/src/tests_bc09_10.rs` cobre os protótipos de função e o construtor `Function`.
 
 ## O que a Fase 0 entregou
 

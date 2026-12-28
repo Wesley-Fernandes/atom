@@ -4,6 +4,75 @@ use atom_value::Value;
 use crate::helpers::{key, value_to_utf8};
 use crate::test_host::TestHost;
 
+fn test_iterator_next(
+    host: &mut dyn BuiltinHost,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, HostError> {
+    let items = host.get_property(this, &key("\0test_values"))?;
+    let index = host
+        .get_property(this, &key("\0test_index"))?
+        .as_int32()
+        .unwrap_or(0)
+        .max(0) as usize;
+    let length = host
+        .get_property(items, &key("length"))?
+        .as_int32()
+        .unwrap_or(0)
+        .max(0) as usize;
+    let result = host.alloc_object(host.intrinsics().object_proto)?;
+    let result_guard = host.roots().pin(result);
+    if index >= length {
+        host.set_property(result, &key("value"), Value::UNDEFINED)?;
+        host.set_property(result, &key("done"), Value::TRUE)?;
+    } else {
+        let value = host.get_property(items, &key(&index.to_string()))?;
+        let value_guard = host.roots().pin(value);
+        host.set_property(
+            this,
+            &key("\0test_index"),
+            Value::from_i32((index + 1) as i32),
+        )?;
+        host.set_property(result, &key("value"), value)?;
+        host.set_property(result, &key("done"), Value::FALSE)?;
+        drop(value_guard);
+    }
+    drop(result_guard);
+    Ok(result)
+}
+
+fn test_iterable(host: &mut TestHost, values: &[Value]) -> Value {
+    let iterable = host.alloc_object(host.intrinsics.object_proto).unwrap();
+    let iterable_guard = host.roots().pin(iterable);
+    let items = host.alloc_array(values.len()).unwrap();
+    let items_guard = host.roots().pin(items);
+    for (index, &value) in values.iter().enumerate() {
+        host.set_property(items, &key(&index.to_string()), value)
+            .unwrap();
+    }
+    host.set_property(iterable, &key("\0test_values"), items)
+        .unwrap();
+    host.set_property(iterable, &key("\0test_index"), Value::from_i32(0))
+        .unwrap();
+    let iterator_method = host
+        .register_native("testIterator", 0, false, |_host, this, _args| Ok(this))
+        .unwrap();
+    let iterator_method_guard = host.roots().pin(iterator_method);
+    let next_method = host
+        .register_native("testIteratorNext", 0, false, test_iterator_next)
+        .unwrap();
+    let next_method_guard = host.roots().pin(next_method);
+    host.set_property(iterable, &key("Symbol(Symbol.iterator)"), iterator_method)
+        .unwrap();
+    host.set_property(iterable, &key("next"), next_method)
+        .unwrap();
+    drop(next_method_guard);
+    drop(iterator_method_guard);
+    drop(items_guard);
+    drop(iterable_guard);
+    iterable
+}
+
 #[test]
 fn std01_globals_object_error_symbol() {
     let mut h = TestHost::new();
@@ -240,6 +309,31 @@ fn std05_collections_and_ephemeron_gc_stress() {
     let mut h = TestHost::new();
     h.heap.set_stress(true);
 
+    let set_iterable = test_iterable(&mut h, &[Value::from_i32(1), Value::from_i32(2)]);
+    let _set_iterable_guard = h.roots().pin(set_iterable);
+    let set = h.call_global("Set", &[set_iterable]).unwrap();
+    let _set_guard = h.roots().pin(set);
+    assert_eq!(
+        h.call_method(set, "size", &[]).unwrap().as_f64().unwrap(),
+        2.0
+    );
+
+    let pair = h.alloc_array(2).unwrap();
+    let _pair_guard = h.roots().pin(pair);
+    h.set_property(pair, &key("0"), Value::from_i32(7)).unwrap();
+    h.set_property(pair, &key("1"), Value::from_i32(8)).unwrap();
+    let entries = test_iterable(&mut h, &[pair]);
+    let _entries_guard = h.roots().pin(entries);
+    let initialized_map = h.call_global("Map", &[entries]).unwrap();
+    let _initialized_map_guard = h.roots().pin(initialized_map);
+    assert_eq!(
+        h.call_method(initialized_map, "get", &[Value::from_i32(7)])
+            .unwrap()
+            .as_f64()
+            .unwrap(),
+        8.0
+    );
+
     let map = h.call_global("Map", &[]).unwrap();
     let _mg = h.roots().pin(map);
     let k = h.intern_utf8("x").unwrap();
@@ -290,6 +384,63 @@ fn std06_regexp_flags_and_named_groups() {
     let m2 = h.call_method(re, "exec", &[input]).unwrap();
     let m2_0 = h.get_property(m2, &key("0")).unwrap();
     assert_eq!(value_to_utf8(&mut h, m2_0).unwrap(), "2027-01");
+
+    let class_pattern = h.intern_utf8(r"[\x23-\x5b\x5d-\x7e]").unwrap();
+    let _cpg = h.roots().pin(class_pattern);
+    let class_re = h.call_global("RegExp", &[class_pattern]).unwrap();
+    let _crg = h.roots().pin(class_re);
+    for (sample, expected) in [
+        ("#", true),
+        ("[", true),
+        ("]", true),
+        ("~", true),
+        (" ", false),
+    ] {
+        let sample = h.intern_utf8(sample).unwrap();
+        let _sg = h.roots().pin(sample);
+        assert_eq!(
+            h.call_method(class_re, "test", &[sample]).unwrap(),
+            if expected { Value::TRUE } else { Value::FALSE }
+        );
+    }
+
+    let unicode_pattern = h.intern_utf8(r"[\u0023-\u005b]").unwrap();
+    let _upg = h.roots().pin(unicode_pattern);
+    let unicode_re = h.call_global("RegExp", &[unicode_pattern]).unwrap();
+    let _urg = h.roots().pin(unicode_re);
+    let unicode_sample = h.intern_utf8("[").unwrap();
+    let _usg = h.roots().pin(unicode_sample);
+    assert_eq!(
+        h.call_method(unicode_re, "test", &[unicode_sample])
+            .unwrap(),
+        Value::TRUE
+    );
+
+    let code_point_pattern = h.intern_utf8(r"[\u{0023}-\u{005b}]").unwrap();
+    let _cppg = h.roots().pin(code_point_pattern);
+    let unicode_flag = h.intern_utf8("u").unwrap();
+    let _ufg = h.roots().pin(unicode_flag);
+    let code_point_re = h
+        .call_global("RegExp", &[code_point_pattern, unicode_flag])
+        .unwrap();
+    let _cprg = h.roots().pin(code_point_re);
+    assert_eq!(
+        h.call_method(code_point_re, "test", &[unicode_sample])
+            .unwrap(),
+        Value::TRUE
+    );
+
+    let control_pattern = h.intern_utf8(r"[\0-\x20]").unwrap();
+    let _cpg = h.roots().pin(control_pattern);
+    let control_re = h.call_global("RegExp", &[control_pattern]).unwrap();
+    let _crg = h.roots().pin(control_re);
+    let control_sample = h.intern_utf8(" ").unwrap();
+    let _csg = h.roots().pin(control_sample);
+    assert_eq!(
+        h.call_method(control_re, "test", &[control_sample])
+            .unwrap(),
+        Value::TRUE
+    );
 }
 
 #[test]

@@ -424,6 +424,20 @@ pub fn install_nd01_03(ctx: &mut VmContext) -> Result<(), VmError> {
         proc.stderr = {{ write: (s) => {{ const t = String(s); __atom_stderr(t.endsWith("\n") ? t.slice(0, -1) : t); return true; }}, isTTY: false }};
         globalThis.process = proc;
         globalThis.__nodeModules.process = proc;
+        const timers = {{
+            setTimeout: globalThis.setTimeout,
+            clearTimeout: globalThis.clearTimeout,
+            setInterval: globalThis.setInterval,
+            clearInterval: globalThis.clearInterval,
+            setImmediate: globalThis.setImmediate,
+            clearImmediate: globalThis.clearImmediate,
+        }};
+        timers.promises = {{
+            setTimeout: (delay, value) => new Promise((resolve) => timers.setTimeout(() => resolve(value), delay)),
+            setImmediate: (value) => new Promise((resolve) => timers.setImmediate(() => resolve(value))),
+        }};
+        globalThis.__nodeModules.timers = timers;
+        globalThis.__nodeModules["timers/promises"] = timers.promises;
         "#,
     ))?;
 

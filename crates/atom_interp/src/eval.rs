@@ -85,7 +85,13 @@ pub(crate) fn function_constructor(
         .global_env
         .map(Value::from_cell)
         .unwrap_or(Value::UNDEFINED);
-    interp.create_closure_in(info, global_env, Value::UNDEFINED, Value::UNDEFINED)
+    interp.create_closure_in(
+        info,
+        global_env,
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+    )
 }
 
 /// Despacha identificadores nativos de `eval`/`Function`.

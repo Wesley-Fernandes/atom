@@ -523,6 +523,9 @@ pub(crate) fn promise_method(
             drop(guard);
             Ok(promise)
         }
+        NativeId::PromiseRace => {
+            promise_race(interp, args.first().copied().unwrap_or(Value::UNDEFINED))
+        }
         NativeId::PromiseCtor => {
             let executor = args.first().copied().unwrap_or(Value::UNDEFINED);
             if !object::is_callable(&interp.runtime, executor) {
@@ -562,6 +565,96 @@ pub(crate) fn promise_method(
             "método de promise desconhecido".to_string(),
         )),
     }
+}
+
+fn attach_race_value(
+    interp: &mut Interpreter,
+    value: Value,
+    on_fulfilled: Value,
+    on_rejected: Value,
+) -> Result<(), RuntimeError> {
+    let promise = to_promise(interp, value)?;
+    let promise_guard = interp.runtime.roots.pin(promise);
+    let on_fulfilled_guard = interp.runtime.roots.pin(on_fulfilled);
+    let on_rejected_guard = interp.runtime.roots.pin(on_rejected);
+    let child = promise_then(interp, promise, on_fulfilled, on_rejected)?;
+    let child_guard = interp.runtime.roots.pin(child);
+    drop(child_guard);
+    drop(on_rejected_guard);
+    drop(on_fulfilled_guard);
+    drop(promise_guard);
+    Ok(())
+}
+
+fn promise_race(interp: &mut Interpreter, iterable: Value) -> Result<Value, RuntimeError> {
+    let race = alloc_promise(&mut interp.runtime)?;
+    let race_guard = interp.runtime.roots.pin(race);
+    let on_fulfilled = make_promise_resolver(interp, race, NativeId::PromiseResolveFn)?;
+    let on_fulfilled_guard = interp.runtime.roots.pin(on_fulfilled);
+    let on_rejected = make_promise_resolver(interp, race, NativeId::PromiseRejectFn)?;
+    let on_rejected_guard = interp.runtime.roots.pin(on_rejected);
+    let iterable_guard = interp.runtime.roots.pin(iterable);
+
+    let iterator_method = get_property_value(interp, iterable, &key("Symbol(Symbol.iterator)"))?;
+    if object::is_callable(&interp.runtime, iterator_method) {
+        let iterator_method_guard = interp.runtime.roots.pin(iterator_method);
+        let iterator = interp.invoke_callable(iterator_method, iterable, &[], false)?;
+        let iterator_guard = interp.runtime.roots.pin(iterator);
+        if !is_object_like(&interp.runtime, iterator) && !interp.runtime.is_function(iterator) {
+            return Err(RuntimeError::TypeError(
+                "Iterator is not an object".to_string(),
+            ));
+        }
+        loop {
+            let next_method = get_property_value(interp, iterator, &key("next"))?;
+            if !object::is_callable(&interp.runtime, next_method) {
+                return Err(RuntimeError::TypeError(
+                    "Iterator next is not a function".to_string(),
+                ));
+            }
+            let next_method_guard = interp.runtime.roots.pin(next_method);
+            let step = interp.invoke_callable(next_method, iterator, &[], false)?;
+            let step_guard = interp.runtime.roots.pin(step);
+            if !is_object_like(&interp.runtime, step) && !interp.runtime.is_function(step) {
+                return Err(RuntimeError::TypeError(
+                    "Iterator result is not an object".to_string(),
+                ));
+            }
+            let done = get_property_value(interp, step, &key("done"))?;
+            if interp.runtime.coerce_boolean(done) {
+                drop(step_guard);
+                drop(next_method_guard);
+                break;
+            }
+            let value = get_property_value(interp, step, &key("value"))?;
+            let value_guard = interp.runtime.roots.pin(value);
+            attach_race_value(interp, value, on_fulfilled, on_rejected)?;
+            drop(value_guard);
+            drop(step_guard);
+            drop(next_method_guard);
+        }
+        drop(iterator_guard);
+        drop(iterator_method_guard);
+    } else if interp.runtime.is_array(iterable) {
+        let length = atom_objects::array_length(&interp.runtime.heap, iterable).unwrap_or(0);
+        for index in 0..length {
+            let value = atom_objects::array_get(&interp.runtime.heap, iterable, index)
+                .unwrap_or(Value::UNDEFINED);
+            let value_guard = interp.runtime.roots.pin(value);
+            attach_race_value(interp, value, on_fulfilled, on_rejected)?;
+            drop(value_guard);
+        }
+    } else {
+        return Err(RuntimeError::TypeError(
+            "Promise.race requires an iterable".to_string(),
+        ));
+    }
+
+    drop(iterable_guard);
+    drop(on_rejected_guard);
+    drop(on_fulfilled_guard);
+    drop(race_guard);
+    Ok(race)
 }
 
 // Import usado apenas para o tipo de resultado de `make_iter_result` em testes futuros.

@@ -65,6 +65,18 @@ fn classes_basic_and_super() {
     );
     assert_eq!(
         eval_number(
+            "(function(){ class A { m(){ return 1; } } class B extends A { m(){ const call = () => super.m(); return call() + 10; } } return new B().m(); })()"
+        ),
+        11.0
+    );
+    assert_eq!(
+        eval_number(
+            "(function(){ class A { m(){ return 7; } } class B extends A { constructor(){ super(); const call = () => super.m(); this.value = call(); } } return new B().value; })()"
+        ),
+        7.0
+    );
+    assert_eq!(
+        eval_number(
             "(function(){ class A { constructor(x){ this.x = x; } m(){ return this.x + 1; } } class B extends A { constructor(x){ super(x * 2); } m(){ return super.m() + 10; } } return new B(3).m(); })()"
         ),
         17.0
@@ -90,6 +102,16 @@ fn classes_basic_and_super() {
 }
 
 #[test]
+fn named_class_expression_is_available_inside_its_methods() {
+    assert_eq!(
+        eval_number(
+            "(function(){ const Serializer = class NamedSerializer { constructor(state){ this.state = state; } static restoreFromState(state){ return new NamedSerializer(state); } }; return Serializer.restoreFromState(42).state; })()"
+        ),
+        42.0
+    );
+}
+
+#[test]
 fn destructuring_templates_optional() {
     assert_eq!(
         eval_number("(function(){ let { a, b = 5 } = { a: 1 }; return a + b; })()"),
@@ -104,6 +126,18 @@ fn destructuring_templates_optional() {
             "(function(){ let { a, ...rest } = { a: 1, b: 2, c: 3 }; return rest.b + rest.c; })()"
         ),
         5.0
+    );
+    assert_eq!(
+        eval_number(
+            "(function(){ const type = 'a'; const { [type]: value, ...rest } = { a: 1, b: 2 }; return value + rest.b + (rest.a === undefined ? 10 : 0); })()"
+        ),
+        13.0
+    );
+    assert_eq!(
+        eval_number(
+            "(function(){ let type = 'a', value, rest; ({ [type]: value, ...rest } = { a: 1, b: 2 }); return value + rest.b + (rest.a === undefined ? 10 : 0); })()"
+        ),
+        13.0
     );
     assert_eq!(
         eval_number(

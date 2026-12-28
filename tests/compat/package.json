@@ -1,0 +1,21 @@
+{
+  "name": "atom-compat-integration",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:express": "node express.mjs",
+    "test:fastify": "node fastify.mjs",
+    "test:koa": "node koa.mjs",
+    "test:ws": "node websocket.mjs",
+    "test:socketio": "node socketio.mjs",
+    "diagnose:frameworks": "node framework-smoke.mjs"
+  },
+  "devDependencies": {
+    "express": "4.21.2",
+    "fastify": "5.2.1",
+    "koa": "2.16.0",
+    "socket.io": "4.8.1",
+    "socket.io-client": "4.8.1",
+    "ws": "8.18.3"
+  }
+}

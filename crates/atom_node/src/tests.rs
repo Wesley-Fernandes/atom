@@ -1,4 +1,9 @@
+use atom_runtime::AtomRuntime;
 use atom_vm::VmContext;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::Duration;
 
 use crate::install_node_compat;
 
@@ -43,6 +48,29 @@ fn nd01_03_console_util_process_events_abort() {
 }
 
 #[test]
+fn nd01_regexp_input_uses_object_to_primitive_methods() {
+    let mut ctx = VmContext::new().unwrap();
+    install_node_compat(&mut ctx).unwrap();
+    ctx.eval_script(
+        r#"
+        const marker = {};
+        let matched = false;
+        try {
+            /x/.exec({ toString() { throw marker; } });
+        } catch (error) {
+            matched = error === marker;
+        }
+        globalThis.__nd01_regexp_primitive = matched;
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        ctx.get_global("__nd01_regexp_primitive").unwrap().as_bool(),
+        Some(true)
+    );
+}
+
+#[test]
 fn nd04_05_06_09_buffer_streams_path_url_web() {
     let mut ctx = VmContext::new().unwrap();
     install_node_compat(&mut ctx).unwrap();
@@ -53,12 +81,18 @@ fn nd04_05_06_09_buffer_streams_path_url_web() {
             const assert = require("node:assert");
             const path = require("node:path");
             const { URL } = require("node:url");
-            const { PassThrough, pipeline } = require("node:stream");
+            const { PassThrough, Writable, pipeline } = require("node:stream");
 
             const b = Buffer.from("ATOM", "utf8");
             assert.strictEqual(b.toString("hex"), "41544f4d");
             assert.strictEqual(Buffer.from("41544f4d", "hex").toString("utf8"), "ATOM");
             assert.strictEqual(Buffer.from(b.toString("base64"), "base64").toString("utf8"), "ATOM");
+            const BufferSpecies = Buffer[Symbol.species];
+            const speciesSlice = new BufferSpecies(b.buffer, b.byteOffset + 1, 2);
+            assert.strictEqual(speciesSlice.toString("utf8"), "TO");
+            const uint16 = Buffer.alloc(2);
+            uint16.writeUInt16BE(0x1234, 0);
+            assert.strictEqual(uint16.readUInt16BE(0), 0x1234);
 
             assert.strictEqual(path.win32.join("C:\\app", "src\\index.ts"), "C:\\app\\src\\index.ts");
             assert.strictEqual(path.posix.join("/app", "src/index.ts"), "/app/src/index.ts");
@@ -67,6 +101,8 @@ fn nd04_05_06_09_buffer_streams_path_url_web() {
             assert.strictEqual(u.hostname, "example.com");
             assert.strictEqual(u.port, "8443");
             assert.strictEqual(u.searchParams.get("y"), "2");
+            assert.deepStrictEqual([...u.searchParams.entries()], [["x", "1"], ["y", "2"]]);
+            assert.deepStrictEqual(Object.fromEntries(u.searchParams.entries()), { x: "1", y: "2" });
 
             const src = new PassThrough();
             const dst = new PassThrough();
@@ -75,6 +111,19 @@ fn nd04_05_06_09_buffer_streams_path_url_web() {
             pipeline(src, dst, () => {});
             src.end("stream-ok");
             assert.strictEqual(got, "stream-ok");
+
+            class ReceiverLike extends Writable {
+                _write(chunk, encoding, callback) {
+                    this.received = chunk;
+                    callback();
+                }
+            }
+            const receiver = new ReceiverLike();
+            let drained = false;
+            receiver.on("drain", () => { drained = true; });
+            receiver.write("receiver-ok");
+            assert.strictEqual(receiver.received, "receiver-ok");
+            assert.strictEqual(drained, false);
 
             const clone = structuredClone({ a: [1, 2], nested: { ok: true } });
             assert.deepStrictEqual(clone, { a: [1, 2], nested: { ok: true } });
@@ -201,6 +250,7 @@ fn nd10_13_net_dns_http_smuggling_and_dgram() {
 #[test]
 fn nd15_19_workers_crypto_zlib_vm_sqlite_wasm_express() {
     let mut ctx = VmContext::new().unwrap();
+    atom_runtime::timers::install_timers(&mut ctx).unwrap();
     install_node_compat(&mut ctx).unwrap();
 
     let res = ctx
@@ -214,6 +264,13 @@ fn nd15_19_workers_crypto_zlib_vm_sqlite_wasm_express() {
             const { DatabaseSync } = require("node:sqlite");
             const testMod = require("node:test");
             const http = require("node:http");
+            const timers = require("node:timers");
+            const timerPromises = require("node:timers/promises");
+
+            assert.strictEqual(global, globalThis);
+            assert.strictEqual(timers.setTimeout, setTimeout);
+            assert.strictEqual(timers.clearTimeout, clearTimeout);
+            assert.strictEqual(timerPromises, timers.promises);
 
             // ND-16: Vetor SHA-256 conhecido ("abc")
             const h = crypto.createHash("sha256").update("abc").digest("hex");
@@ -289,6 +346,20 @@ fn nd15_19_workers_crypto_zlib_vm_sqlite_wasm_express() {
             cli2.end();
             plainSrv.close();
 
+            const unsupportedProtocols = [
+                [() => require("node:https").createServer(), "TLS is not supported"],
+                [() => require("node:tls").connect({ host: "localhost", port: 443 }), "TLS is not supported"],
+                [() => require("node:tls").createSecureContext(), "TLS is not supported"],
+                [() => new (require("node:tls").TLSSocket)(), "TLS is not supported"],
+                [() => require("node:http2").createServer(), "HTTP/2 is not supported"],
+                [() => require("node:http2").connect("https://localhost"), "HTTP/2 is not supported"],
+            ];
+            for (const [invoke, message] of unsupportedProtocols) {
+                let error;
+                try { invoke(); } catch (caught) { error = caught; }
+                assert.ok(error && error.message.includes(message));
+            }
+
             globalThis.__nd_b5 = true;
             "#,
         )
@@ -320,10 +391,13 @@ fn esm_imports_node_builtin_specifiers() {
         import path from "node:path";
         import { basename } from "node:path";
         import { EventEmitter } from "node:events";
+        import fs from "atom:fs";
         globalThis.__esmNodeBuiltin =
             typeof path.basename === "function" &&
             basename("q.js") === "q.js" &&
-            typeof EventEmitter === "function";
+            typeof EventEmitter === "function" &&
+            typeof fs.readFileSync === "function" &&
+            typeof require("atom:fs").readFileSync === "function";
         "#,
     )
     .unwrap();
@@ -334,4 +408,217 @@ fn esm_imports_node_builtin_specifiers() {
     let value = rt.ctx.get_global("__esmNodeBuiltin").unwrap();
     assert_eq!(value.as_bool(), Some(true));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn http_server_emits_upgrade_and_preserves_websocket_bytes() {
+    let mut ctx = VmContext::new().unwrap();
+    install_node_compat(&mut ctx).unwrap();
+    ctx.eval_script(
+        r#"
+        const http = require("node:http");
+        const server = http.createServer(() => { throw new Error("upgrade routed as HTTP"); });
+        server.on("upgrade", (req, socket, head) => {
+            globalThis.__wsUpgradeSeen =
+                req.url === "/echo" &&
+                req.headers.upgrade.toLowerCase() === "websocket" &&
+                head.length === 0;
+            socket.on("data", (frame) => {
+                globalThis.__wsFrameHex = frame.toString("hex");
+                socket.write(Buffer.from([0x81, 0x02, 0x4f, 0x4b]));
+            });
+            socket.write(
+                "HTTP/1.1 101 Switching Protocols\r\n" +
+                "Upgrade: websocket\r\n" +
+                "Connection: Upgrade\r\n" +
+                "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+            );
+        });
+        server.listen(0, "127.0.0.1");
+        globalThis.__wsServer = server;
+        globalThis.__wsPort = server.address().port;
+        "#,
+    )
+    .unwrap();
+    let port = ctx.get_global("__wsPort").unwrap().as_f64().unwrap() as u16;
+
+    let client = thread::spawn(move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .write_all(
+                b"GET /echo HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Upgrade: websocket\r\n\
+                  Connection: Upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .unwrap();
+
+        let mut response = Vec::new();
+        let mut byte = [0u8; 1];
+        while !response.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            response.push(byte[0]);
+        }
+
+        assert!(response.starts_with(b"HTTP/1.1 101"));
+        stream
+            .write_all(&[0x81, 0x82, 0x01, 0x02, 0x03, 0x04, 0x69, 0x6b])
+            .unwrap();
+
+        let mut frame = [0; 4];
+        stream.read_exact(&mut frame).unwrap();
+        frame
+    });
+
+    ctx.eval_script("globalThis.__wsSocket = globalThis.__wsServer.acceptOne();")
+        .unwrap();
+    ctx.eval_script("globalThis.__wsSocket._pumpBlockingOnce();")
+        .unwrap();
+    assert_eq!(
+        ctx.get_global("__wsUpgradeSeen").unwrap().as_bool(),
+        Some(true)
+    );
+    let frame_hex = ctx.get_global("__wsFrameHex").unwrap();
+    assert_eq!(ctx.format_value(frame_hex).unwrap(), "818201020304696b");
+    assert_eq!(client.join().unwrap(), [0x81, 0x02, 0x4f, 0x4b]);
+}
+
+#[test]
+fn websocket_client_interoperates_with_loopback_peer() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let count = stream.read(&mut chunk).unwrap();
+            assert_ne!(count, 0, "client closed before the handshake");
+            request.extend_from_slice(&chunk[..count]);
+        }
+        let request = String::from_utf8(request).unwrap();
+        let key = request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim())
+            })
+            .unwrap();
+        let accept_input = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let accept = crate::nd15_19_extras::base64_encode(&crate::nd15_19_extras::sha1(
+            accept_input.as_bytes(),
+        ));
+        write!(
+            stream,
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        .unwrap();
+
+        let mut header = [0; 2];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0x81);
+        assert_ne!(header[1] & 0x80, 0, "client frames must be masked");
+        let length = usize::from(header[1] & 0x7f);
+        assert!(length < 126);
+        let mut mask_and_payload = vec![0; 4 + length];
+        stream.read_exact(&mut mask_and_payload).unwrap();
+        for i in 0..length {
+            mask_and_payload[4 + i] ^= mask_and_payload[i & 3];
+        }
+        assert_eq!(&mask_and_payload[4..], b"hello");
+
+        stream
+            .write_all(&[
+                0x01, 0x02, b'w', b'o', 0x89, 0x01, b'x', 0x80, 0x03, b'r', b'l', b'd',
+            ])
+            .unwrap();
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0x8a, "client must pong to server ping");
+        assert_ne!(header[1] & 0x80, 0, "client pong frames must be masked");
+        let pong_len = usize::from(header[1] & 0x7f);
+        assert_eq!(pong_len, 1);
+        let mut pong_data = [0; 5];
+        stream.read_exact(&mut pong_data).unwrap();
+        assert_eq!(pong_data[4] ^ pong_data[0], b'x');
+
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0x88);
+        assert_ne!(header[1] & 0x80, 0, "client close frames must be masked");
+        let close_len = usize::from(header[1] & 0x7f);
+        let mut close_data = vec![0; 4 + close_len];
+        stream.read_exact(&mut close_data).unwrap();
+        stream.write_all(&[0x88, 0x02, 0x03, 0xe8]).unwrap();
+    });
+
+    let mut runtime = AtomRuntime::new(None).unwrap();
+    install_node_compat(&mut runtime.ctx).unwrap();
+    let code = format!(
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{port}/echo");
+        ws.on("open", () => ws.send("hello"));
+        ws.on("message", (data, isBinary) => {{
+            globalThis.__wsClientResult = data + ":" + isBinary;
+            ws.close();
+        }});
+        "#
+    );
+    runtime.eval_code(&code, false).unwrap();
+    peer.join().unwrap();
+    let result = runtime.ctx.get_global("__wsClientResult").unwrap();
+    assert_eq!(runtime.ctx.format_value(result).unwrap(), "world:false");
+}
+
+#[test]
+fn websocket_client_interoperates_with_tungstenite_server() {
+    use tungstenite::{Message, accept};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut websocket = accept(stream).unwrap();
+        assert_eq!(
+            websocket.read().unwrap(),
+            Message::Text("hello atom".into())
+        );
+        websocket
+            .send(Message::Text("hello from tungstenite".into()))
+            .unwrap();
+        assert!(matches!(websocket.read().unwrap(), Message::Close(_)));
+    });
+
+    let mut runtime = AtomRuntime::new(None).unwrap();
+    install_node_compat(&mut runtime.ctx).unwrap();
+    let code = format!(
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{port}/compat");
+        ws.on("open", () => ws.send("hello atom"));
+        ws.on("message", (data) => {{
+            globalThis.__tungsteniteResult = data;
+            ws.close();
+        }});
+        "#
+    );
+    runtime.eval_code(&code, false).unwrap();
+    peer.join().unwrap();
+    let result = runtime.ctx.get_global("__tungsteniteResult").unwrap();
+    assert_eq!(
+        runtime.ctx.format_value(result).unwrap(),
+        "hello from tungstenite"
+    );
 }

@@ -13,8 +13,8 @@ use std::rc::Rc;
 use atom_bytecode::FunctionInfo;
 use atom_compiler::{compile_expression, compile_module, compile_script};
 pub use atom_gc::RootGuard;
-use atom_interp::{Interpreter, RuntimeError};
 pub use atom_interp::JitStats;
+use atom_interp::{Interpreter, RuntimeError};
 pub use atom_objects::{BuiltinHost, HostError, NativeFn, PropertyDescriptor, PropertyKey};
 use atom_parser::{Language, SourceKind, transpile};
 pub use atom_value::Value;
@@ -468,6 +468,18 @@ mod tests {
     }
 
     #[test]
+    fn function_constructor_returns_a_callable_function() {
+        let mut ctx = VmContext::new().unwrap();
+        let function = ctx
+            .eval_expression("Function('value', 'return value + 1')")
+            .unwrap();
+        let result = ctx
+            .call(function, Value::UNDEFINED, &[Value::from_i32(41)])
+            .unwrap();
+        assert_eq!(result.as_f64().unwrap(), 42.0);
+    }
+
+    #[test]
     fn opt11_lazy_builtins_and_heap_snapshot() {
         let mut ctx = VmContext::new_minimal();
         assert_eq!(
@@ -500,8 +512,7 @@ mod tests {
     #[test]
     fn jit_baseline_executes_integer_functions_with_interpreter_fallback() {
         let mut ctx = VmContext::new().unwrap();
-        ctx.eval_script("const jitSoma = () => 20 + 22;")
-            .unwrap();
+        ctx.eval_script("const jitSoma = () => 20 + 22;").unwrap();
         let result = ctx.eval_expression("jitSoma()").unwrap();
         assert_eq!(result.as_f64().unwrap(), 42.0);
         let stats = ctx.jit_stats();

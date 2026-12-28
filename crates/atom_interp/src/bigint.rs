@@ -63,15 +63,16 @@ pub(crate) fn parse_bigint_text(text: &str) -> Result<BigInt, RuntimeError> {
     } else {
         (false, trimmed)
     };
-    let (radix, digits) = if let Some(rest) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-        (16u32, rest)
-    } else if let Some(rest) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
-        (8, rest)
-    } else if let Some(rest) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
-        (2, rest)
-    } else {
-        (10, rest)
-    };
+    let (radix, digits) =
+        if let Some(rest) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16u32, rest)
+        } else if let Some(rest) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            (8, rest)
+        } else if let Some(rest) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            (2, rest)
+        } else {
+            (10, rest)
+        };
     if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
         return Err(RuntimeError::SyntaxError(format!(
             "Cannot convert {text} to a BigInt"
@@ -161,7 +162,9 @@ pub(crate) fn binary_bigint(op: Op, left: &BigInt, right: &BigInt) -> Result<Big
         Op::BitAnd => Ok(left & right),
         Op::Shl => shift_bigint(left, right, false),
         Op::Shr => shift_bigint(left, right, true),
-        Op::Ushr => Err(to_error("BigInts have no unsigned right shift, use >> instead")),
+        Op::Ushr => Err(to_error(
+            "BigInts have no unsigned right shift, use >> instead",
+        )),
         other => Err(RuntimeError::UnsupportedInstruction { pc: 0, op: other }),
     }
 }

@@ -13,6 +13,8 @@ pub mod nd15_19_extras;
 pub mod registry;
 
 #[cfg(test)]
+mod compat_tests;
+#[cfg(test)]
 mod tests;
 
 use atom_vm::{VmContext, VmError};

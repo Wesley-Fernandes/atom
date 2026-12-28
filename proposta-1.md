@@ -1,0 +1,235 @@
+# Proposta 1 — Desempenho do ATOM no caminho HTTP (estudo do V8)
+
+Data: 28/12/2026
+
+## Objetivo
+
+Entender por que o servidor HTTP/Express no ATOM faz ~80 req/s (quando o mesmo
+código no Node faz ~14.800 req/s) e definir um plano de melhorias baseado em
+como o V8 resolve os mesmos problemas.
+
+## Medições atuais
+
+Máquina local (Windows), cliente Node com `net.Socket` keep-alive, 1 conexão,
+`GET /`, jitter de ~0,05 ms por request.
+
+| Servidor | Req/s | Latência média |
+|---|---:|---:|
+| Node — TCP puro | 24.232 | 0,04 ms |
+| Node — HTTP puro (`http.createServer`) | 20.342 | 0,05 ms |
+| Node — Express (`api/src/index.ts`) | 14.354 | 0,07 ms |
+| ATOM — TCP puro (`net.createServer`) | 295 | 3,39 ms |
+| ATOM — HTTP puro (`http.createServer`) | 119 | 8,40 ms |
+| ATOM — Express (`api.exe`) | ~80 | ~12 ms |
+
+Microbenchmarks (100 mil iterações, ATOM vs Node):
+
+| Teste | ATOM | Node |
+|---|---:|---:|
+| laço aritmético (1M de iterações) | 627 ms | 4 ms |
+| criar objetos | 371 ms | 8 ms |
+| strings | 306 ms | 4 ms |
+| chamadas de função (500 mil) | 877 ms | 1 ms |
+| `Buffer.from(hex, "hex")` de 70 bytes | 0,76 ms | ~0 ms |
+
+Conclusão das medições:
+
+1. O gargalo é **custo de CPU por request** no runtime, não o `sleep` do event
+   loop. Com 1 conexão já são ~12 ms de CPU por request no Express; com mais
+   conexões o throughput não sobe e a latência só cresce.
+2. Uma parte concreta do custo no caminho de rede é a **conversão para texto
+   hexadecimal** em cada leitura/escrita de socket
+   (`__atom_tcp_try_read_hex`, `__atom_tcp_write_hex`, `__atom_io_work`).
+   A cada request há duas conversões (ler o pedido e escrever a resposta).
+3. O resto é o **interpretador**: em código comum (strings, objetos, chamadas
+   de função) o ATOM ficou ~50× a ~900× mais lento que o V8.
+
+## Como o V8 resolve
+
+Referências no repositório `v8/v8`:
+
+- `docs/interpreter/interpreter-ignition.md` — Ignition (interpretador).
+- `docs/runtime/hidden-classes-and-ics.md` — hidden classes (mapas) e inline caches.
+- `docs/compiler/sparkplug/compiler-sparkplug.md` — Sparkplug (JIT baseline).
+- `docs/runtime/tiering.md` — níveis de execução e OSR.
+- `src/ic/ic.cc`, `src/ic/handler-configuration.h`, `src/ic/stub-cache.cc` — ICs.
+- `libuv/libuv` — biblioteca em C de I/O assíncrono e event loop usada pelo Node.
+
+### 1. Dispatch encadeado (Ignition)
+
+O Ignition não usa um `switch` central por instrução. Cada bytecode handler é
+um bloco de código nativo gerado uma vez; no fim ele lê o próximo opcode, olha
+a tabela de handlers (num registrador dedicado) e salta direto para ele. O
+estado quente (acumulador, ponteiro do bytecode, arquivo de registradores,
+ponteiro da função, tabela de dispatch) fica em registradores da CPU enquanto
+os handlers rodam.
+
+Também usa um registro de acumulador (resultado implícito), bytecode compacto
+de registradores e operands "wide" para funções grandes.
+
+### 2. Inline caches e vetor de feedback
+
+Cada call site de operação "com estado" (`LdaNamedProperty`,
+`StaNamedProperty`, `Add`, `CallProperty`, comparações etc.) tem um slot no
+`FeedbackVector` da função. O slot começa `UNINITIALIZED`; na primeira
+execução o IC faz a busca completa, calcula um handler compacto ("ler o campo
+no offset N") e grava `(mapa, handler)`.
+
+Estados do slot:
+
+| Estado | Conteúdo | Comportamento |
+|---|---|---|
+| MONOMORPHIC | 1 mapa + handler | compara `obj->mapa() == cached_map` e executa o handler (offset direto) |
+| POLYMORPHIC | até 4 pares mapa/handler | pequena cadeia de comparações |
+| MEGAMORPHIC | sentinela | consulta o `StubCache` global (tabelas hash por isolate) |
+
+O handler mais comum cabe num inteiro (kind, offset, se é campo in-object,
+se é double etc.). No JIT, o IC monomórfico vira `CheckMaps` + leitura direta
+do campo.
+
+Para acesso via protótipo existe um `validity_cell`: invalida todos os caches
+que dependem do protótipo quando ele muda.
+
+### 3. Feedback de tipos e níveis de execução
+
+- **Ignition**: executa o bytecode e coleta feedback (mapas, tipos de operandos).
+- **Sparkplug**: compila o bytecode para código nativo sem otimizar, usando o
+  feedback para escolher stubs especializados.
+- **Maglev / Turbofan**: otimizam com especulação de tipos, inlining, escape
+  analysis; desotimizam se a especulação falhar.
+- **OSR**: laços quentes são promovidos no meio da execução.
+- Orçamento de interrupção (`UpdateInterruptBudget`) controla quando subir de
+  nível.
+
+### 4. I/O assíncrono: a libuv
+
+O V8 só executa JavaScript. Quem faz I/O e controla o event loop no Node é a
+libuv, uma biblioteca em C ([libuv/libuv](https://github.com/libuv/libuv)).
+
+O que ela faz:
+
+- Espera eventos do sistema operacional de forma bloqueante e eficiente:
+  IOCP no Windows, epoll no Linux, kqueue no macOS. Acorda no instante em que
+  um socket tem dados, uma conexão chega ou um timer vence.
+- Cobre sockets TCP/UDP, pipes, timers, processos filhos, sinais e DNS.
+- Joga operações bloqueantes do sistema (arquivos e DNS) num thread pool
+  (4 threads por padrão).
+- Entrega os eventos e chama os callbacks JS; as APIs do Node (`net`, `http`,
+  `fs`) são uma camada JS/C++ em cima dela.
+
+Divisão no Node: **V8 executa o JavaScript; libuv faz o I/O e o event loop.**
+
+No ATOM esse papel é de `event_loop.rs` + `atom_node`, mas com duas diferenças:
+
+- **Polling em vez de espera.** O loop pergunta aos sockets a cada iteração e
+  dorme `1 ms` (que no Windows vira ~11–15 ms). A libuv dorme até o evento
+  chegar.
+- **Hex no caminho.** Os dados cruzam a fronteira JS/Rust como texto
+  hexadecimal.
+
+A libuv não explica a diferença inteira. Medido com o mesmo cliente
+(`net.Socket` keep-alive, `GET /`): Node TCP puro 24.232 req/s vs ATOM TCP puro
+295 req/s; Node HTTP puro 20.342 vs ATOM 119; Node+Express 14.354 vs ATOM ~80.
+A maior parte da diferença é o interpretador (e o hex); o polling pesa
+principalmente na latência quando ocioso.
+
+## Comparação com o ATOM
+
+O que já temos:
+
+- Bytecode com registradores e acumulador (`crates/atom_bytecode`,
+  `crates/atom_interp`).
+- JIT baseline em `crates/atom_jit` (Cranelift): funções inteiras com
+  argumentos inteiros, OSR, desotimização, cache monomórfico de chamada
+  inline (2 slots por ponto de chamada).
+- Shapes (hidden classes) em `crates/atom_objects/src/shape.rs`, agora em
+  cadeia de deltas com índice sob demanda (corrigiu o consumo de ~1 GB ao
+  carregar o Express: caiu para ~21 MB).
+- Profiler leve (`crates/atom_interp/src/profile.rs`).
+
+O que falta em relação ao que medimos ser o gargalo:
+
+1. **Hex nos sockets.** No JS do módulo `net`/`http`
+   (`crates/atom_node/src/nd10_13_net_http.rs`) cada leitura faz
+   `Buffer.from(hex, "hex")` e cada escrita faz `toString("hex")`, passando
+   texto entre JS e Rust. Isso custa ~0,76 ms por conversão de 70 bytes.
+2. **Sem inline cache de propriedades.** `object_get`/`object_set` chamam
+   `shapes.find` a cada acesso; com as shapes em cadeia, a busca percorre
+   deltas. O Express acessa propriedades em toda request.
+3. **Loop do interpretador pesado.** Em `crates/atom_interp/src/interp.rs`,
+   `run_loop` decodifica a instrução, chama `execute` e faz um `match op`
+   central; cada instrução lê/escreve a pilha de frames e devolve `Result`.
+4. **JIT só cobre inteiros.** O código do Express usa strings, objetos,
+   arrays e chamadas de método → tudo cai no interpretador.
+5. **Event loop sem espera em eventos do sistema.** Hoje `event_loop.rs` faz
+   polling com `sleep(1 ms)`; a libuv dorme em IOCP/epoll/kqueue e acorda no
+   evento.
+
+## Plano proposto (ordem de custo/benefício)
+
+### Fase 1 — Remover o hex dos sockets (ganho imediato)
+
+- Expor leitura/escrita de bytes entre Rust e JS sem string hexadecimal
+  (ex.: array de bytes ou buffer direto).
+- Critério de aceite: o TCP puro do ATOM deve passar dos atuais ~295 req/s
+  para milhares de req/s (medir antes e depois com o mesmo cliente).
+
+### Fase 2 — Inline cache monomórfico de propriedades
+
+- Um vetor de feedback por função, um slot por instrução de acesso a
+  propriedade (`GetProp`/`SetProp`).
+- Slot guarda `(ShapeId, slot)`; no hit, comparar `obj.shape == cached_shape`
+  e ler direto `values[slot]`, sem `PropertyKey` nem busca. Em miss, busca
+  normal e atualiza o slot (monomórfico; polimórfico até 4 e depois cai para
+  a busca genérica).
+- Critério de aceite: medir req/s no Express e microbenchmark de acesso a
+  propriedade antes e depois.
+
+### Fase 3 — Enxugar o laço do interpretador
+
+- Estado em variáveis locais (pilha, frame, bytecode) em vez de acessos à
+  estrutura a cada instrução; evitar `Result`/alocações no caminho quente.
+- Manter o `match` central, mas deixar o compilador gerar tabela de saltos e
+  reduzir checagens por instrução.
+- Critério de aceite: microbenchmarks (`arith`, `obj`, `str`, `fn`) e req/s.
+
+### Fase 4 — Estender o JIT com feedback
+
+- Usar o feedback dos ICs para compilar acessos a campo e depois strings e
+  chamadas.
+- Critério de aceite: comparar com Node nas mesmas cargas; desotimizar
+  (deopt) quando o tipo mudar.
+
+### Fase 5 — I/O no modelo da libuv (futura)
+
+Faremos quando o custo do interpretador já tiver caído.
+
+- Trocar polling + `sleep` por espera bloqueante em eventos do sistema
+  (IOCP no Windows, epoll no Linux, kqueue no macOS), no modelo da libuv.
+- Tirar o hex do caminho (já antecipado na Fase 1) e passar buffers sem cópia
+  à JS.
+- Arquivos e DNS no thread pool; callbacks entregues ao motor.
+- Avaliar usar a libuv pronta (via FFI/crate) em vez de reimplementar.
+- Critério de aceite: latência mínima em idle e req/s de TCP/HTTP puro
+  comparados com o Node; CPU em ociosidade perto de zero.
+
+### Alternativa para competir em prazo curto
+
+Embutir um motor JS pronto (V8 via `rusty_v8`, QuickJS ou JavaScriptCore) no
+lugar do interpretador, mantendo a API Node. Copiar o desenho do V8 inteiro
+não é viável (milhões de linhas e anos de engenharia); usar os conceitos no
+nosso runtime, sim.
+
+## Estado atual do código (fora do escopo das fases)
+
+- `atom app --terminal ./dist`: gera executável console autocontido; lê
+  `main` ou `module` do `package.json`; segue limitado pelo runtime.
+- Shapes em cadeia: memória do `api.exe` caiu de ~1.022 MB para ~23,5 MB;
+  `require("express")` de ~940 MB para ~21 MB.
+- Mudança no event loop: após processar I/O, cede a CPU em vez de dormir
+  (`IO_SPIN_WINDOW` de 2 ms) para não pagar a resolução de ~11–15 ms do
+  `sleep(1 ms)` no Windows. Sem ganho mensurável enquanto o custo por
+  request é dominado pela CPU do interpretador; testes de `atom_runtime` e
+  `atom_vm` passaram.
+- Medições feitas em 28/12/2026; servidores e arquivos temporários de teste
+  foram removidos.

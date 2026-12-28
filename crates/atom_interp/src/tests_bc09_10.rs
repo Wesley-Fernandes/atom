@@ -127,6 +127,10 @@ fn promises_chaining_and_order() {
     let _ = interpreter;
     eprintln!("PROMISE VALUE {:?}", value);
     assert_eq!(value.as_int32(), Some(4));
+    assert_eq!(
+        eval_promised("Promise.race([Promise.resolve(1), Promise.resolve(2)])").as_int32(),
+        Some(1)
+    );
     let text = {
         let mut interpreter = Interpreter::new();
         let function =
@@ -147,6 +151,28 @@ fn promises_chaining_and_order() {
             "(function(){ let out = []; let p = Promise.resolve(1).then(v => { out.push(v); return v + 1; }); return 'x'; })()"
         ),
         "x"
+    );
+}
+
+#[test]
+fn function_prototypes_distinguish_async_and_generators() {
+    assert_eq!(
+        eval_text(
+            "(function(){ function n(){} function* g(){} async function a(){} async function* ag(){} const fp = Object.getPrototypeOf(n); return [fp === Function.prototype, Object.getPrototypeOf(g) === fp, Object.getPrototypeOf(a) === fp, Object.getPrototypeOf(ag) === fp, Object.getPrototypeOf(g) === Object.getPrototypeOf(a), Object.getPrototypeOf(a) === Object.getPrototypeOf(ag)].join(','); })()"
+        ),
+        "true,false,false,false,false,false"
+    );
+    assert_eq!(
+        eval_text(
+            "(function(){ function* g(){} async function a(){} async function* ag(){} const arrow = async () => 1; return [g.constructor.name, a.constructor.name, ag.constructor.name, arrow.constructor.name].join(','); })()"
+        ),
+        "GeneratorFunction,AsyncFunction,AsyncGeneratorFunction,AsyncFunction"
+    );
+    assert_eq!(
+        eval_text(
+            "(function(){ return [Function.prototype.constructor === Function, Object.getPrototypeOf(Function) === Function.prototype].join(','); })()"
+        ),
+        "true,true"
     );
 }
 

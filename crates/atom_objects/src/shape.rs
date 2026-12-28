@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::PropertyKey;
@@ -16,34 +17,49 @@ impl ShapeId {
     }
 }
 
+/// Shape de objeto.
+///
+/// Cada shape é uma lista ligada de adições sobre uma shape base (a raiz ou
+/// uma shape materializada após remoção). Guardar apenas a chave adicionada
+/// evita copiar toda a lista de chaves e o índice a cada nova propriedade:
+/// um objeto com N chaves ocupa O(N) no total, não O(N²).
 #[derive(Debug)]
 struct Shape {
-    keys: Vec<PropertyKey>,
-    index: HashMap<PropertyKey, u32>,
+    /// Shape anterior na cadeia (somente para shapes de adição).
+    parent: Option<ShapeId>,
+    /// Chave adicionada nesta transição (somente para shapes de adição).
+    key: Option<PropertyKey>,
+    /// Lista completa de chaves (somente para shapes base).
+    base_keys: Vec<PropertyKey>,
+    /// `true` para a raiz e shapes criadas por remoção.
+    base: bool,
+    /// Número total de chaves nesta shape.
+    len: u32,
     has_accessors: bool,
     add_transitions: HashMap<PropertyKey, ShapeId>,
     delete_transitions: HashMap<PropertyKey, ShapeId>,
+    /// Índice `chave -> slot` construído sob demanda para shapes base.
+    index: RefCell<Option<HashMap<PropertyKey, u32>>>,
 }
 
 impl Shape {
-    fn empty() -> Self {
+    fn base(keys: Vec<PropertyKey>, has_accessors: bool) -> Self {
+        let len = u32::try_from(keys.len()).unwrap_or(u32::MAX);
         Self {
-            keys: Vec::new(),
-            index: HashMap::new(),
-            has_accessors: false,
+            parent: None,
+            key: None,
+            base_keys: keys,
+            base: true,
+            len,
+            has_accessors,
             add_transitions: HashMap::new(),
             delete_transitions: HashMap::new(),
+            index: RefCell::new(None),
         }
     }
 
-    fn rebuild_index(&mut self) {
-        self.index.clear();
-        self.index.reserve(self.keys.len());
-        self.has_accessors = false;
-        for (slot, key) in self.keys.iter().enumerate() {
-            self.index.insert(key.clone(), slot as u32);
-            self.has_accessors |= is_accessor_key(key);
-        }
+    fn root() -> Self {
+        Self::base(Vec::new(), false)
     }
 }
 
@@ -69,7 +85,7 @@ impl ShapeTable {
     /// Cria uma tabela com apenas a shape raiz vazia.
     pub fn new() -> Self {
         Self {
-            shapes: vec![Shape::empty()],
+            shapes: vec![Shape::root()],
         }
     }
 
@@ -89,10 +105,21 @@ impl ShapeTable {
     }
 
     /// Chaves da shape em ordem de slot/inserção.
-    pub fn keys(&self, shape: ShapeId) -> Option<&[PropertyKey]> {
-        self.shapes
-            .get(shape.0 as usize)
-            .map(|shape| shape.keys.as_slice())
+    pub fn keys(&self, shape: ShapeId) -> Option<Vec<PropertyKey>> {
+        let mut chain: Vec<&PropertyKey> = Vec::new();
+        let mut current = shape;
+        loop {
+            let shape_ref = self.shapes.get(current.0 as usize)?;
+            if shape_ref.base {
+                let mut out =
+                    Vec::with_capacity(shape_ref.base_keys.len() + chain.len());
+                out.extend(shape_ref.base_keys.iter().cloned());
+                out.extend(chain.iter().rev().map(|key| (*key).clone()));
+                return Some(out);
+            }
+            chain.push(shape_ref.key.as_ref()?);
+            current = shape_ref.parent?;
+        }
     }
 
     /// Indica se a shape contém alguma chave de acessor (`get`/`set`).
@@ -102,43 +129,86 @@ impl ShapeTable {
             .is_some_and(|shape| shape.has_accessors)
     }
 
+    fn base_find(&self, shape: ShapeId, key: &PropertyKey) -> Option<usize> {
+        let shape_ref = self.shapes.get(shape.0 as usize)?;
+        {
+            let index = shape_ref.index.borrow();
+            if let Some(map) = index.as_ref() {
+                return map.get(key).map(|slot| *slot as usize);
+            }
+        }
+        let map: HashMap<PropertyKey, u32> = shape_ref
+            .base_keys
+            .iter()
+            .enumerate()
+            .map(|(slot, candidate)| (candidate.clone(), slot as u32))
+            .collect();
+        let found = map.get(key).map(|slot| *slot as usize);
+        *shape_ref.index.borrow_mut() = Some(map);
+        found
+    }
+
     /// Procura o slot de uma chave na shape.
     #[inline]
     pub fn find(&self, shape: ShapeId, key: &PropertyKey) -> Option<usize> {
-        let shape = self.shapes.get(shape.0 as usize)?;
-        shape.index.get(key).map(|slot| *slot as usize)
+        let mut current = shape;
+        loop {
+            let shape_ref = self.shapes.get(current.0 as usize)?;
+            if shape_ref.base {
+                return self.base_find(current, key);
+            }
+            if shape_ref.key.as_ref() == Some(key) {
+                return Some((shape_ref.len as usize) - 1);
+            }
+            current = shape_ref.parent?;
+        }
     }
 
     /// Procura o slot de uma chave usando unidades UTF-16 emprestadas.
     ///
     /// Evita alocar uma `PropertyKey` em acessos quentes a propriedades
-    /// estáticas. Para shapes pequenas a varredura linear é mais barata que
-    /// hashear; shapes grandes poderiam manter um índice próprio no futuro.
+    /// estáticas.
     #[inline]
     pub fn find_units(&self, shape: ShapeId, units: &[u16]) -> Option<usize> {
-        let shape = self.shapes.get(shape.0 as usize)?;
-        shape
-            .keys
-            .iter()
-            .position(|candidate| candidate.as_utf16() == units)
+        let mut current = shape;
+        loop {
+            let shape_ref = self.shapes.get(current.0 as usize)?;
+            if shape_ref.base {
+                return shape_ref
+                    .base_keys
+                    .iter()
+                    .position(|candidate| candidate.as_utf16() == units);
+            }
+            if let Some(key) = &shape_ref.key {
+                if key.as_utf16() == units {
+                    return Some((shape_ref.len as usize) - 1);
+                }
+            }
+            current = shape_ref.parent?;
+        }
     }
 
     /// Procura a chave oculta de ligação `\0<prefix>:<name>` na shape.
-    pub fn find_binding_slot(
-        &self,
-        shape: ShapeId,
-        prefix: u16,
-        name: &[u16],
-    ) -> Option<usize> {
-        let shape = self.shapes.get(shape.0 as usize)?;
-        shape.keys.iter().position(|candidate| {
+    pub fn find_binding_slot(&self, shape: ShapeId, prefix: u16, name: &[u16]) -> Option<usize> {
+        let matches = |candidate: &PropertyKey| {
             let units = candidate.as_utf16();
             units.len() == name.len() + 3
                 && units[0] == 0
                 && units[1] == prefix
                 && units[2] == u16::from(b':')
                 && &units[3..] == name
-        })
+        };
+        let mut current = shape;
+        loop {
+            let shape_ref = self.shapes.get(current.0 as usize)?;
+            if shape_ref.base {
+                return shape_ref.base_keys.iter().position(|key| matches(key));
+            }
+            if shape_ref.key.as_ref().is_some_and(|key| matches(key)) {
+                return Some((shape_ref.len as usize) - 1);
+            }
+            current = shape_ref.parent?;
+        }
     }
 
     /// Procura a chave ou cria/reutiliza a transição de adição.
@@ -150,30 +220,38 @@ impl ShapeTable {
         key: &PropertyKey,
     ) -> Option<(ShapeId, usize, bool)> {
         let index = shape.0 as usize;
-        let current = self.shapes.get(index)?;
-        if let Some(&slot) = current.index.get(key) {
-            return Some((shape, slot as usize, false));
+        if let Some(slot) = self.find(shape, key) {
+            return Some((shape, slot, false));
         }
-        if let Some(&next) = current.add_transitions.get(key) {
-            let slot = self.shapes.get(next.0 as usize)?.keys.len() - 1;
-            return Some((next, slot, true));
+        let (len, has_accessors, cached_next) = {
+            let current = self.shapes.get(index)?;
+            (
+                current.len,
+                current.has_accessors,
+                current.add_transitions.get(key).copied(),
+            )
+        };
+        if let Some(next) = cached_next {
+            let next_shape = self.shapes.get(next.0 as usize)?;
+            return Some((next, (next_shape.len as usize) - 1, true));
         }
-        let mut keys = current.keys.clone();
-        keys.push(key.clone());
-        let slot = keys.len() - 1;
-        let mut index_map = current.index.clone();
-        index_map.insert(key.clone(), slot as u32);
-        let has_accessors = current.has_accessors || is_accessor_key(key);
+        let new_len = len.checked_add(1)?;
         let next = ShapeId(u32::try_from(self.shapes.len()).ok()?);
         self.shapes.push(Shape {
-            keys,
-            index: index_map,
-            has_accessors,
+            parent: Some(shape),
+            key: Some(key.clone()),
+            base_keys: Vec::new(),
+            base: false,
+            len: new_len,
+            has_accessors: has_accessors || is_accessor_key(key),
             add_transitions: HashMap::new(),
             delete_transitions: HashMap::new(),
+            index: RefCell::new(None),
         });
-        self.shapes[index].add_transitions.insert(key.clone(), next);
-        Some((next, slot, true))
+        self.shapes[index]
+            .add_transitions
+            .insert(key.clone(), next);
+        Some((next, (new_len as usize) - 1, true))
     }
 
     /// Remove uma chave criando/reutilizando uma transição de remoção.
@@ -181,18 +259,16 @@ impl ShapeTable {
     /// Retorna `(nova_shape, slot_removido)`, ou `None` se a chave não existe.
     pub fn delete_key(&mut self, shape: ShapeId, key: &PropertyKey) -> Option<(ShapeId, usize)> {
         let index = shape.0 as usize;
-        let current = self.shapes.get(index)?;
-        let removed_slot = *current.index.get(key)? as usize;
-        if let Some(&next) = current.delete_transitions.get(key) {
+        let removed_slot = self.find(shape, key)?;
+        let cached_next = self.shapes.get(index)?.delete_transitions.get(key).copied();
+        if let Some(next) = cached_next {
             return Some((next, removed_slot));
         }
-        let mut keys = current.keys.clone();
+        let mut keys = self.keys(shape)?;
         keys.remove(removed_slot);
+        let has_accessors = keys.iter().any(is_accessor_key);
         let next = ShapeId(u32::try_from(self.shapes.len()).ok()?);
-        let mut shape = Shape::empty();
-        shape.keys = keys;
-        shape.rebuild_index();
-        self.shapes.push(shape);
+        self.shapes.push(Shape::base(keys, has_accessors));
         self.shapes[index]
             .delete_transitions
             .insert(key.clone(), next);

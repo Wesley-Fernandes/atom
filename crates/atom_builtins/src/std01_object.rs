@@ -62,6 +62,7 @@ pub fn install_object(host: &mut dyn BuiltinHost) -> Result<(), HostError> {
         1,
         object_proto_prop_is_enum,
     )?;
+    crate::std01_object_annexb::install_object_annexb(host, obj_proto)?;
 
     let ctor = set_ctor_prop(host, global, "Object", 1, object_ctor, obj_proto)?;
     let guard = host.roots().pin(ctor);
@@ -286,10 +287,42 @@ fn object_from_entries(
     require_object_coercible(iterable)?;
     let obj = host.alloc_object(host.intrinsics().object_proto)?;
     let guard = host.roots().pin(obj);
-    let len_val = host.get_property(iterable, &key("length"))?;
-    let len = crate::helpers::to_length(host, len_val)?;
-    for i in 0..len {
-        let entry = host.get_property(iterable, &PropertyKey::from_utf8(&i.to_string()))?;
+    let iterator_method = host.get_property(iterable, &key("Symbol(Symbol.iterator)"))?;
+    if !host.is_callable(iterator_method) {
+        return Err(HostError::TypeError(
+            "Object.fromEntries requires an iterable".to_string(),
+        ));
+    }
+    let iterator_method_guard = host.roots().pin(iterator_method);
+    let iterator = host.call(iterator_method, iterable, &[])?;
+    let iterator_guard = host.roots().pin(iterator);
+    loop {
+        if !host.is_object(iterator) && !host.is_callable(iterator) {
+            return Err(HostError::TypeError(
+                "Iterator is not an object".to_string(),
+            ));
+        }
+        let next_method = host.get_property(iterator, &key("next"))?;
+        if !host.is_callable(next_method) {
+            return Err(HostError::TypeError(
+                "Iterator next is not a function".to_string(),
+            ));
+        }
+        let next_method_guard = host.roots().pin(next_method);
+        let step = host.call(next_method, iterator, &[])?;
+        let step_guard = host.roots().pin(step);
+        if !host.is_object(step) && !host.is_callable(step) {
+            return Err(HostError::TypeError(
+                "Iterator result is not an object".to_string(),
+            ));
+        }
+        let done = host.get_property(step, &key("done"))?;
+        if host.to_boolean(done) {
+            drop(step_guard);
+            drop(next_method_guard);
+            break;
+        }
+        let entry = host.get_property(step, &key("value"))?;
         if !host.is_object(entry) && !host.is_callable(entry) {
             return Err(HostError::TypeError(
                 "Iterator value is not an entry object".to_string(),
@@ -315,7 +348,11 @@ fn object_from_entries(
         drop(vg);
         drop(kg);
         drop(eg);
+        drop(step_guard);
+        drop(next_method_guard);
     }
+    drop(iterator_guard);
+    drop(iterator_method_guard);
     drop(guard);
     Ok(obj)
 }
