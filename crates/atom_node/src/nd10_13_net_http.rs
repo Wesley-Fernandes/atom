@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpStream as StdTcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
@@ -9,17 +9,26 @@ use atom_vm::{BuiltinHost, HostError, Value, VmContext, VmError};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token};
 
+/// Bit usado para distinguir tokens de streams dos tokens de listeners.
+const STREAM_TOKEN_FLAG: usize = 1usize << (usize::BITS - 1);
+
 struct NetTables {
     listeners: Vec<Option<TcpListener>>,
     streams: Vec<Option<TcpStream>>,
-    stream_tokens: Vec<Option<Token>>,
+    free_streams: Vec<usize>,
+    active_listeners: usize,
+    active_streams: usize,
     udps: Vec<Option<UdpSocket>>,
     outbox: HashMap<usize, Vec<u8>>,
     ending: HashSet<usize>,
     read_buf: Vec<u8>,
     poll: Option<Poll>,
     events: Events,
-    next_token: usize,
+    ready_listeners: VecDeque<usize>,
+    ready_streams: VecDeque<usize>,
+    listener_ready: Vec<bool>,
+    stream_ready: Vec<bool>,
+    io_work: u64,
 }
 
 impl Default for NetTables {
@@ -27,32 +36,141 @@ impl Default for NetTables {
         Self {
             listeners: Vec::new(),
             streams: Vec::new(),
-            stream_tokens: Vec::new(),
+            free_streams: Vec::new(),
+            active_listeners: 0,
+            active_streams: 0,
             udps: Vec::new(),
             outbox: HashMap::new(),
             ending: HashSet::new(),
             read_buf: Vec::new(),
             poll: None,
             events: Events::with_capacity(1024),
-            next_token: 1,
+            ready_listeners: VecDeque::new(),
+            ready_streams: VecDeque::new(),
+            listener_ready: Vec::new(),
+            stream_ready: Vec::new(),
+            io_work: 0,
         }
     }
 }
 
 impl NetTables {
-    fn token(&mut self) -> Result<Token, std::io::Error> {
-        let value = self.next_token;
-        self.next_token = value
-            .checked_add(1)
-            .ok_or_else(|| std::io::Error::other("TCP readiness token space exhausted"))?;
-        Ok(Token(value))
-    }
-
     fn poll(&mut self) -> Result<&mut Poll, std::io::Error> {
         if self.poll.is_none() {
             self.poll = Some(Poll::new()?);
         }
         Ok(self.poll.as_mut().expect("poll initialized"))
+    }
+
+    fn has_active(&self) -> bool {
+        self.active_listeners > 0 || self.active_streams > 0
+    }
+
+    fn mark_stream_ready(&mut self, id: usize) {
+        let active = self.streams.get(id).and_then(Option::as_ref).is_some();
+        if !active {
+            return;
+        }
+        if let Some(flag) = self.stream_ready.get_mut(id)
+            && !*flag
+        {
+            *flag = true;
+            self.ready_streams.push_back(id);
+        }
+    }
+
+    fn clear_ready_queues(&mut self) {
+        while let Some(id) = self.ready_listeners.pop_front() {
+            if let Some(flag) = self.listener_ready.get_mut(id) {
+                *flag = false;
+            }
+        }
+        while let Some(id) = self.ready_streams.pop_front() {
+            if let Some(flag) = self.stream_ready.get_mut(id) {
+                *flag = false;
+            }
+        }
+    }
+
+    fn next_ready_listener(&mut self) -> Option<usize> {
+        while let Some(id) = self.ready_listeners.pop_front() {
+            if let Some(flag) = self.listener_ready.get_mut(id) {
+                *flag = false;
+            }
+            if self.listeners.get(id).and_then(Option::as_ref).is_some() {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn next_ready_stream(&mut self) -> Option<usize> {
+        while let Some(id) = self.ready_streams.pop_front() {
+            if let Some(flag) = self.stream_ready.get_mut(id) {
+                *flag = false;
+            }
+            if self.streams.get(id).and_then(Option::as_ref).is_some() {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn poll_ready(&mut self, timeout_ms: u64) -> Result<(), std::io::Error> {
+        self.clear_ready_queues();
+        if self.poll.is_none() {
+            return Ok(());
+        }
+        let NetTables {
+            poll,
+            events,
+            listeners,
+            streams,
+            ready_listeners,
+            ready_streams,
+            listener_ready,
+            stream_ready,
+            ..
+        } = self;
+        poll.as_mut()
+            .expect("poll exists")
+            .poll(events, Some(Duration::from_millis(timeout_ms)))?;
+        for event in events.iter() {
+            let token = event.token().0;
+            if token == 0 {
+                continue;
+            }
+            if token & STREAM_TOKEN_FLAG != 0 {
+                let id = (token & !STREAM_TOKEN_FLAG) - 1;
+                if streams.get(id).and_then(Option::as_ref).is_some() {
+                    let mark = match stream_ready.get_mut(id) {
+                        Some(flag) if !*flag => {
+                            *flag = true;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if mark {
+                        ready_streams.push_back(id);
+                    }
+                }
+            } else {
+                let id = token - 1;
+                if listeners.get(id).and_then(Option::as_ref).is_some() {
+                    let mark = match listener_ready.get_mut(id) {
+                        Some(flag) if !*flag => {
+                            *flag = true;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if mark {
+                        ready_listeners.push_back(id);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -60,25 +178,36 @@ fn register_listener(
     tables: &mut NetTables,
     mut listener: TcpListener,
 ) -> Result<usize, std::io::Error> {
-    let token = tables.token()?;
+    let id = tables.listeners.len();
+    let token = Token(id + 1);
     tables
         .poll()?
         .registry()
         .register(&mut listener, token, Interest::READABLE)?;
-    let id = tables.listeners.len();
     tables.listeners.push(Some(listener));
+    tables.listener_ready.push(false);
+    tables.active_listeners += 1;
     Ok(id)
 }
 
 fn register_stream(tables: &mut NetTables, mut stream: TcpStream) -> Result<usize, std::io::Error> {
-    let token = tables.token()?;
+    let id = match tables.free_streams.pop() {
+        Some(id) => id,
+        None => {
+            let id = tables.streams.len();
+            tables.streams.push(None);
+            tables.stream_ready.push(false);
+            id
+        }
+    };
+    let token = Token(STREAM_TOKEN_FLAG | (id + 1));
     tables
         .poll()?
         .registry()
         .register(&mut stream, token, Interest::READABLE)?;
-    let id = tables.streams.len();
-    tables.streams.push(Some(stream));
-    tables.stream_tokens.push(Some(token));
+    tables.streams[id] = Some(stream);
+    tables.stream_ready[id] = false;
+    tables.active_streams += 1;
     Ok(id)
 }
 
@@ -104,7 +233,14 @@ fn accepted_stream(id: usize, wait: bool) -> Result<Option<usize>, std::io::Erro
                 .ok_or_else(|| std::io::Error::other("Invalid listener"))?
                 .accept();
             match accepted {
-                Ok((stream, _)) => return register_stream(&mut tables, stream).map(Some),
+                Ok((stream, _)) => {
+                    let sid = register_stream(&mut tables, stream)?;
+                    if !wait {
+                        tables.mark_stream_ready(sid);
+                    }
+                    tables.io_work = tables.io_work.saturating_add(1);
+                    return Ok(Some(sid));
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && wait => {
                     let NetTables { poll, events, .. } = &mut *tables;
                     poll.as_mut()
@@ -119,11 +255,34 @@ fn accepted_stream(id: usize, wait: bool) -> Result<Option<usize>, std::io::Erro
 }
 
 fn close_stream(tables: &mut NetTables, id: usize) {
-    if let Some(slot) = tables.streams.get_mut(id) {
-        *slot = None;
+    if let Some(slot) = tables.streams.get_mut(id)
+        && slot.take().is_some()
+    {
+        tables.active_streams = tables.active_streams.saturating_sub(1);
+        tables.free_streams.push(id);
+    }
+    if let Some(flag) = tables.stream_ready.get_mut(id) {
+        *flag = false;
+    }
+    if let Some(pos) = tables.ready_streams.iter().position(|&ready| ready == id) {
+        tables.ready_streams.remove(pos);
     }
     tables.outbox.remove(&id);
     tables.ending.remove(&id);
+}
+
+fn close_listener(tables: &mut NetTables, id: usize) {
+    if let Some(slot) = tables.listeners.get_mut(id)
+        && slot.take().is_some()
+    {
+        tables.active_listeners = tables.active_listeners.saturating_sub(1);
+    }
+    if let Some(flag) = tables.listener_ready.get_mut(id) {
+        *flag = false;
+    }
+    if let Some(pos) = tables.ready_listeners.iter().position(|&ready| ready == id) {
+        tables.ready_listeners.remove(pos);
+    }
 }
 
 fn update_stream_interest(tables: &mut NetTables, id: usize) -> Result<(), std::io::Error> {
@@ -132,21 +291,14 @@ fn update_stream_interest(tables: &mut NetTables, id: usize) -> Result<(), std::
     } else {
         Interest::READABLE
     };
-    let NetTables {
-        poll,
-        streams,
-        stream_tokens,
-        ..
-    } = tables;
+    let NetTables { poll, streams, .. } = tables;
     let Some(stream) = streams.get_mut(id).and_then(Option::as_mut) else {
-        return Ok(());
-    };
-    let Some(token) = stream_tokens.get(id).and_then(|token| *token) else {
         return Ok(());
     };
     let Some(poll) = poll.as_mut() else {
         return Ok(());
     };
+    let token = Token(STREAM_TOKEN_FLAG | (id + 1));
     poll.registry().reregister(stream, token, interest)
 }
 
@@ -369,22 +521,86 @@ pub enum HttpParseOutcome {
     },
 }
 
+struct HttpKeyCache {
+    status: PropertyKey,
+    message: PropertyKey,
+    method: PropertyKey,
+    url: PropertyKey,
+    version: PropertyKey,
+    headers: PropertyKey,
+    body: PropertyKey,
+    consumed: PropertyKey,
+    header_names: RefCell<HashMap<String, PropertyKey>>,
+}
+
+impl HttpKeyCache {
+    fn new() -> Self {
+        Self {
+            status: PropertyKey::from_utf8("status"),
+            message: PropertyKey::from_utf8("message"),
+            method: PropertyKey::from_utf8("method"),
+            url: PropertyKey::from_utf8("url"),
+            version: PropertyKey::from_utf8("version"),
+            headers: PropertyKey::from_utf8("headers"),
+            body: PropertyKey::from_utf8("body"),
+            consumed: PropertyKey::from_utf8("consumed"),
+            header_names: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn header_name(&self, name: &str) -> PropertyKey {
+        if let Some(key) = self.header_names.borrow().get(name) {
+            return key.clone();
+        }
+        let key = PropertyKey::from_utf8(name);
+        let mut cache = self.header_names.borrow_mut();
+        if cache.len() < 64 {
+            cache.insert(name.to_string(), key.clone());
+        }
+        key
+    }
+}
+
+thread_local! {
+    static HTTP_KEYS: HttpKeyCache = HttpKeyCache::new();
+}
+
 /// Tenta interpretar uma requisição HTTP/1.1 sem exigir o corpo completo.
 /// Rejeita request smuggling (TE+CL ou múltiplos CL).
 pub fn parse_http_incremental(raw: &str) -> HttpParseOutcome {
-    let (head_end, sep_len) = if let Some(pos) = raw.find("\r\n\r\n") {
+    parse_http_incremental_bytes(raw.as_bytes())
+}
+
+/// Variante do parser incremental que trabalha diretamente sobre bytes,
+/// evitando converter todo o buffer recebido em `String`.
+pub fn parse_http_incremental_bytes(raw: &[u8]) -> HttpParseOutcome {
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || haystack.len() < needle.len() {
+            return None;
+        }
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+    fn strip_cr(line: &[u8]) -> &[u8] {
+        line.strip_suffix(b"\r").unwrap_or(line)
+    }
+
+    let (head_end, sep_len) = if let Some(pos) = find_bytes(raw, b"\r\n\r\n") {
         (pos, 4usize)
-    } else if let Some(pos) = raw.find("\n\n") {
+    } else if let Some(pos) = find_bytes(raw, b"\n\n") {
         (pos, 2usize)
     } else {
         return HttpParseOutcome::Incomplete;
     };
     let head = &raw[..head_end];
     let body_start = head_end + sep_len;
-    let mut lines = head.lines();
-    let Some(req_line) = lines.next() else {
+    if head.is_empty() {
         return HttpParseOutcome::Error("400 Bad Request: missing request line".to_string());
-    };
+    }
+    let mut lines = head.split(|&byte| byte == b'\n');
+    let req_line_raw = strip_cr(lines.next().unwrap_or_default());
+    let req_line = String::from_utf8_lossy(req_line_raw);
     let mut parts = req_line.split_whitespace();
     let Some(method) = parts.next() else {
         return HttpParseOutcome::Error("400 Bad Request: missing method".to_string());
@@ -404,17 +620,21 @@ pub fn parse_http_incremental(raw: &str) -> HttpParseOutcome {
     let mut has_te = false;
     let mut cl_val: Option<usize> = None;
 
-    for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
+    for line_raw in lines {
+        let line = strip_cr(line_raw);
+        let Some(colon) = line.iter().position(|&byte| byte == b':') else {
             return HttpParseOutcome::Error("400 Bad Request: malformed header".to_string());
         };
-        if k.chars().any(char::is_whitespace) {
+        let key_bytes = &line[..colon];
+        let value_bytes = &line[colon + 1..];
+        let key = String::from_utf8_lossy(key_bytes);
+        if key.chars().any(char::is_whitespace) {
             return HttpParseOutcome::Error(
                 "400 Bad Request: whitespace in header name".to_string(),
             );
         }
-        let kl = k.to_ascii_lowercase();
-        let vt = v.trim().to_string();
+        let kl = key.to_ascii_lowercase();
+        let vt = String::from_utf8_lossy(value_bytes).trim().to_string();
         if kl == "content-length" {
             if has_cl {
                 return HttpParseOutcome::Error(
@@ -458,7 +678,7 @@ pub fn parse_http_incremental(raw: &str) -> HttpParseOutcome {
         path: path.to_string(),
         version: version.to_string(),
         headers,
-        body: body.to_string(),
+        body: String::from_utf8_lossy(body).into_owned(),
         consumed: body_end,
     }
 }
@@ -511,18 +731,41 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             .clamp(0.0, 50.0) as u64;
         NET.with(|n| -> Result<(), HostError> {
             let mut tables = n.borrow_mut();
-            if tables.poll.is_some() {
-                let NetTables { poll, events, .. } = &mut *tables;
-                poll.as_mut()
-                    .expect("poll exists")
-                    .poll(events, Some(Duration::from_millis(timeout_ms)))
-                    .map_err(|error| {
-                        HostError::Error(format!("TCP readiness poll failed: {error}"))
-                    })?;
-            }
+            tables
+                .poll_ready(timeout_ms)
+                .map_err(|error| HostError::Error(format!("TCP readiness poll failed: {error}")))?;
             Ok(())
         })?;
         Ok(Value::UNDEFINED)
+    })?;
+
+    ctx.register_global_fn(
+        "__atom_tcp_next_ready_listener",
+        0,
+        |_host, _this, _args| {
+            let id = NET.with(|n| n.borrow_mut().next_ready_listener());
+            Ok(Value::from_i32(id.map_or(-1, |id| id as i32)))
+        },
+    )?;
+
+    ctx.register_global_fn("__atom_tcp_next_ready_stream", 0, |_host, _this, _args| {
+        let id = NET.with(|n| n.borrow_mut().next_ready_stream());
+        Ok(Value::from_i32(id.map_or(-1, |id| id as i32)))
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_has_active", 0, |_host, _this, _args| {
+        let active = NET.with(|n| n.borrow().has_active());
+        Ok(Value::from_bool(active))
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_take_io_work", 0, |_host, _this, _args| {
+        let worked = NET.with(|n| {
+            let mut tables = n.borrow_mut();
+            let worked = tables.io_work > 0;
+            tables.io_work = 0;
+            worked
+        });
+        Ok(Value::from_bool(worked))
     })?;
 
     // TCP listen / accept / connect / read / write
@@ -583,9 +826,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
     ctx.register_global_fn("__atom_tcp_close_listener", 1, |_host, _this, args| {
         let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(0.0) as usize;
         NET.with(|n| {
-            if let Some(slot) = n.borrow_mut().listeners.get_mut(id) {
-                *slot = None;
-            }
+            close_listener(&mut n.borrow_mut(), id);
         });
         Ok(Value::UNDEFINED)
     })?;
@@ -722,6 +963,9 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                     match stream.read(&mut buf[..MAX]) {
                         Ok(0) => break Ok(Some(String::new())),
                         Ok(n) => {
+                            if n > 0 {
+                                t.io_work = t.io_work.saturating_add(1);
+                            }
                             break Ok(Some(String::from_utf8_lossy(&buf[..n]).into_owned()));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(None),
@@ -766,7 +1010,12 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 loop {
                     match stream.read(&mut buf[..MAX]) {
                         Ok(0) => break Ok(Some(Vec::new())),
-                        Ok(count) => break Ok(Some(buf[..count].to_vec())),
+                        Ok(count) => {
+                            if count > 0 {
+                                tables.io_work = tables.io_work.saturating_add(1);
+                            }
+                            break Ok(Some(buf[..count].to_vec()));
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             break Ok(None);
                         }
@@ -817,7 +1066,12 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 loop {
                     match stream.read(&mut buf[..MAX]) {
                         Ok(0) => break Ok(Some(Vec::new())),
-                        Ok(count) => break Ok(Some(buf[..count].to_vec())),
+                        Ok(count) => {
+                            if count > 0 {
+                                tables.io_work = tables.io_work.saturating_add(1);
+                            }
+                            break Ok(Some(buf[..count].to_vec()));
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             break Ok(None);
                         }
@@ -972,22 +1226,44 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
 
     ctx.register_global_fn("__atom_http_try_parse_buf", 1, |host, _this, args| {
         let buf_val = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let raw_owned = crate::native_buffer::native_buffer_bytes(host, buf_val)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
+        let outcome = match crate::native_buffer::native_buffer_bytes(host, buf_val) {
+            Some(bytes) => parse_http_incremental_bytes(bytes),
+            None => parse_http_incremental_bytes(&[]),
+        };
         let obj_proto = host.intrinsics().object_proto;
         let out = host.alloc_object(obj_proto)?;
         let out_g = host.roots().pin(out);
-        match parse_http_incremental(&raw_owned) {
+        let (
+            status_key,
+            message_key,
+            method_key,
+            url_key,
+            version_key,
+            headers_key,
+            body_key,
+            consumed_key,
+        ) = HTTP_KEYS.with(|keys| {
+            (
+                keys.status.clone(),
+                keys.message.clone(),
+                keys.method.clone(),
+                keys.url.clone(),
+                keys.version.clone(),
+                keys.headers.clone(),
+                keys.body.clone(),
+                keys.consumed.clone(),
+            )
+        });
+        match outcome {
             HttpParseOutcome::Incomplete => {
                 let s = host.intern_utf8("incomplete")?;
-                host.set_property(out, &PropertyKey::from_utf8("status"), s)?;
+                host.set_property(out, &status_key, s)?;
             }
             HttpParseOutcome::Error(message) => {
                 let s = host.intern_utf8("error")?;
-                host.set_property(out, &PropertyKey::from_utf8("status"), s)?;
+                host.set_property(out, &status_key, s)?;
                 let m = host.intern_utf8(&message)?;
-                host.set_property(out, &PropertyKey::from_utf8("message"), m)?;
+                host.set_property(out, &message_key, m)?;
             }
             HttpParseOutcome::Complete {
                 method,
@@ -998,28 +1274,25 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 consumed,
             } => {
                 let s = host.intern_utf8("complete")?;
-                host.set_property(out, &PropertyKey::from_utf8("status"), s)?;
+                host.set_property(out, &status_key, s)?;
                 let m = host.intern_utf8(&method)?;
-                host.set_property(out, &PropertyKey::from_utf8("method"), m)?;
+                host.set_property(out, &method_key, m)?;
                 let p = host.intern_utf8(&path)?;
-                host.set_property(out, &PropertyKey::from_utf8("url"), p)?;
+                host.set_property(out, &url_key, p)?;
                 let v = host.intern_utf8(&version)?;
-                host.set_property(out, &PropertyKey::from_utf8("version"), v)?;
+                host.set_property(out, &version_key, v)?;
                 let hdrs_obj = host.alloc_object(obj_proto)?;
                 let hg = host.roots().pin(hdrs_obj);
                 for (k, val) in headers {
                     let v_str = host.intern_utf8(&val)?;
-                    host.set_property(hdrs_obj, &PropertyKey::from_utf8(&k), v_str)?;
+                    let key = HTTP_KEYS.with(|keys| keys.header_name(&k));
+                    host.set_property(hdrs_obj, &key, v_str)?;
                 }
-                host.set_property(out, &PropertyKey::from_utf8("headers"), hdrs_obj)?;
+                host.set_property(out, &headers_key, hdrs_obj)?;
                 drop(hg);
                 let b = host.intern_utf8(&body)?;
-                host.set_property(out, &PropertyKey::from_utf8("body"), b)?;
-                host.set_property(
-                    out,
-                    &PropertyKey::from_utf8("consumed"),
-                    Value::from_f64(consumed as f64),
-                )?;
+                host.set_property(out, &body_key, b)?;
+                host.set_property(out, &consumed_key, Value::from_f64(consumed as f64))?;
             }
         }
         drop(out_g);
@@ -1093,6 +1366,9 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
     ctx.eval_script(
         r#"
         const EventEmitter = globalThis.__nodeModules.events;
+        globalThis.__atom_active_servers = globalThis.__atom_active_servers || [];
+        globalThis.__atom_active_sockets = globalThis.__atom_active_sockets || [];
+        globalThis.__atom_listener_registry = globalThis.__atom_listener_registry || [];
 
         // ND-10: net
         function socketBytes(data) {
@@ -1113,6 +1389,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 this.writable = true;
                 this._dataHandler = null;
                 this._eofHandler = null;
+                if (id >= 0) globalThis.__atom_active_sockets[id] = this;
             }
             write(data, encoding, callback) {
                 if (typeof encoding === "function") callback = encoding;
@@ -1162,7 +1439,6 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                         this._forceClose();
                         return;
                     }
-                    globalThis.__atom_io_work = (globalThis.__atom_io_work || 0) + 1;
                     if (this._dataHandler) {
                         try { this._dataHandler(chunk); }
                         catch (e) {
@@ -1226,6 +1502,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 this.writable = false;
                 this.readable = false;
                 __atom_tcp_close(this._id);
+                globalThis.__atom_active_sockets[this._id] = undefined;
                 if (this._ending) this.emit("finish");
                 if (this._events && this._events.close) this.emit("close");
                 this._notifyClose();
@@ -1237,6 +1514,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 this.writable = false;
                 this.readable = false;
                 __atom_tcp_close(this._id);
+                globalThis.__atom_active_sockets[this._id] = undefined;
                 for (const callback of this._writeCallbacks.splice(0)) {
                     callback(new Error("Socket closed before write completed"));
                 }
@@ -1272,18 +1550,22 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             ref() { return this; }
             unref() { return this; }
         }
-        globalThis.__atom_active_servers = globalThis.__atom_active_servers || [];
-        globalThis.__atom_active_sockets = globalThis.__atom_active_sockets || [];
-        globalThis.__atom_poll_io = (timeoutMs = 0) => {
+        globalThis.__atom_poll_io = (timeoutMs = 0, forEventLoop = false) => {
             __atom_tcp_poll(timeoutMs);
-            for (const s of globalThis.__atom_active_servers.slice()) {
-                try { s._pollAccepts(); }
-                catch (e) { console.error("Atom server accept callback failed:", e); }
+            const listeners = globalThis.__atom_listener_registry;
+            let lid;
+            while ((lid = __atom_tcp_next_ready_listener()) >= 0) {
+                const server = listeners[lid];
+                if (server) {
+                    try { server._pollAccepts(lid); }
+                    catch (e) { console.error("Atom server accept callback failed:", e); }
+                }
             }
             const socks = globalThis.__atom_active_sockets;
-            for (let i = 0; i < socks.length; i++) {
-                const sock = socks[i];
-                if (!sock._closed) {
+            let sid;
+            while ((sid = __atom_tcp_next_ready_stream()) >= 0) {
+                const sock = socks[sid];
+                if (sock && !sock._closed) {
                     try { sock._pump(); }
                     catch (e) {
                         console.error("Atom socket I/O callback failed:", e && e.stack ? e.stack : e);
@@ -1291,21 +1573,23 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                     }
                 }
             }
-            let w = 0;
-            for (let i = 0; i < socks.length; i++) {
-                if (!socks[i]._closed) socks[w++] = socks[i];
-            }
-            socks.length = w;
-            return globalThis.__atom_active_servers.length > 0 || socks.length > 0;
+            const active = __atom_tcp_has_active();
+            const worked = __atom_tcp_take_io_work();
+            if (forEventLoop) return (active ? 1 : 0) | (worked ? 2 : 0);
+            return active;
         };
         globalThis.__atom_poll_servers = () => { globalThis.__atom_poll_io(); };
         globalThis.__atom_close_all_servers = () => {
             for (const s of globalThis.__atom_active_servers.splice(0)) {
                 try { s.close(); } catch (e) {}
             }
-            for (const sock of globalThis.__atom_active_sockets.splice(0)) {
-                try { sock._forceClose(); } catch (e) {}
+            const socks = globalThis.__atom_active_sockets;
+            for (const sock of socks) {
+                if (sock) {
+                    try { sock._forceClose(); } catch (e) {}
+                }
             }
+            socks.length = 0;
         };
         class NetServer extends EventEmitter {
             constructor(onConn) {
@@ -1322,6 +1606,8 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 this._v6_id = info.v6_id ?? -1;
                 this._port = info.port;
                 globalThis.__atom_active_servers.push(this);
+                globalThis.__atom_listener_registry[this._id] = this;
+                if (this._v6_id >= 0) globalThis.__atom_listener_registry[this._v6_id] = this;
                 const server = this;
                 const notify = () => {
                     server.emit("listening");
@@ -1332,17 +1618,15 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 else notify();
                 return this;
             }
-            _pollAccepts() {
-                for (const lid of [this._id, this._v6_id]) {
-                    if (lid < 0) continue;
-                    while (true) {
-                        const sid = __atom_tcp_try_accept_one(lid);
-                        if (sid < 0) break;
-                        const sock = new NetSocket(sid, false);
-                        globalThis.__atom_active_sockets.push(sock);
-                        globalThis.__atom_io_work = (globalThis.__atom_io_work || 0) + 1;
-                        this.emit("connection", sock);
-                    }
+            _pollAccepts(lid) {
+                if (lid < 0) return;
+                while (true) {
+                    let sid;
+                    try { sid = __atom_tcp_try_accept_one(lid); }
+                    catch (e) { return; }
+                    if (sid < 0) break;
+                    const sock = new NetSocket(sid, false);
+                    this.emit("connection", sock);
                 }
             }
             address() { return { port: this._port, family: "IPv4", address: "127.0.0.1" }; }
@@ -1367,8 +1651,14 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
             close(cb) {
                 const idx = globalThis.__atom_active_servers.indexOf(this);
                 if (idx >= 0) globalThis.__atom_active_servers.splice(idx, 1);
-                if (this._id >= 0) __atom_tcp_close_listener(this._id);
-                if (this._v6_id >= 0) __atom_tcp_close_listener(this._v6_id);
+                if (this._id >= 0) {
+                    __atom_tcp_close_listener(this._id);
+                    globalThis.__atom_listener_registry[this._id] = undefined;
+                }
+                if (this._v6_id >= 0) {
+                    __atom_tcp_close_listener(this._v6_id);
+                    globalThis.__atom_listener_registry[this._v6_id] = undefined;
+                }
                 this._id = -1;
                 this._v6_id = -1;
                 this.emit("close");
@@ -1542,6 +1832,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 return this;
             }
         }
+        const EMPTY_HTTP_BUFFER = Buffer.alloc(0);
         const httpMod = {
             METHODS: ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
             STATUS_CODES: { 200: "OK", 201: "Created", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error" },
@@ -1552,7 +1843,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 if (typeof handler === "function") srv.on("request", handler);
                 srv.on("connection", (sock) => {
                     const conn = {
-                        buffer: Buffer.alloc(0),
+                        buffer: EMPTY_HTTP_BUFFER,
                         closed: false,
                         onData(chunk) {
                             if (this.closed) return;
@@ -1563,7 +1854,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                         },
                         onClose() {
                             this.closed = true;
-                            this.buffer = Buffer.alloc(0);
+                            this.buffer = EMPTY_HTTP_BUFFER;
                         },
                         process() {
                             while (!this.closed && this.buffer && this.buffer.length > 0) {
@@ -1574,13 +1865,14 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                                     try { sock.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\ndate: " + __atom_http_date() + "\r\nconnection: close\r\n\r\n"); } catch (e) {}
                                     return;
                                 }
-                                this.buffer = this.buffer.slice(outcome.consumed);
+                                if (outcome.consumed >= this.buffer.length) this.buffer = EMPTY_HTTP_BUFFER;
+                                else this.buffer = this.buffer.slice(outcome.consumed);
                                 const connHeader = outcome.headers && outcome.headers.connection ? String(outcome.headers.connection).toLowerCase() : "";
                                 const upgradeHeader = outcome.headers && outcome.headers.upgrade ? String(outcome.headers.upgrade).toLowerCase() : "";
                                 if (connHeader.split(",").some((token) => token.trim() === "upgrade") && upgradeHeader) {
                                     const req = new IncomingMessage(outcome, sock);
                                     const head = this.buffer;
-                                    this.buffer = Buffer.alloc(0);
+                                    this.buffer = EMPTY_HTTP_BUFFER;
                                     this.closed = true;
                                     sock._dataHandler = null;
                                     if (!srv.emit("upgrade", req, sock, head)) {
@@ -1706,7 +1998,6 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 const host = target.hostname;
                 const socketId = __atom_tcp_connect_nonblocking(host, port);
                 this._socket = new NetSocket(socketId, false);
-                globalThis.__atom_active_sockets.push(this._socket);
                 this._socket.on("data", (chunk) => this._consume(chunk));
                 this._socket.on("close", () => this._finishClose());
                 const resource = target.pathname + target.search;

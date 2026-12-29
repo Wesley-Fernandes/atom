@@ -293,6 +293,7 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
             writeUInt32BE(val, offset) { const o = offset || 0; this[o] = (val >>> 24) & 0xff; this[o + 1] = (val >>> 16) & 0xff; this[o + 2] = (val >>> 8) & 0xff; this[o + 3] = val & 0xff; return o + 4; }
         }
         globalThis.__atom_buffer_proto = Buffer.prototype;
+        __atom_set_buffer_proto(Buffer.prototype);
         Object.defineProperty(Buffer, Symbol.species, { value: Buffer });
         globalThis.Buffer = Buffer;
         globalThis.__nodeModules.buffer = { Buffer };

@@ -73,17 +73,21 @@ impl BuiltinPayload for NativeBufferData {
     }
 }
 
+thread_local! {
+    static BUFFER_LENGTH_KEY: PropertyKey = PropertyKey::from_utf8("length");
+}
+
 pub(crate) fn alloc_native_buffer(
     host: &mut dyn BuiltinHost,
     bytes: Vec<u8>,
 ) -> Result<Value, HostError> {
     let len = bytes.len();
-    let global = host.global_object();
-    let proto = host
-        .get_property(global, &PropertyKey::from_utf8("__atom_buffer_proto"))
-        .ok()
-        .filter(|v| host.is_object(*v))
-        .unwrap_or_else(|| host.intrinsics().object_proto);
+    let intrinsics_proto = host.intrinsics().buffer_proto;
+    let proto = if host.is_object(intrinsics_proto) {
+        intrinsics_proto
+    } else {
+        host.intrinsics().object_proto
+    };
     let obj = host.alloc_builtin(
         Box::new(NativeBufferData {
             self_cell: None,
@@ -99,17 +103,19 @@ pub(crate) fn alloc_native_buffer(
         buf.self_cell = Some(cell);
     }
     let guard = host.roots().pin(obj);
-    host.define_own_property(
-        obj,
-        &PropertyKey::from_utf8("length"),
-        PropertyDescriptor {
-            value: Some(Value::from_i32(len as i32)),
-            writable: Some(false),
-            enumerable: Some(false),
-            configurable: Some(true),
-            ..Default::default()
-        },
-    )?;
+    BUFFER_LENGTH_KEY.with(|key| {
+        host.define_own_property(
+            obj,
+            key,
+            PropertyDescriptor {
+                value: Some(Value::from_i32(len as i32)),
+                writable: Some(false),
+                enumerable: Some(false),
+                configurable: Some(true),
+                ..Default::default()
+            },
+        )
+    })?;
     drop(guard);
     Ok(obj)
 }
@@ -333,6 +339,12 @@ fn encoding_name(host: &mut dyn BuiltinHost, val: Option<Value>) -> Result<Strin
 }
 
 pub fn install_native_buffer_helpers(ctx: &mut VmContext) -> Result<(), VmError> {
+    ctx.register_global_fn("__atom_set_buffer_proto", 1, |host, _this, args| {
+        let proto = args.first().copied().unwrap_or(Value::UNDEFINED);
+        host.intrinsics_mut().buffer_proto = proto;
+        Ok(Value::UNDEFINED)
+    })?;
+
     ctx.register_global_fn("__atom_buf_alloc", 2, |host, _this, args| {
         let size = args
             .first()

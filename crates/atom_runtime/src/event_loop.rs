@@ -188,6 +188,10 @@ impl EventLoop {
     }
 
     /// Executa um passo de polling de I/O e devolve se ainda há handles ativos.
+    ///
+    /// O retorno pode ser booleano (compatível com pollers simples) ou um
+    /// bitmask inteiro: bit 0 indica handles ativos e bit 1 indica que o poller
+    /// processou trabalho de I/O neste passo.
     pub fn poll_io(&mut self, ctx: &mut VmContext) -> Result<bool, VmError> {
         let Some(func) = self.io_poll else {
             return Ok(false);
@@ -198,9 +202,18 @@ impl EventLoop {
             0
         };
         let global = ctx.global();
-        let result = ctx.call(func, global, &[Value::from_i32(timeout)])?;
-        let active = result.as_bool().unwrap_or(false);
+        let result = ctx.call(func, global, &[Value::from_i32(timeout), Value::TRUE])?;
+        let (active, worked) = if let Some(active) = result.as_bool() {
+            (active, false)
+        } else if let Some(code) = result.as_int32() {
+            (code & 1 != 0, code & 2 != 0)
+        } else {
+            (false, false)
+        };
         self.io_active = active;
+        if worked {
+            self.last_io_work = Some(Instant::now());
+        }
         Ok(active)
     }
 
@@ -220,20 +233,12 @@ impl EventLoop {
         wait
     }
 
-    /// Consome o contador de trabalho de I/O do último `poll_io`.
-    fn take_io_work(&mut self, ctx: &mut VmContext) -> bool {
-        if self.io_poll.is_none() {
-            return false;
-        }
-        let worked = ctx
-            .get_global("__atom_io_work")
-            .ok()
-            .and_then(|value| value.as_f64().ok())
-            .is_some_and(|count| count > 0.0);
-        if worked {
-            let _ = ctx.set_global("__atom_io_work", Value::from_i32(0));
-        }
-        worked
+    #[inline]
+    fn trace_phase(&mut self, phase: LoopPhase) {
+        #[cfg(test)]
+        self.phase_trace.push(phase);
+        #[cfg(not(test))]
+        let _ = phase;
     }
 
     pub fn enqueue_next_tick(&mut self, callback: Value, args: Vec<Value>) {
@@ -378,15 +383,12 @@ impl EventLoop {
         self.drain_next_ticks_and_microtasks(ctx)?;
         loop {
             let io_active = self.poll_io(ctx)?;
-            if self.take_io_work(ctx) {
-                self.last_io_work = Some(Instant::now());
-            }
             self.drain_next_ticks_and_microtasks(ctx)?;
             if self.is_idle() && !io_active {
                 break;
             }
             // 1. Timers
-            self.phase_trace.push(LoopPhase::Timers);
+            self.trace_phase(LoopPhase::Timers);
             let now = Instant::now();
             while let Some(Reverse(top)) = self.timers.peek() {
                 if self.cancelled_timers.remove(&top.id) {
@@ -415,7 +417,7 @@ impl EventLoop {
             }
 
             // 2. Pending callbacks
-            self.phase_trace.push(LoopPhase::PendingCallbacks);
+            self.trace_phase(LoopPhase::PendingCallbacks);
             let pending_count = self.pending_callbacks.len();
             for _ in 0..pending_count {
                 if let Some(cb) = self.pending_callbacks.pop_front() {
@@ -425,10 +427,10 @@ impl EventLoop {
             }
 
             // 3. Idle, prepare
-            self.phase_trace.push(LoopPhase::IdlePrepare);
+            self.trace_phase(LoopPhase::IdlePrepare);
 
             // 4. Poll
-            self.phase_trace.push(LoopPhase::Poll);
+            self.trace_phase(LoopPhase::Poll);
             while let Ok(done) = self.pool_rx.try_recv() {
                 self.active_pool_tasks = self.active_pool_tasks.saturating_sub(1);
                 done(ctx)?;
@@ -470,22 +472,17 @@ impl EventLoop {
                         done(ctx)?;
                         self.drain_next_ticks_and_microtasks(ctx)?;
                     }
-                } else if let Some(Reverse(next_timer)) = self.timers.peek() {
+                } else if !io_active && let Some(Reverse(next_timer)) = self.timers.peek() {
                     let now = Instant::now();
                     if next_timer.deadline > now {
-                        let mut wait = next_timer.deadline - now;
-                        if let Some(cap) = io_cap {
-                            wait = wait.min(cap);
-                        }
+                        let wait = next_timer.deadline - now;
                         thread::sleep(wait);
                     }
-                } else if io_active {
-                    thread::sleep(Duration::from_millis(1));
                 }
             }
 
             // 5. Check (setImmediate)
-            self.phase_trace.push(LoopPhase::Check);
+            self.trace_phase(LoopPhase::Check);
             let imm_count = self.immediates.len();
             for _ in 0..imm_count {
                 let Some(entry) = self.immediates.pop_front() else {
@@ -501,7 +498,7 @@ impl EventLoop {
             }
 
             // 6. Close callbacks
-            self.phase_trace.push(LoopPhase::CloseCallbacks);
+            self.trace_phase(LoopPhase::CloseCallbacks);
             let close_count = self.close_callbacks.len();
             for _ in 0..close_count {
                 if let Some(cb) = self.close_callbacks.pop_front() {

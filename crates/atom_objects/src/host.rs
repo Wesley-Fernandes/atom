@@ -164,6 +164,8 @@ pub struct BuiltinIntrinsics {
     pub data_view_proto: Value,
     pub promise_proto: Value,
     pub generator_proto: Value,
+    /// Protótipo do `Buffer` instalado pela camada Node, quando disponível.
+    pub buffer_proto: Value,
 }
 
 impl Default for BuiltinIntrinsics {
@@ -195,6 +197,7 @@ impl Default for BuiltinIntrinsics {
             data_view_proto: Value::UNDEFINED,
             promise_proto: Value::UNDEFINED,
             generator_proto: Value::UNDEFINED,
+            buffer_proto: Value::UNDEFINED,
         }
     }
 }
