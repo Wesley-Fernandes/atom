@@ -1,6 +1,7 @@
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use atom_vm::VmContext;
+use atom_vm::{BuiltinHost, HostError, Value, VmContext};
 
 use crate::AtomRuntime;
 use crate::cache::BytecodeCache;
@@ -8,6 +9,26 @@ use crate::event_loop::{EventLoop, LoopPhase};
 use crate::loader::{is_declaration_file, resolve_module_path};
 use crate::timers::{install_timers, run_event_loop};
 use crate::watch::{WatchState, hot_reload_module};
+
+static IO_POLL_CALLS: AtomicUsize = AtomicUsize::new(0);
+static IO_TIMER_BOUND_MS: AtomicI32 = AtomicI32::new(-1);
+
+fn test_io_poll_timeout(
+    _host: &mut dyn BuiltinHost,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, HostError> {
+    let call = IO_POLL_CALLS.fetch_add(1, Ordering::SeqCst);
+    if call == 1 {
+        IO_TIMER_BOUND_MS.store(
+            args.first()
+                .and_then(|value| value.as_int32())
+                .unwrap_or(-1),
+            Ordering::SeqCst,
+        );
+    }
+    Ok(if call == 0 { Value::TRUE } else { Value::FALSE })
+}
 
 #[test]
 fn rt02_event_loop_phases_and_threadpool() {
@@ -30,6 +51,29 @@ fn rt02_event_loop_phases_and_threadpool() {
     assert!(ev.phase_trace.contains(&LoopPhase::Timers));
     assert!(ev.phase_trace.contains(&LoopPhase::Poll));
     assert!(ev.phase_trace.contains(&LoopPhase::Check));
+}
+
+#[test]
+fn io_poll_wait_is_bounded_by_next_timer() {
+    IO_POLL_CALLS.store(0, Ordering::SeqCst);
+    IO_TIMER_BOUND_MS.store(-1, Ordering::SeqCst);
+    let mut ctx = VmContext::new().unwrap();
+    ctx.register_global_fn("__test_io_poll", 0, test_io_poll_timeout)
+        .unwrap();
+    let mut event_loop = EventLoop::new();
+    event_loop.set_io_poll(&mut ctx, "__test_io_poll").unwrap();
+    let callback = ctx.eval_expression("() => {}").unwrap();
+    let _callback_root = ctx.pin(callback);
+    event_loop.schedule_timer(Duration::from_millis(40), None, callback, Vec::new());
+
+    event_loop.run(&mut ctx).unwrap();
+
+    assert!(IO_POLL_CALLS.load(Ordering::SeqCst) >= 2);
+    let timeout = IO_TIMER_BOUND_MS.load(Ordering::SeqCst);
+    assert!(
+        (0..=40).contains(&timeout),
+        "I/O poll timeout exceeded the next timer: {timeout}ms"
+    );
 }
 
 #[test]

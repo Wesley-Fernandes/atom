@@ -6,7 +6,7 @@ use atom_bytecode::{Constant, FunctionInfo, Op};
 
 use crate::baseline::{OptPassSummary, SpeculationPlan};
 use crate::liveness::{Instruction, Liveness};
-use crate::stackmap::{DeoptMetadata, StackMap};
+use crate::stackmap::{DeoptMetadata, SlotKind, StackMap};
 use crate::x64::Emitter;
 use crate::{
     JIT_EXIT_DEOPT_BIT, JIT_EXIT_KIND_BOOL, JIT_EXIT_KIND_INT, JIT_EXIT_KIND_NONE, JIT_EXIT_MAGIC,
@@ -50,6 +50,9 @@ pub(crate) enum DeoptRestore {
 #[derive(Debug)]
 pub(crate) enum DeoptKey {
     Whole,
+    WholeAt {
+        pc: u32,
+    },
     Osr {
         pc: u32,
         restore: DeoptRestore,
@@ -81,8 +84,10 @@ pub(crate) struct Codegen<'a> {
     pub(crate) reg_in: Vec<Vec<AccKind>>,
     pub(crate) reg_count: usize,
     pub(crate) max_arg: usize,
+    pub(crate) arg_kinds: Vec<SlotKind>,
     pub(crate) acc_slot: usize,
     pub(crate) uses_runtime: bool,
+    pub(crate) uses_property: bool,
     pub(crate) fn_ctx_slot: Option<usize>,
     pub(crate) data_slot: Option<usize>,
     pub(crate) call_slots: HashMap<usize, usize>,
@@ -120,11 +125,18 @@ pub(crate) fn static_supported(
 ) -> bool {
     use Op::*;
     match instruction.op {
-        LoadConst => const_i32(func, instruction).is_some(),
+        LoadConst => {
+            const_i32(func, instruction).is_some()
+                || matches!(
+                    func.constants.get(instruction.args[0] as usize),
+                    Some(Constant::String(_) | Constant::Number(_))
+                )
+        }
         LoadReg | LoadRegTdz | StoreReg | LoadTdz | LoadTrue | LoadFalse | Add | Sub | Mul
         | Div | Mod | BitOr | BitXor | BitAnd | Shl | Shr | Ushr | Eq | Ne | StrictEq
         | StrictNe | Lt | Le | Gt | Ge | Neg | Pos | Not | BitNot | Inc | Dec | ToNumber | Jump
         | JumpIfFalse | JumpIfTrue => true,
+        GetProp | SetProp => matches!(mode, CompileMode::Whole),
         LoadArg | Return | LoadUndefined | LoadName | Call => matches!(mode, CompileMode::Whole),
         _ => false,
     }
@@ -174,19 +186,50 @@ pub(crate) fn acc_out_kind_regs(
             }
         }
         LoadUndefined | LoadName => AccKind::Raw,
-        Call => AccKind::Int,
+        Call => {
+            let first_arg = instruction.args[2] as usize;
+            let argc = instruction.args[3] as usize;
+            if argc == 0
+                || (first_arg..first_arg + argc)
+                    .any(|reg| regs.get(reg).copied().unwrap_or(AccKind::Bottom) != AccKind::Int)
+            {
+                AccKind::Raw
+            } else {
+                AccKind::Int
+            }
+        }
+        GetProp => AccKind::Raw,
         LoadTrue | LoadFalse => AccKind::Bool,
-        StoreReg | LoadTdz | Jump | JumpIfFalse | JumpIfTrue | Return => acc_in,
-        Add | Sub | Mul | Div | Mod | BitOr | BitXor | BitAnd | Shl | Shr | Ushr | Inc | Dec
-        | Neg | BitNot => {
+        StoreReg | LoadTdz | Jump | JumpIfFalse | JumpIfTrue | Return | SetProp => acc_in,
+        Add => {
+            let reg = instruction.args[0] as usize;
+            match (acc_in, regs.get(reg).copied().unwrap_or(AccKind::Bottom)) {
+                (AccKind::Int, AccKind::Bottom | AccKind::Int) => AccKind::Int,
+                (AccKind::Raw, AccKind::Raw) => AccKind::Raw,
+                _ => AccKind::Unknown,
+            }
+        }
+        Sub | Mul | Div | Mod | BitOr | BitXor | BitAnd | Shl | Shr | Ushr | Inc | Dec | Neg
+        | BitNot => {
             if acc_in == AccKind::Int {
                 AccKind::Int
             } else {
                 AccKind::Unknown
             }
         }
+        StrictEq | StrictNe
+            if acc_in == AccKind::Raw
+                && regs.get(instruction.args[0] as usize) == Some(&AccKind::Raw) =>
+        {
+            AccKind::Bool
+        }
         Eq | Ne | StrictEq | StrictNe | Lt | Le | Gt | Ge => {
-            if acc_in == AccKind::Int {
+            if matches!(acc_in, AccKind::Int | AccKind::Bool)
+                && matches!(
+                    regs.get(instruction.args[0] as usize).copied(),
+                    Some(AccKind::Int | AccKind::Bool)
+                )
+            {
                 AccKind::Bool
             } else {
                 AccKind::Unknown
@@ -197,7 +240,7 @@ pub(crate) fn acc_out_kind_regs(
             _ => AccKind::Unknown,
         },
         Not => match acc_in {
-            AccKind::Int | AccKind::Bool => AccKind::Bool,
+            AccKind::Int | AccKind::Bool | AccKind::Raw => AccKind::Bool,
             _ => AccKind::Unknown,
         },
         _ => AccKind::Unknown,
@@ -237,6 +280,7 @@ pub(crate) fn compile(
     mode: CompileMode,
     speculation: SpeculationPlan,
     opt_summary: OptPassSummary,
+    input_arg_kinds: &[SlotKind],
 ) -> Result<crate::CompiledJitFunction, String> {
     let liveness = Liveness::analyze(func).ok_or_else(|| "Bytecode inválido no JIT".to_string())?;
     let start_pc = match mode {
@@ -312,6 +356,14 @@ pub(crate) fn compile(
         }
     }
     let acc_slot = 1 + reg_count + max_arg;
+    let arg_kinds: Vec<SlotKind> = (0..max_arg)
+        .map(|index| {
+            input_arg_kinds
+                .get(index)
+                .copied()
+                .unwrap_or(SlotKind::Int32)
+        })
+        .collect();
 
     let (entry_live, entry_acc_live) = liveness
         .live_before(start_pc)
@@ -368,7 +420,19 @@ pub(crate) fn compile(
         }
         let current = acc_in[index];
         let regs_cur = reg_in[index].clone();
-        let out = acc_out_kind_regs(&instruction, current, &regs_cur);
+        let out = match instruction.op {
+            Op::LoadArg => match arg_kinds
+                .get(instruction.args[0] as usize)
+                .copied()
+                .unwrap_or(SlotKind::Int32)
+            {
+                SlotKind::Value => AccKind::Raw,
+                SlotKind::Bool => AccKind::Bool,
+                SlotKind::Int32 | SlotKind::Double => AccKind::Int,
+            },
+            Op::LoadConst if const_i32(func, &instruction).is_none() => AccKind::Raw,
+            _ => acc_out_kind_regs(&instruction, current, &regs_cur),
+        };
         let mut regs_out = regs_cur;
         match instruction.op {
             Op::StoreReg => {
@@ -419,11 +483,28 @@ pub(crate) fn compile(
 
     let uses_runtime = matches!(mode, CompileMode::Whole)
         && reachable.iter().any(|&index| {
+            let instruction = liveness.instructions[index];
             matches!(
-                liveness.instructions[index].op,
-                Op::LoadUndefined | Op::LoadName | Op::Call
-            )
+                instruction.op,
+                Op::LoadUndefined | Op::LoadName | Op::Call | Op::GetProp | Op::SetProp
+            ) || (instruction.op == Op::Add
+                && acc_in[index] == AccKind::Raw
+                && reg_in[index]
+                    .get(instruction.args[0] as usize)
+                    .is_some_and(|kind| *kind == AccKind::Raw))
+                || (instruction.op == Op::LoadConst && const_i32(func, &instruction).is_none())
+                || (matches!(instruction.op, Op::JumpIfFalse | Op::JumpIfTrue | Op::Not)
+                    && acc_in[index] == AccKind::Raw)
+                || (matches!(instruction.op, Op::StrictEq | Op::StrictNe)
+                    && acc_in[index] == AccKind::Raw
+                    && reg_in[index]
+                        .get(instruction.args[0] as usize)
+                        .is_some_and(|kind| *kind == AccKind::Raw))
         });
+    let uses_property = matches!(mode, CompileMode::Whole)
+        && reachable
+            .iter()
+            .any(|&index| matches!(liveness.instructions[index].op, Op::GetProp | Op::SetProp));
     let mut next_slot = acc_slot + 1;
     let mut fn_ctx_slot = None;
     if uses_runtime {
@@ -468,8 +549,10 @@ pub(crate) fn compile(
         reg_in,
         reg_count,
         max_arg,
+        arg_kinds,
         acc_slot,
         uses_runtime,
+        uses_property,
         fn_ctx_slot,
         data_slot,
         call_slots,

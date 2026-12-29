@@ -257,9 +257,7 @@ impl Interpreter {
                     let constants = &frame.function().constants;
                     match constants.get(index as usize) {
                         Some(Constant::Number(number)) => Value::from_f64(*number),
-                        Some(Constant::String(units)) => {
-                            self.runtime.intern_units(units)?
-                        }
+                        Some(Constant::String(units)) => self.runtime.intern_units(units)?,
                         Some(Constant::BigInt(units)) => {
                             let bi = crate::bigint::parse_bigint_units(units)?;
                             crate::bigint::alloc_bigint(&mut self.runtime, &bi)?

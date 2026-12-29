@@ -405,10 +405,13 @@ unsafe extern "C" fn mock_call(
 ) -> u64 {
     let ctx = unsafe { &mut *(ctx as *mut MockCtx) };
     ctx.calls += 1;
+    let req = unsafe { &mut *request };
     if ctx.outcome != 0 {
+        if ctx.outcome == crate::JIT_CALL_DEOPT_AFTER {
+            req.out = atom_value::Value::UNDEFINED.to_bits() as i64;
+        }
         return ctx.outcome;
     }
-    let req = unsafe { &mut *request };
     assert_eq!(req.callee, 0x1234);
     assert_eq!(req.this, atom_value::Value::UNDEFINED.to_bits());
     let args = unsafe {
@@ -423,6 +426,47 @@ unsafe extern "C" fn mock_call(
     }
     req.out = sum + 100;
     crate::JIT_CALL_OK
+}
+
+unsafe extern "C" fn mock_get_prop(
+    _ctx: *mut std::ffi::c_void,
+    request: *mut crate::JitGetPropRequest,
+) -> u64 {
+    let request = unsafe { &mut *request };
+    request.out = atom_value::Value::from_i32(7).to_bits() as i64;
+    crate::JIT_CALL_OK
+}
+
+unsafe extern "C" fn mock_add(
+    _ctx: *mut std::ffi::c_void,
+    request: *mut crate::JitAddRequest,
+) -> u64 {
+    let request = unsafe { &mut *request };
+    request.out = atom_value::Value::from_i32(11).to_bits() as i64;
+    crate::JIT_CALL_OK
+}
+
+unsafe extern "C" fn mock_set_prop(
+    _ctx: *mut std::ffi::c_void,
+    _request: *mut crate::JitSetPropRequest,
+) -> u64 {
+    crate::JIT_CALL_OK
+}
+
+unsafe extern "C" fn mock_load_const(
+    _ctx: *mut std::ffi::c_void,
+    _fn_ctx: u64,
+    _index: u32,
+) -> i64 {
+    0
+}
+
+unsafe extern "C" fn mock_to_boolean(_ctx: *mut std::ffi::c_void, value: u64) -> u64 {
+    u64::from(value != atom_value::Value::UNDEFINED.to_bits())
+}
+
+unsafe extern "C" fn mock_strict_eq(_ctx: *mut std::ffi::c_void, left: u64, right: u64) -> u64 {
+    u64::from(left == right)
 }
 
 #[test]
@@ -460,6 +504,12 @@ fn jit_whole_call_uses_runtime_and_passes_int_args() {
         resolve_name: mock_resolve,
         call: mock_call,
         stack_limit: 0,
+        get_prop: mock_get_prop,
+        add: mock_add,
+        set_prop: mock_set_prop,
+        load_const: mock_load_const,
+        to_boolean: mock_to_boolean,
+        strict_eq: mock_strict_eq,
     };
     let mut regs = vec![0i64; compiled.register_count];
     regs[compiled.acc_slot - compiled.arg_slots] = 5; // LoadArg 0
@@ -470,6 +520,19 @@ fn jit_whole_call_uses_runtime_and_passes_int_args() {
     assert_eq!(host.calls, 1);
     assert_eq!(regs[0], 0);
 
+    unsafe {
+        (*(runtime.ctx as *mut MockCtx)).outcome = crate::JIT_CALL_DEOPT_AFTER;
+    }
+    assert!(matches!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::DeoptAfterCall { .. }
+    ));
+    assert_eq!(
+        regs[compiled.acc_slot],
+        atom_value::Value::UNDEFINED.to_bits() as i64
+    );
+    assert_eq!(host.calls, 2);
+
     // Sem runtime: não executa.
     assert!(matches!(
         jit.execute(&compiled, &mut regs),
@@ -477,18 +540,106 @@ fn jit_whole_call_uses_runtime_and_passes_int_args() {
     ));
 
     // Fallback (status 1) e abort (status 2) gravam a flag correspondente.
-    host.outcome = crate::JIT_CALL_FALLBACK;
-    let _ = host.outcome;
-    assert_eq!(
+    unsafe {
+        (*(runtime.ctx as *mut MockCtx)).outcome = crate::JIT_CALL_FALLBACK;
+    }
+    assert!(matches!(
         jit.execute_with_runtime(&compiled, &mut regs, &runtime),
-        JitExecOutcome::Returned(0)
-    );
-    assert_eq!(regs[0], crate::JIT_WHOLE_DEOPT);
+        JitExecOutcome::DeoptAtPc { .. }
+    ));
+    assert_eq!(regs[0], crate::JIT_WHOLE_DEOPT_AT_PC);
 
-    host.outcome = crate::JIT_CALL_ABORT;
-    let _ = host.outcome;
+    unsafe {
+        (*(runtime.ctx as *mut MockCtx)).outcome = crate::JIT_CALL_ABORT;
+    }
     let _ = jit.execute_with_runtime(&compiled, &mut regs, &runtime);
     assert_eq!(regs[0], crate::JIT_WHOLE_ABORT);
+}
+
+#[test]
+fn jit_whole_get_prop_uses_feedback_runtime_helper() {
+    let mut b = BytecodeBuilder::new("jit_get_prop");
+    let object_name = b.add_constant(Constant::string("object"));
+    let key = b.string_constant("value");
+    let feedback = b.alloc_feedback();
+    let object = b.alloc_reg();
+    b.emit(Op::LoadName, &[object_name]);
+    b.emit(Op::StoreReg, &[u32::from(object)]);
+    b.emit(Op::GetProp, &[u32::from(object), key, u32::from(feedback)]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_baseline(&info).unwrap();
+    assert!(compiled.uses_property);
+    assert!(compiled.uses_runtime);
+
+    let mut host = MockCtx {
+        outcome: 0,
+        calls: 0,
+        resolves: 0,
+        cache_name: true,
+    };
+    let runtime = crate::JitRuntime {
+        ctx: (&mut host as *mut MockCtx).cast(),
+        resolve_name: mock_resolve,
+        call: mock_call,
+        stack_limit: 0,
+        get_prop: mock_get_prop,
+        add: mock_add,
+        set_prop: mock_set_prop,
+        load_const: mock_load_const,
+        to_boolean: mock_to_boolean,
+        strict_eq: mock_strict_eq,
+    };
+    let mut regs = vec![0i64; compiled.register_count];
+    assert_eq!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::Returned(atom_value::Value::from_i32(7).to_bits() as i64)
+    );
+    assert_eq!(host.resolves, 1);
+}
+
+#[test]
+fn jit_whole_string_add_uses_runtime_helper() {
+    let mut b = BytecodeBuilder::new("jit_string_add");
+    let name = b.add_constant(Constant::string("text"));
+    let left = b.alloc_reg();
+    b.emit(Op::LoadName, &[name]);
+    b.emit(Op::StoreReg, &[u32::from(left)]);
+    b.emit(Op::LoadName, &[name]);
+    b.emit(Op::Add, &[u32::from(left)]);
+    b.emit(Op::Return, &[]);
+    let info = b.finish(vec![]);
+
+    let jit = JitCompiler::new();
+    let compiled = jit.compile_baseline(&info).unwrap();
+    assert!(compiled.uses_runtime);
+    assert_eq!(compiled.return_kind, crate::SlotKind::Value);
+
+    let mut host = MockCtx {
+        outcome: 0,
+        calls: 0,
+        resolves: 0,
+        cache_name: true,
+    };
+    let runtime = crate::JitRuntime {
+        ctx: (&mut host as *mut MockCtx).cast(),
+        resolve_name: mock_resolve,
+        call: mock_call,
+        stack_limit: 0,
+        get_prop: mock_get_prop,
+        add: mock_add,
+        set_prop: mock_set_prop,
+        load_const: mock_load_const,
+        to_boolean: mock_to_boolean,
+        strict_eq: mock_strict_eq,
+    };
+    let mut regs = vec![0i64; compiled.register_count];
+    assert_eq!(
+        jit.execute_with_runtime(&compiled, &mut regs, &runtime),
+        JitExecOutcome::Returned(atom_value::Value::from_i32(11).to_bits() as i64)
+    );
 }
 
 #[test]
@@ -525,6 +676,12 @@ fn jit_call_runtime_pointer_survives_arithmetic() {
         resolve_name: mock_resolve,
         call: mock_call,
         stack_limit: 0,
+        get_prop: mock_get_prop,
+        add: mock_add,
+        set_prop: mock_set_prop,
+        load_const: mock_load_const,
+        to_boolean: mock_to_boolean,
+        strict_eq: mock_strict_eq,
     };
     let mut regs = vec![0i64; compiled.register_count];
     regs[compiled.acc_slot - compiled.arg_slots] = 5;
@@ -571,6 +728,12 @@ fn jit_load_name_caches_bindings_until_next_execution() {
         resolve_name: mock_resolve,
         call: mock_call,
         stack_limit: 0,
+        get_prop: mock_get_prop,
+        add: mock_add,
+        set_prop: mock_set_prop,
+        load_const: mock_load_const,
+        to_boolean: mock_to_boolean,
+        strict_eq: mock_strict_eq,
     };
     let mut regs = vec![0i64; compiled.register_count];
 
@@ -639,6 +802,12 @@ fn jit_call_invalidates_load_name_cache() {
         resolve_name: mock_resolve,
         call: mock_call,
         stack_limit: 0,
+        get_prop: mock_get_prop,
+        add: mock_add,
+        set_prop: mock_set_prop,
+        load_const: mock_load_const,
+        to_boolean: mock_to_boolean,
+        strict_eq: mock_strict_eq,
     };
     let mut regs = vec![0i64; compiled.register_count];
 

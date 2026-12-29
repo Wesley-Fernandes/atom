@@ -504,18 +504,23 @@ pub(crate) fn set_property(
     {
         return Ok(SetOutcome::Done);
     }
-    if let Some(setter) = find_setter(rt, object, key) {
+    if let Some(setter) = own_setter(rt, object, key) {
         return Ok(SetOutcome::Setter(setter));
     }
-    if let Some(getter_key) = own_named_get(rt, object, &accessor_key(b'g', key.as_utf16()))
-        && is_callable(rt, getter_key)
-    {
+    if own_getter(rt, object, key).is_some() {
         if strict {
             return Err(RuntimeError::TypeError(
                 "propriedade somente leitura".to_string(),
             ));
         }
         return Ok(SetOutcome::Done);
+    }
+    if own_named_get(rt, object, key).is_some() {
+        define_own_data(rt, object, key, value)?;
+        return Ok(SetOutcome::Done);
+    }
+    if let Some(setter) = find_setter(rt, get_proto(rt, object), key) {
+        return Ok(SetOutcome::Setter(setter));
     }
     define_own_data(rt, object, key, value)?;
     Ok(SetOutcome::Done)

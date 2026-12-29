@@ -134,6 +134,7 @@ pub struct EventLoop {
     pub(crate) active_pool_tasks: usize,
     pub(crate) io_poll: Option<Value>,
     io_poll_guard: Option<RootGuard>,
+    io_active: bool,
     /// Instante do último tick em que o poll de I/O processou dados.
     last_io_work: Option<Instant>,
     pub phase_trace: Vec<LoopPhase>,
@@ -164,6 +165,7 @@ impl EventLoop {
             active_pool_tasks: 0,
             io_poll: None,
             io_poll_guard: None,
+            io_active: false,
             last_io_work: None,
             phase_trace: Vec::new(),
         }
@@ -172,6 +174,7 @@ impl EventLoop {
     /// Registra a função JS que faz polling de I/O (accept, leitura e escrita
     /// não bloqueantes). Ela retorna `true` enquanto houver handles ativos.
     pub fn set_io_poll(&mut self, ctx: &mut VmContext, global_name: &str) -> Result<(), VmError> {
+        self.io_active = false;
         let func = ctx.get_global(global_name)?;
         if func.is_undefined() {
             self.io_poll = None;
@@ -189,9 +192,32 @@ impl EventLoop {
         let Some(func) = self.io_poll else {
             return Ok(false);
         };
+        let timeout = if self.io_active {
+            self.io_wait_timeout()
+        } else {
+            0
+        };
         let global = ctx.global();
-        let result = ctx.call(func, global, &[])?;
-        Ok(result.as_bool().unwrap_or(false))
+        let result = ctx.call(func, global, &[Value::from_i32(timeout)])?;
+        let active = result.as_bool().unwrap_or(false);
+        self.io_active = active;
+        Ok(active)
+    }
+
+    fn io_wait_timeout(&mut self) -> i32 {
+        if !self.next_ticks.is_empty()
+            || !self.pending_callbacks.is_empty()
+            || self.has_live_immediates()
+            || !self.close_callbacks.is_empty()
+        {
+            return 0;
+        }
+        let mut wait = if self.active_pool_tasks > 0 { 5 } else { 50 };
+        if let Some(Reverse(timer)) = self.timers.peek() {
+            let remaining = timer.deadline.saturating_duration_since(Instant::now());
+            wait = wait.min(remaining.as_millis().min(i32::MAX as u128) as i32);
+        }
+        wait
     }
 
     /// Consome o contador de trabalho de I/O do último `poll_io`.

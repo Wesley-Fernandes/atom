@@ -85,6 +85,64 @@ pub fn object_get(
     data.values().get(slot).copied()
 }
 
+/// Shape atual de um objeto ou dos named properties de um array.
+pub fn object_shape_id(heap: &JsHeap, object: Value) -> Option<ShapeId> {
+    let cell = object.as_cell()?;
+    match heap.get(cell)?.data() {
+        HeapCell::Object(data) => Some(data.shape()),
+        HeapCell::Array(data) => Some(data.props().shape()),
+        _ => None,
+    }
+}
+
+/// Lê um slot próprio após validar que a shape ainda é a esperada.
+pub fn object_get_slot(
+    heap: &JsHeap,
+    object: Value,
+    expected_shape: ShapeId,
+    slot: usize,
+) -> Option<Value> {
+    let cell = object.as_cell()?;
+    match heap.get(cell)?.data() {
+        HeapCell::Object(data) if data.shape() == expected_shape => {
+            data.values().get(slot).copied()
+        }
+        HeapCell::Array(data) if data.props().shape() == expected_shape => {
+            data.props().values().get(slot).copied()
+        }
+        _ => None,
+    }
+}
+
+/// Escreve um slot próprio após validar a shape, aplicando a barreira do GC.
+pub fn object_set_slot(
+    heap: &mut JsHeap,
+    object: Value,
+    expected_shape: ShapeId,
+    slot: usize,
+    value: Value,
+) -> bool {
+    let Some(cell) = object.as_cell() else {
+        return false;
+    };
+    let Some(cell) = heap.get_mut(cell) else {
+        return false;
+    };
+    let data = match cell.data_mut() {
+        HeapCell::Object(data) => data,
+        HeapCell::Array(data) => data.props_mut(),
+        _ => return false,
+    };
+    if data.shape() != expected_shape {
+        return false;
+    }
+    let Some(target) = data.values_mut().get_mut(slot) else {
+        return false;
+    };
+    write_ref(target, value);
+    true
+}
+
 /// Retorna `true` se o objeto tem a propriedade própria.
 pub fn object_has_own(
     heap: &JsHeap,

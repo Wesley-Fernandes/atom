@@ -1,5 +1,7 @@
 //! Opcodes de objetos, arrays, propriedades, protótipos e acessores.
 
+use std::rc::Rc;
+
 use atom_bytecode::{Constant, Op};
 use atom_objects::PropertyKey;
 use atom_value::Value;
@@ -19,14 +21,29 @@ fn key_from_const(
     pc: usize,
     index: u32,
 ) -> Result<PropertyKey, RuntimeError> {
+    Ok(PropertyKey::from_utf16(key_units_from_const(
+        interp, pc, index,
+    )?))
+}
+
+fn key_units_from_const(
+    interp: &Interpreter,
+    pc: usize,
+    index: u32,
+) -> Result<&[u16], RuntimeError> {
     let frame = interp.stack.top().ok_or(RuntimeError::MissingFrame)?;
     match frame.function().constants.get(index as usize) {
-        Some(Constant::String(units)) => Ok(PropertyKey::from_utf16(units)),
+        Some(Constant::String(units)) => Ok(units),
         Some(_) => Err(RuntimeError::TypeError(
             "chave de propriedade não é string".to_string(),
         )),
         None => Err(RuntimeError::InvalidConstant { pc, index }),
     }
+}
+
+fn cacheable_shape(interp: &Interpreter, object: Value) -> Option<atom_objects::ShapeId> {
+    let shape = atom_objects::object_shape_id(&interp.runtime.heap, object)?;
+    (!interp.runtime.shapes.has_accessors(shape)).then_some(shape)
 }
 
 fn to_key(interp: &mut Interpreter, value: Value) -> Result<PropertyKey, RuntimeError> {
@@ -176,16 +193,106 @@ pub(crate) fn execute(
         }
         Op::GetProp => {
             let object_value = register(interp, pc, args[0])?;
-            let key = key_from_const(interp, pc, args[1])?;
+            let function = interp
+                .stack
+                .top()
+                .ok_or(RuntimeError::MissingFrame)?
+                .function()
+                .clone();
+            let units = match function.constants.get(args[1] as usize) {
+                Some(Constant::String(units)) => units.as_slice(),
+                Some(_) => {
+                    return Err(RuntimeError::TypeError(
+                        "chave de propriedade não é string".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(RuntimeError::InvalidConstant { pc, index: args[1] });
+                }
+            };
+            let fn_id = Rc::as_ptr(&function) as usize as u64;
+            let feedback_slot = args[2] as u16;
+            if let Some(shape) = cacheable_shape(interp, object_value)
+                && let Some(slot) = interp
+                    .runtime
+                    .ic_table
+                    .get_prop_ic(fn_id, feedback_slot)
+                    .and_then(|ic| ic.lookup(shape))
+                && let Some(value) =
+                    atom_objects::object_get_slot(&interp.runtime.heap, object_value, shape, slot)
+            {
+                interp.runtime.ic_table.prop_hits += 1;
+                return set_acc(interp, value);
+            }
+            interp.runtime.ic_table.prop_misses += 1;
+            let key = PropertyKey::from_utf16(units);
             let value = get_property_value(interp, object_value, &key)?;
+            if let Some(shape) = cacheable_shape(interp, object_value)
+                && let Some(slot) = interp.runtime.shapes.find_units(shape, units)
+                && atom_objects::object_get_slot(&interp.runtime.heap, object_value, shape, slot)
+                    .is_some()
+            {
+                interp
+                    .runtime
+                    .ic_table
+                    .update_prop_ic(&function, feedback_slot, shape, slot);
+            }
             set_acc(interp, value)
         }
         Op::SetProp => {
             let object_value = register(interp, pc, args[0])?;
-            let key = key_from_const(interp, pc, args[1])?;
             let value = acc(interp)?;
+            let function = interp
+                .stack
+                .top()
+                .ok_or(RuntimeError::MissingFrame)?
+                .function()
+                .clone();
+            let units = match function.constants.get(args[1] as usize) {
+                Some(Constant::String(units)) => units.as_slice(),
+                Some(_) => {
+                    return Err(RuntimeError::TypeError(
+                        "chave de propriedade não é string".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(RuntimeError::InvalidConstant { pc, index: args[1] });
+                }
+            };
+            let fn_id = Rc::as_ptr(&function) as usize as u64;
+            let feedback_slot = args[2] as u16;
+            if let Some(shape) = cacheable_shape(interp, object_value)
+                && let Some(slot) = interp
+                    .runtime
+                    .ic_table
+                    .get_prop_ic(fn_id, feedback_slot)
+                    .and_then(|ic| ic.lookup(shape))
+                && atom_objects::object_set_slot(
+                    &mut interp.runtime.heap,
+                    object_value,
+                    shape,
+                    slot,
+                    value,
+                )
+            {
+                interp.runtime.ic_table.prop_hits += 1;
+                return set_acc(interp, value);
+            }
+            interp.runtime.ic_table.prop_misses += 1;
+            let key = PropertyKey::from_utf16(units);
             let strict = current_strict(interp);
-            set_property_value(interp, object_value, &key, value, strict)
+            set_property_value(interp, object_value, &key, value, strict)?;
+            if let Some(shape) = cacheable_shape(interp, object_value)
+                && let Some(slot) = interp.runtime.shapes.find_units(shape, units)
+                && atom_objects::object_get_slot(&interp.runtime.heap, object_value, shape, slot)
+                    .is_some()
+            {
+                interp
+                    .runtime
+                    .ic_table
+                    .update_prop_ic(&function, feedback_slot, shape, slot);
+            }
+            Ok(())
         }
         Op::DefineProp => {
             let object_value = register(interp, pc, args[0])?;

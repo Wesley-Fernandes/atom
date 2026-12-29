@@ -1,6 +1,7 @@
 //! Testes do loop do interpretador, pilha de frames e raízes de GC (BC-02).
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atom_bytecode::{BytecodeBuilder, FunctionInfo, Op};
 use atom_gc::RootSet;
@@ -8,6 +9,25 @@ use atom_objects::{JsHeap, alloc_string, string_units};
 use atom_value::Value;
 
 use crate::{FrameKind, Interpreter, RuntimeError, VmStack};
+
+static JIT_CALL_EFFECTS: AtomicUsize = AtomicUsize::new(0);
+
+fn jit_call_effect(
+    _host: &mut dyn atom_objects::BuiltinHost,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, atom_objects::HostError> {
+    JIT_CALL_EFFECTS.fetch_add(1, Ordering::Relaxed);
+    Ok(Value::UNDEFINED)
+}
+
+fn jit_call_identity(
+    _host: &mut dyn atom_objects::BuiltinHost,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, atom_objects::HostError> {
+    Ok(args.first().copied().unwrap_or(Value::UNDEFINED))
+}
 
 fn finish(builder: BytecodeBuilder) -> Rc<FunctionInfo> {
     Rc::new(builder.finish(Vec::new()))
@@ -80,6 +100,556 @@ fn executes_hand_assembled_loop_and_returns_result() {
     assert_eq!(result, Value::from_i32(55));
     assert!(interpreter.stack().is_empty());
     assert_eq!(interpreter.stack().used_slots(), 0);
+}
+
+#[test]
+fn jit_reads_feedback_cached_integer_property() {
+    let mut interpreter = Interpreter::new();
+    let object =
+        crate::object::alloc_object_value(&mut interpreter.runtime).expect("aloca objeto de teste");
+    let global = interpreter.runtime.global_object;
+    let key = atom_objects::PropertyKey::from_utf16(&"value".encode_utf16().collect::<Vec<_>>());
+    let global_key =
+        atom_objects::PropertyKey::from_utf16(&"jitObject".encode_utf16().collect::<Vec<_>>());
+    crate::object::define_own_data(&mut interpreter.runtime, object, &key, Value::from_i32(42))
+        .expect("define propriedade");
+    crate::object::define_own_data(&mut interpreter.runtime, global, &global_key, object)
+        .expect("define objeto global");
+
+    let mut builder = BytecodeBuilder::new("jit_property");
+    let name = builder.string_constant("jitObject");
+    let property = builder.string_constant("value");
+    let feedback = builder.alloc_feedback();
+    let object_reg = builder.alloc_reg();
+    builder.emit(Op::LoadName, &[name]);
+    builder.emit(Op::StoreReg, &[u32::from(object_reg)]);
+    builder.emit(
+        Op::GetProp,
+        &[u32::from(object_reg), property, u32::from(feedback)],
+    );
+    builder.emit(Op::Return, &[]);
+    let function = Rc::new(builder.finish(vec![]));
+
+    assert_eq!(
+        interpreter
+            .run(function.clone())
+            .expect("executa com deopt"),
+        Value::from_i32(42)
+    );
+    assert_eq!(
+        interpreter
+            .run(function.clone())
+            .expect("executa JIT aquecido"),
+        Value::from_i32(42)
+    );
+    let replacement = crate::object::alloc_object_value(&mut interpreter.runtime)
+        .expect("aloca objeto de nova shape");
+    let extra_key =
+        atom_objects::PropertyKey::from_utf16(&"extra".encode_utf16().collect::<Vec<_>>());
+    crate::object::define_own_data(
+        &mut interpreter.runtime,
+        replacement,
+        &extra_key,
+        Value::from_i32(1),
+    )
+    .expect("define propriedade extra");
+    crate::object::define_own_data(
+        &mut interpreter.runtime,
+        replacement,
+        &key,
+        Value::from_i32(84),
+    )
+    .expect("define valor de nova shape");
+    crate::object::define_own_data(&mut interpreter.runtime, global, &global_key, replacement)
+        .expect("substitui objeto global");
+    assert_eq!(
+        interpreter
+            .run(function.clone())
+            .expect("deopt em shape diferente"),
+        Value::from_i32(84)
+    );
+    let text = interpreter
+        .runtime
+        .intern_units(&"jit-string".encode_utf16().collect::<Vec<_>>())
+        .expect("cria string");
+    crate::object::define_own_data(&mut interpreter.runtime, replacement, &key, text)
+        .expect("altera tipo da propriedade");
+    assert_eq!(
+        interpreter.run(function).expect("retorna string pelo JIT"),
+        text
+    );
+    assert_eq!(interpreter.jit_stats().executed, 2);
+    assert_eq!(interpreter.jit_stats().fallbacks, 2);
+    assert!(interpreter.ic_table().prop_misses > 0);
+    assert_eq!(interpreter.ic_table().prop_hits, 2);
+}
+
+#[test]
+fn jit_specializes_object_arguments_and_uses_cached_property() {
+    let mut interpreter = Interpreter::new();
+    let object = crate::object::alloc_object_value(&mut interpreter.runtime).expect("aloca objeto");
+    let global = interpreter.runtime.global_object;
+    let value_key =
+        atom_objects::PropertyKey::from_utf16(&"value".encode_utf16().collect::<Vec<_>>());
+    let object_name =
+        atom_objects::PropertyKey::from_utf16(&"jitArgument".encode_utf16().collect::<Vec<_>>());
+    crate::object::define_own_data(
+        &mut interpreter.runtime,
+        object,
+        &value_key,
+        Value::from_i32(42),
+    )
+    .expect("define propriedade");
+    crate::object::define_own_data(&mut interpreter.runtime, global, &object_name, object)
+        .expect("define argumento global");
+
+    let mut child = BytecodeBuilder::new("jit_read_argument_property");
+    let property = child.string_constant("value");
+    let property_feedback = child.alloc_feedback();
+    let object_reg = child.alloc_reg();
+    child.emit(Op::LoadArg, &[0]);
+    child.emit(Op::StoreReg, &[u32::from(object_reg)]);
+    child.emit(
+        Op::GetProp,
+        &[
+            u32::from(object_reg),
+            property,
+            u32::from(property_feedback),
+        ],
+    );
+    child.emit(Op::Return, &[]);
+    let child = Rc::new(child.finish(vec![]));
+
+    let mut parent = BytecodeBuilder::new("call_jit_read_argument_property");
+    let child_index = parent.add_function(child);
+    let object_name = parent.string_constant("jitArgument");
+    let call_feedback = parent.alloc_feedback();
+    let callee_reg = parent.alloc_reg();
+    let this_reg = parent.alloc_reg();
+    let arg_reg = parent.alloc_reg();
+    parent.emit(Op::CreateClosure, &[child_index]);
+    parent.emit(Op::StoreReg, &[u32::from(callee_reg)]);
+    parent.emit(Op::LoadUndefined, &[]);
+    parent.emit(Op::StoreReg, &[u32::from(this_reg)]);
+    parent.emit(Op::LoadName, &[object_name]);
+    parent.emit(Op::StoreReg, &[u32::from(arg_reg)]);
+    parent.emit(
+        Op::Call,
+        &[
+            u32::from(callee_reg),
+            u32::from(this_reg),
+            u32::from(arg_reg),
+            1,
+            u32::from(call_feedback),
+        ],
+    );
+    parent.emit(
+        Op::Call,
+        &[
+            u32::from(callee_reg),
+            u32::from(this_reg),
+            u32::from(arg_reg),
+            1,
+            u32::from(call_feedback),
+        ],
+    );
+    parent.emit(Op::Return, &[]);
+    let parent = Rc::new(parent.finish(vec![]));
+
+    assert_eq!(
+        interpreter
+            .run(parent)
+            .expect("chama a função especializada"),
+        Value::from_i32(42)
+    );
+    assert_eq!(
+        interpreter.jit_stats().executed,
+        1,
+        "JIT stats after string constant: {:?}",
+        interpreter.jit_stats()
+    );
+    assert!(interpreter.jit_stats().fallbacks >= 1);
+}
+
+#[test]
+fn jit_generic_call_preserves_object_arguments_and_return_value() {
+    let mut interpreter = Interpreter::new();
+    let identity = atom_objects::BuiltinHost::register_native(
+        &mut interpreter,
+        "jitIdentity",
+        1,
+        false,
+        jit_call_identity,
+    )
+    .expect("registra identidade nativa");
+    let object = crate::object::alloc_object_value(&mut interpreter.runtime).expect("aloca objeto");
+    let global = interpreter.runtime.global_object;
+    crate::object::define_own_data(
+        &mut interpreter.runtime,
+        global,
+        &atom_objects::PropertyKey::from_utf16(&"jitIdentity".encode_utf16().collect::<Vec<_>>()),
+        identity,
+    )
+    .expect("define identidade global");
+    crate::object::define_own_data(
+        &mut interpreter.runtime,
+        global,
+        &atom_objects::PropertyKey::from_utf16(
+            &"jitIdentityArgument".encode_utf16().collect::<Vec<_>>(),
+        ),
+        object,
+    )
+    .expect("define argumento global");
+
+    let mut builder = BytecodeBuilder::new("jit_generic_call");
+    let function_name = builder.string_constant("jitIdentity");
+    let object_name = builder.string_constant("jitIdentityArgument");
+    let feedback = builder.alloc_feedback();
+    let function_reg = builder.alloc_reg();
+    let this_reg = builder.alloc_reg();
+    let argument_reg = builder.alloc_reg();
+    builder.emit(Op::LoadName, &[function_name]);
+    builder.emit(Op::StoreReg, &[u32::from(function_reg)]);
+    builder.emit(Op::LoadUndefined, &[]);
+    builder.emit(Op::StoreReg, &[u32::from(this_reg)]);
+    builder.emit(Op::LoadName, &[object_name]);
+    builder.emit(Op::StoreReg, &[u32::from(argument_reg)]);
+    builder.emit(
+        Op::Call,
+        &[
+            u32::from(function_reg),
+            u32::from(this_reg),
+            u32::from(argument_reg),
+            1,
+            u32::from(feedback),
+        ],
+    );
+    builder.emit(Op::Return, &[]);
+
+    assert_eq!(
+        interpreter
+            .run(finish(builder))
+            .expect("executa chamada genérica"),
+        object
+    );
+    assert_eq!(
+        interpreter.jit_stats().executed,
+        1,
+        "JIT stats after string constant: {:?}",
+        interpreter.jit_stats()
+    );
+    assert_eq!(interpreter.jit_stats().fallbacks, 0);
+}
+
+#[test]
+fn jit_generic_script_call_preserves_value_semantics() {
+    let mut interpreter = Interpreter::new();
+    let mut identity_builder = BytecodeBuilder::new("jit_script_identity");
+    identity_builder.emit(Op::LoadArg, &[0]);
+    identity_builder.emit(Op::Return, &[]);
+    let identity = Rc::new(identity_builder.finish(vec![]));
+
+    let mut closure_builder = BytecodeBuilder::new("create_jit_script_identity");
+    let identity_index = closure_builder.add_function(identity);
+    closure_builder.emit(Op::CreateClosure, &[identity_index]);
+    closure_builder.emit(Op::Return, &[]);
+    let identity = interpreter
+        .run(finish(closure_builder))
+        .expect("cria identidade JavaScript");
+    let global = interpreter.runtime.global_object;
+    crate::object::define_own_data(
+        &mut interpreter.runtime,
+        global,
+        &atom_objects::PropertyKey::from_utf16(
+            &"jitScriptIdentity".encode_utf16().collect::<Vec<_>>(),
+        ),
+        identity,
+    )
+    .expect("define identidade JavaScript");
+
+    let mut builder = BytecodeBuilder::new("jit_generic_script_call");
+    let function_name = builder.string_constant("jitScriptIdentity");
+    let feedback = builder.alloc_feedback();
+    let function_reg = builder.alloc_reg();
+    let this_reg = builder.alloc_reg();
+    let argument_reg = builder.alloc_reg();
+    builder.emit(Op::LoadName, &[function_name]);
+    builder.emit(Op::StoreReg, &[u32::from(function_reg)]);
+    builder.emit(Op::LoadUndefined, &[]);
+    builder.emit(Op::StoreReg, &[u32::from(this_reg)]);
+    builder.emit(Op::LoadTrue, &[]);
+    builder.emit(Op::StoreReg, &[u32::from(argument_reg)]);
+    builder.emit(
+        Op::Call,
+        &[
+            u32::from(function_reg),
+            u32::from(this_reg),
+            u32::from(argument_reg),
+            1,
+            u32::from(feedback),
+        ],
+    );
+    builder.emit(Op::Return, &[]);
+
+    let fallbacks_before = interpreter.jit_stats().fallbacks;
+    assert_eq!(
+        interpreter
+            .run(finish(builder))
+            .expect("executa chamada genérica"),
+        Value::TRUE
+    );
+    assert_eq!(
+        interpreter.jit_stats().executed,
+        1,
+        "caller should execute natively while the nested script frame stays interpreted"
+    );
+    assert_eq!(interpreter.jit_stats().fallbacks, fallbacks_before);
+}
+
+#[test]
+fn jit_materializes_string_constants_and_branches_on_value_truthiness() {
+    let mut interpreter = Interpreter::new();
+    let string_builder = {
+        let mut builder = BytecodeBuilder::new("jit_string_constant");
+        let value = builder.string_constant("jit-value");
+        builder.emit(Op::LoadConst, &[value]);
+        builder.emit(Op::Return, &[]);
+        builder
+    };
+    let string = interpreter
+        .run(finish(string_builder))
+        .expect("materializa constante string no JIT");
+    assert_eq!(
+        string_units(&interpreter.runtime.heap, string).expect("lê string"),
+        "jit-value".encode_utf16().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        interpreter.jit_stats().executed,
+        1,
+        "JIT stats after string constant: {:?}",
+        interpreter.jit_stats()
+    );
+
+    let object =
+        crate::object::alloc_object_value(&mut interpreter.runtime).expect("aloca truthy object");
+    let global = interpreter.runtime.global_object;
+    crate::object::define_own_data(
+        &mut interpreter.runtime,
+        global,
+        &atom_objects::PropertyKey::from_utf16(
+            &"jitTruthyObject".encode_utf16().collect::<Vec<_>>(),
+        ),
+        object,
+    )
+    .expect("define objeto truthy");
+    let mut builder = BytecodeBuilder::new("jit_generic_truthiness");
+    let name = builder.string_constant("jitTruthyObject");
+    builder.emit(Op::LoadName, &[name]);
+    let false_branch = builder.emit_jump(Op::JumpIfFalse);
+    builder.emit(Op::LoadTrue, &[]);
+    builder.emit(Op::Return, &[]);
+    let false_pc = builder.here();
+    builder.patch_jump(false_branch, false_pc);
+    builder.emit(Op::LoadFalse, &[]);
+    builder.emit(Op::Return, &[]);
+    assert_eq!(
+        interpreter.run(finish(builder)).expect("testa truthiness"),
+        Value::TRUE
+    );
+    assert_eq!(interpreter.jit_stats().executed, 2);
+}
+
+#[test]
+fn jit_uses_runtime_strict_equality_for_values() {
+    let mut interpreter = Interpreter::new();
+    let object = crate::object::alloc_object_value(&mut interpreter.runtime)
+        .expect("aloca objeto de comparação");
+    let global = interpreter.runtime.global_object;
+    for name in ["jitStrictLeft", "jitStrictRight"] {
+        crate::object::define_own_data(
+            &mut interpreter.runtime,
+            global,
+            &atom_objects::PropertyKey::from_utf16(&name.encode_utf16().collect::<Vec<_>>()),
+            object,
+        )
+        .expect("define valores da comparação");
+    }
+
+    let mut builder = BytecodeBuilder::new("jit_strict_equal_values");
+    let left_name = builder.string_constant("jitStrictLeft");
+    let right_name = builder.string_constant("jitStrictRight");
+    let left = builder.alloc_reg();
+    builder.emit(Op::LoadName, &[left_name]);
+    builder.emit(Op::StoreReg, &[u32::from(left)]);
+    builder.emit(Op::LoadName, &[right_name]);
+    builder.emit(Op::StrictEq, &[u32::from(left)]);
+    builder.emit(Op::Return, &[]);
+    assert_eq!(
+        interpreter
+            .run(finish(builder))
+            .expect("compara Values no JIT"),
+        Value::TRUE
+    );
+    assert_eq!(interpreter.jit_stats().executed, 1);
+}
+
+#[test]
+fn jit_resumes_after_non_int_call_without_repeating_side_effects() {
+    JIT_CALL_EFFECTS.store(0, Ordering::Relaxed);
+    let mut interpreter = Interpreter::new();
+    let native = atom_objects::BuiltinHost::register_native(
+        &mut interpreter,
+        "jitCallEffect",
+        0,
+        false,
+        jit_call_effect,
+    )
+    .expect("register host native");
+    let global = interpreter.runtime.global_object;
+    let native_key = atom_objects::PropertyKey::from_utf8("jitCallEffect");
+    crate::object::define_own_data(&mut interpreter.runtime, global, &native_key, native)
+        .expect("define native global");
+
+    let mut builder = BytecodeBuilder::new("jit_call_non_int_result");
+    let name = builder.string_constant("jitCallEffect");
+    let function = builder.alloc_reg();
+    let this = builder.alloc_reg();
+    let feedback = builder.alloc_feedback();
+    builder.emit(Op::LoadName, &[name]);
+    builder.emit(Op::StoreReg, &[u32::from(function)]);
+    builder.emit(Op::LoadUndefined, &[]);
+    builder.emit(Op::StoreReg, &[u32::from(this)]);
+    builder.emit(
+        Op::Call,
+        &[
+            u32::from(function),
+            u32::from(this),
+            u32::from(function),
+            0,
+            u32::from(feedback),
+        ],
+    );
+    builder.emit(Op::Return, &[]);
+    let function = finish(builder);
+
+    assert_eq!(
+        interpreter.run(function).expect("execute call and resume"),
+        Value::UNDEFINED
+    );
+    assert_eq!(JIT_CALL_EFFECTS.load(Ordering::Relaxed), 1);
+    assert_eq!(interpreter.jit_stats().executed, 1);
+    assert_eq!(interpreter.jit_stats().fallbacks, 0);
+}
+
+#[test]
+fn jit_concatenates_feedback_loaded_strings() {
+    let mut interpreter = Interpreter::new();
+    let object = crate::object::alloc_object_value(&mut interpreter.runtime)
+        .expect("aloca objeto de strings");
+    let left = interpreter
+        .runtime
+        .intern_units(&"hello ".encode_utf16().collect::<Vec<_>>())
+        .expect("cria string esquerda");
+    let right = interpreter
+        .runtime
+        .intern_units(&"jit".encode_utf16().collect::<Vec<_>>())
+        .expect("cria string direita");
+    let left_key =
+        atom_objects::PropertyKey::from_utf16(&"left".encode_utf16().collect::<Vec<_>>());
+    let right_key =
+        atom_objects::PropertyKey::from_utf16(&"right".encode_utf16().collect::<Vec<_>>());
+    crate::object::define_own_data(&mut interpreter.runtime, object, &left_key, left)
+        .expect("define string esquerda");
+    crate::object::define_own_data(&mut interpreter.runtime, object, &right_key, right)
+        .expect("define string direita");
+    let global = interpreter.runtime.global_object;
+    let global_key =
+        atom_objects::PropertyKey::from_utf16(&"jitStrings".encode_utf16().collect::<Vec<_>>());
+    crate::object::define_own_data(&mut interpreter.runtime, global, &global_key, object)
+        .expect("define objeto global");
+
+    let mut builder = BytecodeBuilder::new("jit_string_add");
+    let name = builder.string_constant("jitStrings");
+    let left_name = builder.string_constant("left");
+    let right_name = builder.string_constant("right");
+    let left_feedback = builder.alloc_feedback();
+    let right_feedback = builder.alloc_feedback();
+    let object_reg = builder.alloc_reg();
+    let left_reg = builder.alloc_reg();
+    builder.emit(Op::LoadName, &[name]);
+    builder.emit(Op::StoreReg, &[u32::from(object_reg)]);
+    builder.emit(
+        Op::GetProp,
+        &[u32::from(object_reg), left_name, u32::from(left_feedback)],
+    );
+    builder.emit(Op::StoreReg, &[u32::from(left_reg)]);
+    builder.emit(
+        Op::GetProp,
+        &[u32::from(object_reg), right_name, u32::from(right_feedback)],
+    );
+    builder.emit(Op::Add, &[u32::from(left_reg)]);
+    builder.emit(Op::Return, &[]);
+    let function = Rc::new(builder.finish(vec![]));
+
+    assert!(interpreter.run(function.clone()).is_ok());
+    let result = interpreter.run(function).expect("executa concatenação JIT");
+    let units = string_units(interpreter.heap(), result).expect("string de retorno");
+    assert_eq!(String::from_utf16(&units).expect("UTF-16"), "hello jit");
+    assert_eq!(interpreter.jit_stats().executed, 1);
+    assert_eq!(interpreter.jit_stats().fallbacks, 1);
+}
+
+#[test]
+fn jit_writes_feedback_cached_property() {
+    let mut interpreter = Interpreter::new();
+    let object = crate::object::alloc_object_value(&mut interpreter.runtime)
+        .expect("aloca objeto de escrita");
+    let key = atom_objects::PropertyKey::from_utf16(&"value".encode_utf16().collect::<Vec<_>>());
+    crate::object::define_own_data(&mut interpreter.runtime, object, &key, Value::from_i32(1))
+        .expect("define valor inicial");
+    let global = interpreter.runtime.global_object;
+    let global_key =
+        atom_objects::PropertyKey::from_utf16(&"jitWritable".encode_utf16().collect::<Vec<_>>());
+    crate::object::define_own_data(&mut interpreter.runtime, global, &global_key, object)
+        .expect("define objeto global");
+
+    let mut builder = BytecodeBuilder::new("jit_set_prop");
+    let name = builder.string_constant("jitWritable");
+    let property = builder.string_constant("value");
+    let feedback = builder.alloc_feedback();
+    let object_reg = builder.alloc_reg();
+    let nine = builder.number_constant(9.0);
+    builder.emit(Op::LoadName, &[name]);
+    builder.emit(Op::StoreReg, &[u32::from(object_reg)]);
+    builder.emit(Op::LoadConst, &[nine]);
+    builder.emit(
+        Op::SetProp,
+        &[u32::from(object_reg), property, u32::from(feedback)],
+    );
+    builder.emit(Op::Return, &[]);
+    let function = Rc::new(builder.finish(vec![]));
+
+    assert_eq!(
+        interpreter
+            .run(function.clone())
+            .expect("fallback e aquecimento do cache"),
+        Value::from_i32(9)
+    );
+    assert_eq!(
+        interpreter.run(function).expect("escrita JIT"),
+        Value::from_i32(9)
+    );
+    assert_eq!(
+        atom_objects::object_get(
+            interpreter.heap(),
+            &interpreter.runtime.shapes,
+            object,
+            &key
+        ),
+        Some(Value::from_i32(9))
+    );
+    assert_eq!(interpreter.jit_stats().executed, 1);
+    assert_eq!(interpreter.jit_stats().fallbacks, 1);
 }
 
 #[test]
@@ -428,4 +998,50 @@ fn opt01_opt02_opt03_profiler_ic_and_int32_fast_path() {
     assert_eq!(ic.lookup(s1), Some(3));
     ic.update(s2, 5);
     assert_eq!(ic.lookup(s2), Some(5));
+}
+
+#[test]
+fn opt02_property_inline_caches_hit_for_get_and_set() {
+    let function = atom_compiler::compile_expression(
+        "(function() { const object = { value: 0 }; let sum = 0; for (let i = 0; i < 40; i++) { object.value = i; sum += object.value; } return sum; })()",
+    )
+    .unwrap();
+    let mut interp = Interpreter::new();
+    let result = interp.run(function).unwrap();
+
+    assert_eq!(result.as_f64().unwrap(), 780.0);
+    assert!(interp.ic_table().prop_hits >= 70);
+    assert!(interp.ic_table().prop_misses >= 2);
+}
+
+#[test]
+fn opt02_property_inline_cache_becomes_polymorphic() {
+    let function = atom_compiler::compile_expression(
+        "(function() { function read(object) { return object.value; } const first = { value: 1 }; const second = { other: 0, value: 2 }; return read(first) + read(second) + read(first) + read(second); })()",
+    )
+    .unwrap();
+    let mut interp = Interpreter::new();
+    let result = interp.run(function).unwrap();
+
+    assert_eq!(result.as_f64().unwrap(), 6.0);
+    assert!(
+        interp
+            .ic_table()
+            .prop_ics
+            .values()
+            .any(|ic| matches!(ic, crate::PropertyIc::Polymorphic { len: 2, .. }))
+    );
+    assert!(interp.ic_table().prop_hits > 0);
+}
+
+#[test]
+fn opt02_property_inline_cache_preserves_accessors_and_prototype_setters() {
+    let function = atom_compiler::compile_expression(
+        "(function() { let reads = 0; let writes = 0; const accessor = { get value() { reads++; return 7; }, set value(next) { writes += next; } }; let total = 0; for (let i = 0; i < 3; i++) { total += accessor.value; accessor.value = 2; } const prototype = { set own(next) { writes += 100; } }; const object = { own: 1 }; Object.setPrototypeOf(object, prototype); object.own = 5; return total + reads + writes + object.own; })()",
+    )
+    .unwrap();
+    let mut interp = Interpreter::new();
+    let result = interp.run(function).unwrap();
+
+    assert_eq!(result.as_f64().unwrap(), 35.0);
 }

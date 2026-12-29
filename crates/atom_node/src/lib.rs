@@ -4,6 +4,7 @@
 
 #![allow(clippy::collapsible_if)]
 
+pub mod native_buffer;
 pub mod nd01_03;
 pub mod nd04_buffer_streams;
 pub mod nd06_09_web_path;

@@ -86,7 +86,10 @@ fn main() {
         Ok(s) if s.success() && Path::new(&res_file).is_file() => {
             println!("cargo:rustc-link-arg={}", res_file.display());
         }
-        Ok(s) => println!("cargo:warning=rc.exe falhou (codigo {:?}); executavel ficara sem icone", s.code()),
+        Ok(s) => println!(
+            "cargo:warning=rc.exe falhou (codigo {:?}); executavel ficara sem icone",
+            s.code()
+        ),
         Err(err) => println!("cargo:warning=falha ao executar rc.exe: {err}"),
     }
 }

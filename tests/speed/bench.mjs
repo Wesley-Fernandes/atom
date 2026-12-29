@@ -105,6 +105,12 @@ const BENCHMARKS = [
     resultPattern: /^Resultado:\s*(.+)$/m,
   },
   {
+    file: "property.ts",
+    title: "Inline cache de propriedades",
+    description: "Leitura e escrita repetidas em uma propriedade named de shape estável.",
+    resultPattern: /^Checksum:\s*(.+)$/m,
+  },
+  {
     file: "math.ts",
     title: "Math (trigonometria e potência)",
     description: "Funções matemáticas em ponto flutuante.",

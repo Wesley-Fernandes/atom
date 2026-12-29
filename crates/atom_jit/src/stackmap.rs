@@ -1,9 +1,25 @@
 /// Tipo lógico de um slot em um safepoint para GC e desotimização (OPT-05, OPT-08).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
 pub enum SlotKind {
-    Value,
-    Int32,
-    Double,
+    Value = 0,
+    Int32 = 1,
+    Double = 2,
+    Bool = 3,
+}
+
+impl TryFrom<u32> for SlotKind {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Value),
+            1 => Ok(Self::Int32),
+            2 => Ok(Self::Double),
+            3 => Ok(Self::Bool),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Mapa de pilha por safepoint (OPT-05).
@@ -73,6 +89,12 @@ pub enum ExitValueKind {
 pub enum JitExecOutcome {
     Returned(i64),
     Deopt {
+        resume_pc: u32,
+    },
+    DeoptAtPc {
+        resume_pc: u32,
+    },
+    DeoptAfterCall {
         resume_pc: u32,
     },
     OsrExit {

@@ -12,7 +12,7 @@ use std::rc::Rc;
 use atom_bytecode::FunctionInfo;
 use atom_jit::{
     CompiledJitFunction, ExitValueKind, JIT_EMPTY_SENTINEL, JitCallFailure, JitCallTarget,
-    JitCompiler, JitExecOutcome, JitHost, JitHostAbort, JitHostRuntime,
+    JitCompiler, JitExecOutcome, JitHost, JitHostAbort, JitHostRuntime, SlotKind,
 };
 use atom_value::{CellId, Value};
 
@@ -47,6 +47,7 @@ pub struct JitStats {
 
 struct JitEntry {
     function: Rc<FunctionInfo>,
+    arg_kinds: Vec<SlotKind>,
     compiled: Option<Rc<CompiledJitFunction>>,
 }
 
@@ -78,7 +79,12 @@ pub(crate) struct JitCache {
     /// salto de retorno de um laço que não pode ser promovido.
     osr_quiet: Option<(usize, u32)>,
     /// Último resultado de `compiled_for` (cache monomórfico por função).
-    last_compiled: Option<(usize, Rc<FunctionInfo>, Option<Rc<CompiledJitFunction>>)>,
+    last_compiled: Option<(
+        usize,
+        Rc<FunctionInfo>,
+        Vec<SlotKind>,
+        Option<Rc<CompiledJitFunction>>,
+    )>,
     last_call: Option<DirectTarget>,
     fn_ctxs: Vec<(Rc<FunctionInfo>, Option<CellId>)>,
     fn_ctx_map: HashMap<(usize, Option<CellId>), u64>,
@@ -108,7 +114,9 @@ impl JitCache {
 
     fn last_call_for(&self, callee_bits: u64) -> Option<DirectTarget> {
         match &self.last_call {
-            Some(target) if target.callee_bits == callee_bits => Some(target.clone()),
+            Some(target) if target.callee_bits == callee_bits && !target.compiled.uses_property => {
+                Some(target.clone())
+            }
             _ => None,
         }
     }
@@ -128,20 +136,29 @@ impl JitCache {
         handle
     }
 
-    fn compiled_for(&mut self, function: &Rc<FunctionInfo>) -> Option<Rc<CompiledJitFunction>> {
+    fn compiled_for(
+        &mut self,
+        function: &Rc<FunctionInfo>,
+        arg_kinds: &[SlotKind],
+    ) -> Option<Rc<CompiledJitFunction>> {
         let key = Rc::as_ptr(function) as usize;
-        if let Some((cached_key, cached_function, compiled)) = &self.last_compiled
+        if let Some((cached_key, cached_function, cached_arg_kinds, compiled)) = &self.last_compiled
             && *cached_key == key
             && Rc::ptr_eq(cached_function, function)
+            && cached_arg_kinds == arg_kinds
         {
             return compiled.clone();
         }
         let compiled = if let Some(entry) = self.entries.get(&key)
             && Rc::ptr_eq(&entry.function, function)
+            && entry.arg_kinds == arg_kinds
         {
             entry.compiled.clone()
         } else {
-            let compiled = match self.compiler.compile_baseline(function) {
+            let compiled = match self
+                .compiler
+                .compile_baseline_with_arg_kinds(function, arg_kinds)
+            {
                 Ok(code) => {
                     self.stats.compiled += 1;
                     Some(Rc::new(code))
@@ -155,12 +172,13 @@ impl JitCache {
                 key,
                 JitEntry {
                     function: function.clone(),
+                    arg_kinds: arg_kinds.to_vec(),
                     compiled: compiled.clone(),
                 },
             );
             compiled
         };
-        self.last_compiled = Some((key, function.clone(), compiled.clone()));
+        self.last_compiled = Some((key, function.clone(), arg_kinds.to_vec(), compiled.clone()));
         compiled
     }
 }
@@ -169,6 +187,14 @@ impl JitCache {
 struct InterpJitHost<'a> {
     interp: &'a mut Interpreter,
     error: Option<RuntimeError>,
+    fn_ctx: u64,
+    result_roots: Vec<atom_gc::RootGuard>,
+}
+
+impl InterpJitHost<'_> {
+    fn root_result(&mut self, value: Value) {
+        self.result_roots.push(self.interp.runtime.roots.pin(value));
+    }
 }
 
 impl JitHost for InterpJitHost<'_> {
@@ -233,13 +259,289 @@ impl JitHost for InterpJitHost<'_> {
                     *out = i64::from(number);
                     Ok(())
                 }
-                None => Err(JitCallFailure::Fallback),
+                None => {
+                    *out = value.to_bits() as i64;
+                    Err(JitCallFailure::DeoptAfter)
+                }
             },
             Err(error) => {
                 self.error = Some(error);
                 Err(JitCallFailure::Abort)
             }
         }
+    }
+
+    fn call_value(
+        &mut self,
+        callee_bits: u64,
+        this_bits: u64,
+        args: &[i64],
+        raw_mask: u64,
+        bool_mask: u64,
+        out: &mut i64,
+    ) -> Result<(), JitCallFailure> {
+        if args.len() > u64::BITS as usize {
+            return Err(JitCallFailure::Fallback);
+        }
+        let valid_mask = if args.len() == u64::BITS as usize {
+            u64::MAX
+        } else {
+            (1u64 << args.len()) - 1
+        };
+        if (raw_mask | bool_mask) & !valid_mask != 0 || raw_mask & bool_mask != 0 {
+            return Err(JitCallFailure::Fallback);
+        }
+        let callee = Value::from_bits(callee_bits).map_err(|_| JitCallFailure::Fallback)?;
+        let this = Value::from_bits(this_bits).map_err(|_| JitCallFailure::Fallback)?;
+        let mut values = Vec::with_capacity(args.len());
+        for (index, raw) in args.iter().copied().enumerate() {
+            let bit = 1u64 << index;
+            let value = if raw_mask & bit != 0 {
+                Value::from_bits(raw as u64).map_err(|_| JitCallFailure::Fallback)?
+            } else if bool_mask & bit != 0 {
+                match raw {
+                    0 => Value::FALSE,
+                    1 => Value::TRUE,
+                    _ => return Err(JitCallFailure::Fallback),
+                }
+            } else {
+                let Ok(number) = i32::try_from(raw) else {
+                    return Err(JitCallFailure::Fallback);
+                };
+                Value::from_i32(number)
+            };
+            values.push(value);
+        }
+        // Nested frames stay interpreted while this native caller is active.
+        let jit_enabled = std::mem::replace(&mut self.interp.jit.enabled, false);
+        let call_result = self.interp.invoke_callable_from_jit(callee, this, &values);
+        self.interp.jit.enabled = jit_enabled;
+        match call_result {
+            Ok(value) => {
+                self.root_result(value);
+                *out = value.to_bits() as i64;
+                Ok(())
+            }
+            Err(error) => {
+                self.error = Some(error);
+                Err(JitCallFailure::Abort)
+            }
+        }
+    }
+
+    fn get_prop(
+        &mut self,
+        object_bits: u64,
+        key_index: u32,
+        feedback_slot: u32,
+        out: &mut i64,
+    ) -> Result<(), JitCallFailure> {
+        let object = match Value::from_bits(object_bits) {
+            Ok(value) => value,
+            Err(_) => return Err(JitCallFailure::Fallback),
+        };
+        let function = if self.fn_ctx == 0 {
+            self.interp
+                .stack
+                .top()
+                .map(|frame| frame.function().clone())
+        } else {
+            self.fn_ctx
+                .checked_sub(1)
+                .and_then(|slot| self.interp.jit.fn_ctxs.get(slot as usize))
+                .map(|(function, _)| function.clone())
+        };
+        let Some(function) = function else {
+            return Err(JitCallFailure::Abort);
+        };
+        let Some(atom_bytecode::Constant::String(_)) = function.constants.get(key_index as usize)
+        else {
+            return Err(JitCallFailure::Abort);
+        };
+        if feedback_slot >= u32::from(function.feedback_count) {
+            return Err(JitCallFailure::Abort);
+        }
+        let fn_id = Rc::as_ptr(&function) as usize as u64;
+        let Some(shape) = atom_objects::object_shape_id(&self.interp.runtime.heap, object) else {
+            self.interp.runtime.ic_table.prop_misses += 1;
+            return Err(JitCallFailure::Fallback);
+        };
+        if self.interp.runtime.shapes.has_accessors(shape) {
+            self.interp.runtime.ic_table.prop_misses += 1;
+            return Err(JitCallFailure::Fallback);
+        }
+        let cached_slot = self
+            .interp
+            .runtime
+            .ic_table
+            .get_prop_ic(fn_id, feedback_slot as u16)
+            .and_then(|ic| ic.lookup(shape));
+        let Some(value) = cached_slot.and_then(|slot| {
+            atom_objects::object_get_slot(&self.interp.runtime.heap, object, shape, slot)
+        }) else {
+            self.interp.runtime.ic_table.prop_misses += 1;
+            return Err(JitCallFailure::Fallback);
+        };
+        self.interp.runtime.ic_table.prop_hits += 1;
+        self.root_result(value);
+        *out = value.to_bits() as i64;
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        left: i64,
+        left_kind: SlotKind,
+        right: i64,
+        right_kind: SlotKind,
+        out: &mut i64,
+    ) -> Result<(), JitCallFailure> {
+        let decode = |raw: i64, kind| match kind {
+            SlotKind::Value => Value::from_bits(raw as u64).ok(),
+            SlotKind::Int32 => i32::try_from(raw).ok().map(Value::from_i32),
+            SlotKind::Double => Some(Value::from_f64(f64::from_bits(raw as u64))),
+            SlotKind::Bool => Some(Value::from_bool(raw != 0)),
+        };
+        let (Some(left), Some(right)) = (decode(left, left_kind), decode(right, right_kind)) else {
+            return Err(JitCallFailure::Fallback);
+        };
+        let is_string = |value: Value| {
+            value
+                .as_cell()
+                .and_then(|cell| self.interp.runtime.heap.get(cell))
+                .is_some_and(|cell| matches!(cell.data(), atom_objects::HeapCell::String(_)))
+        };
+        if !is_string(left) || !is_string(right) {
+            return Err(JitCallFailure::Fallback);
+        }
+        let _left_root = self.interp.runtime.roots.pin(left);
+        let _right_root = self.interp.runtime.roots.pin(right);
+        match self.interp.runtime.concat_strings(left, right) {
+            Ok(value) => {
+                self.root_result(value);
+                *out = value.to_bits() as i64;
+                Ok(())
+            }
+            Err(error) => {
+                self.error = Some(error);
+                Err(JitCallFailure::Abort)
+            }
+        }
+    }
+
+    fn set_prop(
+        &mut self,
+        object_bits: u64,
+        raw_value: i64,
+        value_kind: SlotKind,
+        key_index: u32,
+        feedback_slot: u32,
+    ) -> Result<(), JitCallFailure> {
+        let object = match Value::from_bits(object_bits) {
+            Ok(value) => value,
+            Err(_) => return Err(JitCallFailure::Fallback),
+        };
+        let value = match deopt_slot_value(raw_value, value_kind) {
+            Ok(value) => value,
+            Err(error) => {
+                self.error = Some(error);
+                return Err(JitCallFailure::Abort);
+            }
+        };
+        let function = if self.fn_ctx == 0 {
+            self.interp
+                .stack
+                .top()
+                .map(|frame| frame.function().clone())
+        } else {
+            self.fn_ctx
+                .checked_sub(1)
+                .and_then(|slot| self.interp.jit.fn_ctxs.get(slot as usize))
+                .map(|(function, _)| function.clone())
+        };
+        let Some(function) = function else {
+            return Err(JitCallFailure::Abort);
+        };
+        if !matches!(
+            function.constants.get(key_index as usize),
+            Some(atom_bytecode::Constant::String(_))
+        ) || feedback_slot >= u32::from(function.feedback_count)
+        {
+            return Err(JitCallFailure::Abort);
+        }
+        let fn_id = Rc::as_ptr(&function) as usize as u64;
+        let Some(shape) = atom_objects::object_shape_id(&self.interp.runtime.heap, object) else {
+            self.interp.runtime.ic_table.prop_misses += 1;
+            return Err(JitCallFailure::Fallback);
+        };
+        if self.interp.runtime.shapes.has_accessors(shape) {
+            self.interp.runtime.ic_table.prop_misses += 1;
+            return Err(JitCallFailure::Fallback);
+        }
+        let cached_slot = self
+            .interp
+            .runtime
+            .ic_table
+            .get_prop_ic(fn_id, feedback_slot as u16)
+            .and_then(|ic| ic.lookup(shape));
+        let Some(slot) = cached_slot else {
+            self.interp.runtime.ic_table.prop_misses += 1;
+            return Err(JitCallFailure::Fallback);
+        };
+        if !atom_objects::object_set_slot(&mut self.interp.runtime.heap, object, shape, slot, value)
+        {
+            self.interp.runtime.ic_table.prop_misses += 1;
+            return Err(JitCallFailure::Fallback);
+        }
+        self.interp.runtime.ic_table.prop_hits += 1;
+        Ok(())
+    }
+
+    fn load_const(&mut self, fn_ctx: u64, index: u32) -> Result<u64, JitHostAbort> {
+        let function = if fn_ctx == 0 {
+            self.interp
+                .stack
+                .top()
+                .map(|frame| frame.function().clone())
+        } else {
+            fn_ctx
+                .checked_sub(1)
+                .and_then(|slot| self.interp.jit.fn_ctxs.get(slot as usize))
+                .map(|(function, _)| function.clone())
+        }
+        .ok_or(JitHostAbort)?;
+        let value = match function.constants.get(index as usize) {
+            Some(atom_bytecode::Constant::Number(number)) => Value::from_f64(*number),
+            Some(atom_bytecode::Constant::String(units)) => {
+                self.interp.runtime.intern_units(units).map_err(|error| {
+                    self.error = Some(error);
+                    JitHostAbort
+                })?
+            }
+            _ => return Err(JitHostAbort),
+        };
+        Ok(value.to_bits())
+    }
+
+    fn to_boolean(&mut self, val_bits: u64) -> u64 {
+        Value::from_bits(val_bits)
+            .map(|value| {
+                u64::from(crate::convert::to_boolean_value(
+                    &self.interp.runtime,
+                    value,
+                ))
+            })
+            .unwrap_or(0)
+    }
+
+    fn strict_eq(&mut self, left_bits: u64, right_bits: u64) -> Result<u64, JitHostAbort> {
+        let left = Value::from_bits(left_bits).map_err(|_| JitHostAbort)?;
+        let right = Value::from_bits(right_bits).map_err(|_| JitHostAbort)?;
+        Ok(u64::from(crate::ops::strict_equal(
+            &self.interp.runtime,
+            left,
+            right,
+        )))
     }
 
     fn lookup_call(&mut self, callee_bits: u64) -> Option<JitCallTarget> {
@@ -265,6 +567,18 @@ fn i64_to_value(raw: i64) -> Value {
     match i32::try_from(raw) {
         Ok(value) => Value::from_i32(value),
         Err(_) => Value::from_f64(raw as f64),
+    }
+}
+
+fn deopt_slot_value(raw: i64, kind: SlotKind) -> Result<Value, RuntimeError> {
+    match kind {
+        SlotKind::Value => Value::from_bits(raw as u64)
+            .map_err(|error| RuntimeError::TypeError(format!("valor de deopt inválido: {error}"))),
+        SlotKind::Int32 => i32::try_from(raw)
+            .map(Value::from_i32)
+            .map_err(|_| RuntimeError::TypeError("int32 inválido no deopt".to_string())),
+        SlotKind::Double => Ok(Value::from_f64(f64::from_bits(raw as u64))),
+        SlotKind::Bool => Ok(Value::from_bool(raw != 0)),
     }
 }
 
@@ -348,7 +662,11 @@ impl Interpreter {
         {
             return None;
         }
-        let compiled = self.jit.compiled_for(&info)?;
+        let arg_kinds = vec![SlotKind::Int32; JitCompiler::required_arg_slots(&info)];
+        let compiled = self.jit.compiled_for(&info, &arg_kinds)?;
+        if compiled.uses_runtime || compiled.return_kind != SlotKind::Int32 {
+            return None;
+        }
         let env = self.read_closure_env(function);
         let fn_ctx = self.jit.intern_fn_ctx(&info, env);
         let target = DirectTarget {
@@ -412,6 +730,8 @@ impl Interpreter {
                 let mut host = InterpJitHost {
                     interp: self,
                     error: None,
+                    fn_ctx: target.fn_ctx,
+                    result_roots: Vec::new(),
                 };
                 let outcome = JitHostRuntime::with(&mut host as &mut dyn JitHost, |table| {
                     compiler.execute_with_runtime_ctx(&compiled, regs, table, target.fn_ctx)
@@ -439,7 +759,6 @@ impl Interpreter {
         self.jit.stats.fallbacks += 1;
         Ok(None)
     }
-
     /// Estatísticas acumuladas do JIT.
     pub fn jit_stats(&self) -> JitStats {
         self.jit.stats
@@ -457,7 +776,7 @@ impl Interpreter {
         if frame.pc() != 0 || frame.kind() != FrameKind::Interpreter {
             return Ok(None);
         }
-        let function = frame.function();
+        let function = frame.function().clone();
         if function.is_constructor
             || function.is_derived_constructor
             || function.is_generator
@@ -467,10 +786,24 @@ impl Interpreter {
             return Ok(None);
         }
         let reg_count = usize::from(function.reg_count);
-        let Some(compiled) = self.jit.compiled_for(function) else {
+        let arg_count = JitCompiler::required_arg_slots(&function);
+        let mut arg_values = Vec::with_capacity(arg_count);
+        let mut arg_kinds = Vec::with_capacity(arg_count);
+        for index in 0..arg_count {
+            let value = self.load_argument(index as u32)?;
+            let kind = if value.is_int32() {
+                SlotKind::Int32
+            } else if value.as_bool().is_some() {
+                SlotKind::Bool
+            } else {
+                SlotKind::Value
+            };
+            arg_values.push(value);
+            arg_kinds.push(kind);
+        }
+        let Some(compiled) = self.jit.compiled_for(&function, &arg_kinds) else {
             return Ok(None);
         };
-        let arg_count = compiled.arg_slots;
         let register_count = compiled.register_count;
         // Registradores em buffer da pilha nativa para funções pequenas.
         let mut small = [0i64; 32];
@@ -481,13 +814,24 @@ impl Interpreter {
             large = vec![0i64; register_count];
             large.as_mut_slice()
         };
-        for index in 0..arg_count {
-            let value = self.load_argument(index as u32)?;
-            if !value.is_int32() {
-                self.jit.stats.fallbacks += 1;
-                return Ok(None);
-            }
-            regs[1 + reg_count + index] = i64::from(value.as_int32().unwrap_or(0));
+        for (index, (value, kind)) in arg_values
+            .into_iter()
+            .zip(compiled.arg_kinds.iter().copied())
+            .enumerate()
+        {
+            regs[1 + reg_count + index] = match kind {
+                SlotKind::Int32 => i64::from(value.as_int32().ok_or_else(|| {
+                    RuntimeError::TypeError("argumento JIT int32 inválido".to_string())
+                })?),
+                SlotKind::Bool => i64::from(value.as_bool().ok_or_else(|| {
+                    RuntimeError::TypeError("argumento JIT booleano inválido".to_string())
+                })?),
+                SlotKind::Value => value.to_bits() as i64,
+                SlotKind::Double => {
+                    self.jit.stats.fallbacks += 1;
+                    return Ok(None);
+                }
+            };
         }
         let outcome = if compiled.uses_runtime {
             // O host empresta o interpretador inteiro; o compilador sai por
@@ -499,6 +843,8 @@ impl Interpreter {
                 let mut host = InterpJitHost {
                     interp: self,
                     error: None,
+                    fn_ctx: 0,
+                    result_roots: Vec::new(),
                 };
                 let outcome = JitHostRuntime::with(&mut host as &mut dyn JitHost, |table| {
                     compiler.execute_with_runtime_ctx(&compiled, &mut *regs, table, 0)
@@ -518,8 +864,79 @@ impl Interpreter {
         match outcome {
             JitExecOutcome::Returned(ret) if regs[0] == 0 => {
                 self.jit.stats.executed += 1;
-                let value = Value::from_f64(ret as f64);
+                let value = match compiled.return_kind {
+                    SlotKind::Value => Value::from_bits(ret as u64).map_err(|error| {
+                        RuntimeError::TypeError(format!("retorno JIT inválido: {error}"))
+                    })?,
+                    SlotKind::Int32 => Value::from_f64(ret as f64),
+                    SlotKind::Double => Value::from_f64(f64::from_bits(ret as u64)),
+                    SlotKind::Bool => Value::from_bool(ret != 0),
+                };
                 Ok(Some(self.finish_frame(value)?))
+            }
+            JitExecOutcome::DeoptAtPc { resume_pc } => {
+                let metadata = compiled
+                    .deopt_points
+                    .iter()
+                    .find(|point| point.resume_pc == resume_pc)
+                    .cloned()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("metadados de deopt ausentes para JIT".to_string())
+                    })?;
+                let frame = self.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+                for &(slot, kind) in &metadata.stack_map.live_slots {
+                    let raw = if slot == u16::MAX {
+                        regs[compiled.acc_slot]
+                    } else {
+                        regs[1 + usize::from(slot)]
+                    };
+                    let value = deopt_slot_value(raw, kind)?;
+                    if slot == u16::MAX {
+                        frame.set_accumulator(value);
+                    } else if !frame.set_register(slot, value) {
+                        return Err(RuntimeError::TypeError(
+                            "registrador inválido no deopt".to_string(),
+                        ));
+                    }
+                }
+                frame.set_pc(resume_pc as usize);
+                frame.fault_pc = resume_pc as usize;
+                self.jit.stats.fallbacks += 1;
+                Ok(Some(None))
+            }
+            JitExecOutcome::DeoptAfterCall { resume_pc } => {
+                let metadata = compiled
+                    .deopt_points
+                    .iter()
+                    .find(|point| point.resume_pc == resume_pc)
+                    .cloned()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError(
+                            "metadados de retorno/deopt ausentes para JIT".to_string(),
+                        )
+                    })?;
+                let accumulator =
+                    Value::from_bits(regs[compiled.acc_slot] as u64).map_err(|error| {
+                        RuntimeError::TypeError(format!("retorno JIT inválido: {error}"))
+                    })?;
+                let frame = self.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+                for &(slot, kind) in &metadata.stack_map.live_slots {
+                    if slot == u16::MAX {
+                        continue;
+                    }
+                    let raw = regs[1 + usize::from(slot)];
+                    let value = deopt_slot_value(raw, kind)?;
+                    if !frame.set_register(slot, value) {
+                        return Err(RuntimeError::TypeError(
+                            "registrador inválido no deopt".to_string(),
+                        ));
+                    }
+                }
+                frame.set_accumulator(accumulator);
+                frame.set_pc(resume_pc as usize);
+                frame.fault_pc = resume_pc as usize;
+                self.jit.stats.fallbacks += 1;
+                Ok(Some(None))
             }
             _ => {
                 self.jit.stats.fallbacks += 1;
@@ -715,6 +1132,14 @@ impl Interpreter {
                 if let Some(frame) = self.stack.top_mut() {
                     frame.set_pc(resume_pc as usize);
                 }
+                self.jit.stats.fallbacks += 1;
+                disable = true;
+            }
+            JitExecOutcome::DeoptAtPc { .. } => {
+                self.jit.stats.fallbacks += 1;
+                disable = true;
+            }
+            JitExecOutcome::DeoptAfterCall { .. } => {
                 self.jit.stats.fallbacks += 1;
                 disable = true;
             }

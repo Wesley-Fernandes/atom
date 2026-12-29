@@ -3,7 +3,9 @@ use std::cell::UnsafeCell;
 use atom_bytecode::{Constant, FunctionInfo, Op, decode_instruction};
 
 use crate::codegen::CompileMode;
-use crate::stackmap::{DeoptMetadata, ExitValueKind, JitExecOutcome, OsrEntry, OsrMeta, StackMap};
+use crate::stackmap::{
+    DeoptMetadata, ExitValueKind, JitExecOutcome, OsrEntry, OsrMeta, SlotKind, StackMap,
+};
 use crate::wx_memory::ExecutableCode;
 use crate::{
     JIT_EXIT_DEOPT_BIT, JIT_EXIT_KIND_BOOL, JIT_EXIT_KIND_INT, JIT_EXIT_KIND_MASK,
@@ -31,10 +33,16 @@ pub struct CompiledJitFunction {
     pub code: ExecutableCode,
     pub register_count: usize,
     pub arg_slots: usize,
+    /// Representação dos argumentos esperados por esta especialização.
+    pub arg_kinds: Vec<SlotKind>,
     pub acc_slot: usize,
+    /// Tipo de representação do valor retornado pelo código nativo.
+    pub return_kind: SlotKind,
     pub is_osr: bool,
     /// Usa helpers de runtime (`LoadName`/`Call`); exige `JitRuntime` não nulo.
     pub uses_runtime: bool,
+    /// Usa acessos a campos protegidos por feedback de propriedades.
+    pub uses_property: bool,
     /// Cache persistente: dois slots por `LoadName`, cinco por `Call`.
     pub(crate) data: UnsafeCell<Box<[i64]>>,
     pub osr_meta: Option<OsrMeta>,
@@ -154,7 +162,40 @@ impl JitCompiler {
     pub fn compile_baseline(&self, func: &FunctionInfo) -> Result<CompiledJitFunction, String> {
         let speculation = self.analyze_speculation(func);
         let opt_summary = self.run_inline_and_escape_pass(func);
-        crate::codegen::compile(func, CompileMode::Whole, speculation, opt_summary)
+        crate::codegen::compile(func, CompileMode::Whole, speculation, opt_summary, &[])
+    }
+
+    /// Compila a função especializada pela representação observada dos argumentos.
+    pub fn compile_baseline_with_arg_kinds(
+        &self,
+        func: &FunctionInfo,
+        arg_kinds: &[SlotKind],
+    ) -> Result<CompiledJitFunction, String> {
+        let speculation = self.analyze_speculation(func);
+        let opt_summary = self.run_inline_and_escape_pass(func);
+        crate::codegen::compile(
+            func,
+            CompileMode::Whole,
+            speculation,
+            opt_summary,
+            arg_kinds,
+        )
+    }
+
+    /// Quantos argumentos a função lê diretamente com `LoadArg`.
+    pub fn required_arg_slots(func: &FunctionInfo) -> usize {
+        let mut pc = 0usize;
+        let mut count = 0usize;
+        while pc < func.code.len() {
+            let Some((op, operands, len)) = decode_instruction(&func.code, pc) else {
+                break;
+            };
+            if op == Op::LoadArg {
+                count = count.max(operands[0] as usize + 1);
+            }
+            pc += len;
+        }
+        count
     }
 
     /// Compila uma região OSR a partir do cabeçalho de um laço (`header_pc`).
@@ -170,6 +211,7 @@ impl JitCompiler {
             CompileMode::Osr { header_pc },
             speculation,
             opt_summary,
+            &[],
         )
     }
 
@@ -236,6 +278,16 @@ impl JitCompiler {
                 .call_win64_regs(regs, runtime, compiled.data_ptr(), fn_ctx)
         };
         if !compiled.is_osr {
+            if regs[0] == crate::JIT_WHOLE_DEOPT_AFTER_CALL {
+                return JitExecOutcome::DeoptAfterCall {
+                    resume_pc: ret as u32,
+                };
+            }
+            if regs[0] == crate::JIT_WHOLE_DEOPT_AT_PC {
+                return JitExecOutcome::DeoptAtPc {
+                    resume_pc: ret as u32,
+                };
+            }
             return JitExecOutcome::Returned(ret);
         }
         let status = regs[0] as u64;

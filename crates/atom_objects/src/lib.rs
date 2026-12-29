@@ -39,8 +39,8 @@ pub use host::{
 pub use interner::StringInterner;
 pub use key::PropertyKey;
 pub use object::{
-    ObjectData, alloc_object, object_delete, object_get, object_has_own, object_own_keys,
-    object_set,
+    ObjectData, alloc_object, object_delete, object_get, object_get_slot, object_has_own,
+    object_own_keys, object_set, object_set_slot, object_shape_id,
 };
 pub use shape::{ShapeId, ShapeTable};
 pub use string::{

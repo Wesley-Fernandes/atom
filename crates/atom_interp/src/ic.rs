@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
+use atom_bytecode::FunctionInfo;
 use atom_objects::ShapeId;
 use atom_value::CellId;
 
@@ -110,6 +112,7 @@ pub struct IcTable {
     pub call_ics: HashMap<(u64, u16), CallIc>,
     pub prop_hits: u64,
     pub prop_misses: u64,
+    function_refs: HashMap<u64, Weak<FunctionInfo>>,
 }
 
 impl IcTable {
@@ -122,11 +125,36 @@ impl IcTable {
         self.prop_ics.get(&(fn_id, slot))
     }
 
-    pub fn update_prop_ic(&mut self, fn_id: u64, slot: u16, shape: ShapeId, offset: usize) {
+    pub fn update_prop_ic(
+        &mut self,
+        function: &Rc<FunctionInfo>,
+        slot: u16,
+        shape: ShapeId,
+        offset: usize,
+    ) {
+        self.prune_dead_functions();
+        let fn_id = Rc::as_ptr(function) as usize as u64;
+        self.function_refs
+            .entry(fn_id)
+            .or_insert_with(|| Rc::downgrade(function));
         self.prop_ics
             .entry((fn_id, slot))
             .or_default()
             .update(shape, offset);
+    }
+
+    fn prune_dead_functions(&mut self) {
+        let dead: std::collections::HashSet<u64> = self
+            .function_refs
+            .iter()
+            .filter_map(|(&id, function)| (function.strong_count() == 0).then_some(id))
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        self.prop_ics.retain(|(id, _), _| !dead.contains(id));
+        self.call_ics.retain(|(id, _), _| !dead.contains(id));
+        self.function_refs.retain(|id, _| !dead.contains(id));
     }
 
     pub fn record_call(&mut self, fn_id: u64, slot: u16, callee: CellId) {

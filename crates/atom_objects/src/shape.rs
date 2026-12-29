@@ -111,8 +111,7 @@ impl ShapeTable {
         loop {
             let shape_ref = self.shapes.get(current.0 as usize)?;
             if shape_ref.base {
-                let mut out =
-                    Vec::with_capacity(shape_ref.base_keys.len() + chain.len());
+                let mut out = Vec::with_capacity(shape_ref.base_keys.len() + chain.len());
                 out.extend(shape_ref.base_keys.iter().cloned());
                 out.extend(chain.iter().rev().map(|key| (*key).clone()));
                 return Some(out);
@@ -248,9 +247,7 @@ impl ShapeTable {
             delete_transitions: HashMap::new(),
             index: RefCell::new(None),
         });
-        self.shapes[index]
-            .add_transitions
-            .insert(key.clone(), next);
+        self.shapes[index].add_transitions.insert(key.clone(), next);
         Some((next, (new_len as usize) - 1, true))
     }
 

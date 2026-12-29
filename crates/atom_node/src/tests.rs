@@ -3,7 +3,7 @@ use atom_vm::VmContext;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::install_node_compat;
 
@@ -486,6 +486,56 @@ fn http_server_emits_upgrade_and_preserves_websocket_bytes() {
     let frame_hex = ctx.get_global("__wsFrameHex").unwrap();
     assert_eq!(ctx.format_value(frame_hex).unwrap(), "818201020304696b");
     assert_eq!(client.join().unwrap(), [0x81, 0x02, 0x4f, 0x4b]);
+}
+
+#[test]
+fn mio_poll_wakes_for_tcp_activity_and_closes_handles() {
+    let mut ctx = VmContext::new().unwrap();
+    install_node_compat(&mut ctx).unwrap();
+    ctx.eval_script(
+        r#"
+        const net = require("node:net");
+        const server = net.createServer((socket) => {
+            socket.on("data", (data) => {
+                globalThis.__mioRequest = data.toString("utf8");
+                socket.end("OK");
+                server.close();
+            });
+        });
+        server.listen(0, "127.0.0.1");
+        globalThis.__mioPort = server.address().port;
+        "#,
+    )
+    .unwrap();
+    let port = ctx.get_global("__mioPort").unwrap().as_f64().unwrap() as u16;
+
+    let (connected_tx, connected_rx) = std::sync::mpsc::channel();
+    let client = thread::spawn(move || -> std::io::Result<[u8; 2]> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.write_all(b"PING")?;
+        connected_tx.send(()).unwrap();
+        let mut response = [0; 2];
+        stream.read_exact(&mut response)?;
+        Ok(response)
+    });
+
+    connected_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let start = Instant::now();
+    ctx.eval_script("globalThis.__mioActive = __atom_poll_io(1000);")
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(client.join().unwrap().unwrap(), *b"OK");
+    let request = ctx.get_global("__mioRequest").unwrap();
+    assert_eq!(ctx.format_value(request).unwrap(), "PING");
+    assert_eq!(
+        ctx.get_global("__mioActive").unwrap().as_bool(),
+        Some(false)
+    );
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "readiness poll waited for its full timeout: {elapsed:?}"
+    );
 }
 
 #[test]

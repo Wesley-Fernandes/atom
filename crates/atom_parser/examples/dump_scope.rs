@@ -1,4 +1,4 @@
-﻿use atom_parser::{parse, analyze_scopes, SourceKind};
+use atom_parser::{SourceKind, analyze_scopes, parse};
 
 fn main() {
     for src in [

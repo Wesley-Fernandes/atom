@@ -193,7 +193,7 @@ O critério de "milhares" ficou parcialmente atendido (~1,5 mil req/s no TCP
 puro); o custo restante por request (~0,75 ms no TCP puro, 5 ms no Express)
 já é do interpretador. Testes de `atom_node`: 14/14 passaram.
 
-### Fase 2 — Inline cache monomórfico de propriedades
+### ~~Fase 2 — Inline cache de propriedades~~ — concluída em 28/12/2026
 
 - Um vetor de feedback por função, um slot por instrução de acesso a
   propriedade (`GetProp`/`SetProp`).
@@ -203,6 +203,31 @@ já é do interpretador. Testes de `atom_node`: 14/14 passaram.
   a busca genérica).
 - Critério de aceite: medir req/s no Express e microbenchmark de acesso a
   propriedade antes e depois.
+
+O interpretador agora consulta os slots de feedback já emitidos pelo
+compilador e usa cache monomórfico/polimórfico de até quatro shapes em
+`GetProp`/`SetProp`. Hits em objetos comuns e named properties de arrays leem
+ou escrevem o slot diretamente, sem criar `PropertyKey`; shapes com
+acessores, propriedades herdadas, builtins e misses continuam pelo caminho
+genérico. Escritas diretas usam a barreira do GC. A atribuição em uma
+propriedade de dados própria também passou a prevalecer sobre setter herdado,
+como exige a semântica de propriedades do JavaScript.
+
+Resultados (`property.ts`, 1 milhão de pares leitura/escrita; release, JIT
+habilitado por configuração):
+
+| Build | Amostras | Mediana |
+|---|---|---:|
+| `origin/main` sem IC | 2.165, 2.199, 2.176, 2.181, 2.307 ms | 2.181 ms |
+| IC de propriedades | 878, 755, 749, 770, 741 ms | 755 ms |
+
+O microbenchmark reduziu o tempo em ~65% (2,9×). Express `GET /ping` no
+harness Node com keep-alive mediu 151 req/s (1 conexão) e 154 req/s (10) no
+ATOM; Node mediu 6.602 e 16.673 req/s. Essa medição não é diretamente
+comparável aos números históricos da proposta; o throughput do ATOM segue
+próximo ao teste anterior, indicando que o caminho Express ainda é dominado
+por operações não compiladas pelo JIT. Testes: `atom_interp` 36 + 7 testes
+de expressão, `atom_objects` 14; release build concluído.
 
 ### ~~Fase 3 — Enxugar o laço do interpretador~~ — concluída em 28/12/2026
 
@@ -263,32 +288,154 @@ ganho maior ficou em chamadas de função (−39%); o laço em si ainda custa
 Testes: `atom_objects` 14, `atom_bytecode` 5, `atom_interp` 40, `atom_vm` 11,
 `atom_runtime` 7, `atom_node` 14 — todos passaram.
 
-### Fase 4 — Estender o JIT com feedback
+### ~~Fase 4 — Estender o JIT com feedback~~ — concluída em 28/12/2026
 
-- Usar o feedback dos ICs para compilar acessos a campo e depois strings e
-  chamadas.
-- Critério de aceite: comparar com Node nas mesmas cargas; desotimizar
-  (deopt) quando o tipo mudar.
+- `GetProp`/`SetProp` no código nativo consultam o feedback de shape já
+  aquecido; miss, mudança de shape/tipo e accessors saem para o interpretador.
+- `Add` concatena strings primitivas por helper de runtime, com os operandos
+  enraizados durante a alocação.
+- `Call` aceita argumentos `int32`; chamadas diretas elegíveis usam cache
+  monomórfico e chamadas que retornam outro tipo retomam no bytecode seguinte.
+  Esse deopt pós-chamada preserva o `Value` retornado e não repete efeitos
+  colaterais.
+- Testes focalizados validam execução nativa, leitura/escrita de propriedades,
+  alteração de shape/tipo, concatenação e chamada com efeito executada uma só
+  vez. Suítes `atom_jit` (17), `atom_interp` (40 + 7 expressões) e
+  `atom_objects` (14) passaram.
 
-### Fase 5 — I/O no modelo da libuv (futura)
+Resultado da matriz (release, harness keep-alive comum, aquecimento, 3
+amostras de 3 s; latência p50/p95 em ms, mediana das amostras):
 
-Faremos quando o custo do interpretador já tiver caído.
+| Servidor | Runtime | 1 conexão: req/s; p50/p95 | 10 conexões: req/s; p50/p95 |
+|---|---|---:|---:|
+| TCP puro | Node | 22.414; 0,044/0,079 | 72.586; 0,130/0,205 |
+| TCP puro | ATOM | 4.055; 0,234/0,332 | 6.056; 1,562/2,446 |
+| HTTP puro | Node | 9.023; 0,100/0,161 | 16.802; 0,539/0,822 |
+| HTTP puro | ATOM | 288; 3,584/4,427 | 299; 33,035/34,337 |
+| Express | Node | 7.461; 0,120/0,189 | 17.038; 0,522/0,851 |
+| Express | ATOM | 156; 6,082/8,906 | 160; 36,144/62,602 |
 
-- Trocar polling + `sleep` por espera bloqueante em eventos do sistema
-  (IOCP no Windows, epoll no Linux, kqueue no macOS), no modelo da libuv.
-- Tirar o hex do caminho (já antecipado na Fase 1) e passar buffers sem cópia
-  à JS.
-- Arquivos e DNS no thread pool; callbacks entregues ao motor.
-- Avaliar usar a libuv pronta (via FFI/crate) em vez de reimplementar.
-- Critério de aceite: latência mínima em idle e req/s de TCP/HTTP puro
-  comparados com o Node; CPU em ociosidade perto de zero.
+O TCP puro do ATOM chegou a aproximadamente **4,1 mil respostas/s** com um
+cliente e **6,1 mil respostas/s** com dez. Na rodada correspondente, isso é
+18% e 8% do throughput do Node. HTTP e Express ainda ficam limitados pelo
+custo de CPU do runtime; esta medição é a baseline a repetir após a Fase 5.
+Comparada ao benchmark anterior do mesmo harness, executado com a Fase 4
+parcial, a versão final mediu 4.055/6.056 req/s TCP, 288/299 HTTP e 156/160
+Express (antes: 3.346/4.893, 240/245 e 139/134, respectivamente). Variação
+de uma rodada não deve ser interpretada como ganho isolado de cada operação.
 
-### Alternativa para competir em prazo curto
+### Fase 5 — Espera por readiness TCP — concluída
 
-Embutir um motor JS pronto (V8 via `rusty_v8`, QuickJS ou JavaScriptCore) no
-lugar do interpretador, mantendo a API Node. Copiar o desenho do V8 inteiro
-não é viável (milhões de linhas e anos de engenharia); usar os conceitos no
-nosso runtime, sim.
+- `mio::Poll` aguarda readiness de listeners e streams TCP; os callbacks JS
+  continuam fazendo accept, leitura e escrita não bloqueantes.
+- O event loop limita a espera a 50 ms, reduz pelo prazo do próximo timer e
+  não bloqueia antes de a primeira rodada identificar handles de I/O ativos.
+- Testes cobrem despertar com conexão/dados já disponíveis, fechamento dos
+  handles, e limite do timeout pelo próximo timer.
+- Suítes passaram: `atom_node` (15), `atom_runtime` (8), `atom_interp` (40 +
+  7 expressões), `atom_jit` (17) e `atom_objects` (14).
+- Build de release: `cargo build --release -p atom_cli` passou.
+- Idle: servidor TCP ATOM permaneceu sem tráfego por 1,518 s com 0 ms de CPU
+  reportada pelo processo (resolução do contador), fechou pelo timer e saiu
+  com código 0.
+
+Resultado da matriz (release, mesmo harness keep-alive, aquecimento e 3
+amostras de 3 s; latência p50/p95 em ms, mediana das amostras):
+
+| Servidor | Runtime | 1 conexão: req/s; p50/p95 | 10 conexões: req/s; p50/p95 |
+|---|---|---:|---:|
+| TCP puro | Node | 24.368; 0,039/0,077 | 72.039; 0,130/0,228 |
+| TCP puro | ATOM | 3.936; 0,217/0,320 | 5.851; 1,571/2,796 |
+| HTTP puro | Node | 8.445; 0,099/0,172 | 16.595; 0,533/0,922 |
+| HTTP puro | ATOM | 289; 3,271/4,667 | 293; 32,789/38,586 |
+| Express | Node | 6.947; 0,122/0,207 | 15.580; 0,544/0,923 |
+| Express | ATOM | 151; 6,180/7,934 | 151; 38,952/66,880 |
+
+Contra a medição de Fase 4, o throughput ATOM variou −3%/−3% no TCP,
+praticamente estável/−2% no HTTP e −3%/−6% no Express (1/10 conexões).
+Isso não demonstra ganho de throughput; as diferenças são pequenas e não
+isolam causalidade. O ganho validado nesta fase é a ociosidade: readiness
+acorda o poller sem varredura contínua, e timers continuam limitando o tempo
+de espera.
+
+Escopo desta entrega: TCP readiness. Ainda não foram migrados UDP, DNS ou
+operações de arquivos para o modelo assíncrono; connect TCP continua síncrono
+e, após acordar, o callback JS ainda percorre os handles ativos em vez de
+despachar diretamente pelos tokens de readiness.
+
+### Profiling após a Fase 5 (29/12/2026, `target\release\atom.exe`)
+
+Medição isolada por etapa (`GET /`, keep-alive, ~60 bytes):
+
+| Etapa | Tempo médio / req | Observação |
+|---|---:|---|
+| Loop completo `http.createServer` | **3.354 µs** (3,35 ms) | ~298 req/s |
+| Ida e volta de `Buffer` (`new Buffer` + `Buffer.concat` + `toString('utf8')`) | **2.532 µs** (2,53 ms) | **75%** do HTTP puro; `Buffer` hoje é objeto JS byte a byte |
+| `new IncomingMessage` + `new ServerResponse` + `res.end('ok')` | **218 µs** (0,22 ms) | Criação de objetos + headers + `__atom_http_date()` |
+| Parse HTTP (`JSON.parse(__atom_http_try_parse(...))`) | **24 µs** (0,024 ms) | Chamado 2× por request (segunda vez com buffer vazio) |
+| `express` (`app(req, res)` com `res.send('Hello World')`) | **1.609 µs** (1,61 ms) | Limitado pelo interpretador (JIT atual só cobre `int32`) |
+
+### ~~Fase 6 — `Buffer` nativo em Rust + caminho rápido no HTTP~~ — concluída em 29/12/2026
+
+- `Buffer` migrado para `NativeBufferData` (`BuiltinPayload` com `Vec<u8>`) em `crates/atom_node/src/native_buffer.rs`, com acesso indexado direto (`supports_indexed`, `indexed_get`, `indexed_write`, `write_bytes_at`) e operações nativas (`alloc`, `from`, `concat`, `toString`, `slice`/`subarray`) em Rust.
+- `NetSocket` agora lê e escreve `Buffer` nativo direto (`__atom_tcp_try_read_buf` e `__atom_tcp_write_bytes` sem array JS intermediário).
+- `http.createServer` agora evita `Buffer.concat` quando o buffer acumulado está vazio, pula o parser quando o buffer está vazio, parseia direto para objeto JS em Rust (`__atom_http_try_parse_buf`, sem `JSON.parse` nem `toString('utf8')`) e faz cache de 1 segundo em `__atom_http_date()`.
+
+Resultados (release `target\release\atom.exe`, `GET /` keep-alive):
+
+| Métrica | Antes | Depois (Fase 6) | Ganho |
+|---|---:|---:|---:|
+| `buffer_roundtrip` (`new Buffer` + `concat` + `toString`) | 2.531,7 µs | **55,9 µs** | **45,3×** |
+| HTTP puro (`http.createServer`) | 3.354,1 µs (**298 req/s**) | **516,9 µs (1.935 req/s)** | **6,5×** |
+| Express (`app.route('/').get(...)`) | ~6.180 µs (~151 req/s) | **1.899,5 µs (526 req/s)** | **3,5×** |
+
+Testes: `atom_cli` (7), `atom_node` (15), `atom_runtime` (8) — todos passaram. Dos 1.899,5 µs restantes no Express, ~1.609 µs (~85%) estão no interpretador dentro de `app(req, res)` (alvo da Fase 7).
+
+### Fase 7 — JIT para `Value` genérico (objetos, strings e chamadas JS) *(maior ganho de teto)*
+
+- Estender `crates/atom_jit` para operar com `Value` NaN-boxed completo em `GetProp`, `SetProp` e `Call` (sem restringir o resultado/argumentos a `int32`), além de alocação rápida de objetos/arrays e operações de string.
+- Sem essa fase, o Express fica limitado nos ~1,61 ms de CPU do interpretador (~620 req/s de teto mesmo com I/O e `Buffer` em 0 ms).
+- Critério de aceite: reduzir o tempo de `app(req, res)` de ~1,61 ms para fração de milissegundo, levando Express e HTTP para a faixa de milhares / 10k+ req/s.
+
+#### Andamento (implementação parcial)
+
+- A entrada do JIT especializa argumentos `int32`, booleanos e `Value`; há
+  suporte a constantes string, truthiness genérica, igualdade estrita, e
+  `GetProp`/`SetProp` com feedback aquecido para valores de heap.
+- Chamadas genéricas a helpers nativos/host aceitam argumentos `Value` e
+  retornos genéricos, incluindo objetos, mantendo os resultados enraizados
+  durante a execução nativa. Chamadas cujo alvo é JavaScript usam o helper do
+  runtime e executam os frames aninhados no interpretador enquanto o caller
+  nativo está ativo; compilação JIT dos frames aninhados ainda está pendente.
+- A análise de tipos também foi endurecida para conferir os dois operandos
+  antes de emitir aritmética/bitwise `int32`; operandos crus incompatíveis
+  usam fallback, evitando interpretar bits de célula como inteiros.
+- Validação: `cargo test -p atom_jit -p atom_interp -p atom_node -p atom_runtime -p atom_objects` passou (17 JIT, 45 interp + 7 expressões, 15 Node, 8 runtime, 14 objetos); `cargo build --release -p atom_cli` e o teste de fumaça `tests/compat/express.mjs` passaram.
+
+Matriz de throughput do harness keep-alive (`throughput-bench.mjs`, release,
+3 amostras de 3 s; p50/p95 em ms, mediana):
+
+| Servidor | Runtime | 1 conexão: req/s; p50/p95 | 10 conexões: req/s; p50/p95 |
+|---|---|---:|---:|
+| TCP puro | Node | 23.105; 0,040/0,081 | 74.514; 0,126/0,187 |
+| TCP puro | ATOM | 4.799; 0,180/0,256 | 7.634; 1,137/2,379 |
+| HTTP puro | Node | 8.217; 0,102/0,176 | 16.498; 0,524/0,874 |
+| HTTP puro | ATOM | 1.582; 0,574/1,324 | 1.698; 4,847/7,568 |
+| Express | Node | 6.662; 0,130/0,217 | 16.220; 0,530/0,900 |
+| Express | ATOM | 307; 2,932/4,907 | 311; 29,183/33,056 |
+
+O benchmark confirma que Express inicia e responde com o JIT habilitado, mas
+os resultados ainda não atingem o critério da fase. O endpoint `/ping` deste
+harness não é diretamente comparável ao perfil isolado `app(req, res)` acima;
+é necessário otimizar e medir o caminho JS de forma comparável antes de
+considerar a Fase 7 concluída.
+
+### Fase 8 — Despacho direto por token no `mio::Poll` e enxugamento do fallback
+
+- Em `NetServer`/`__atom_poll_io`, retornar apenas os `sock_id` prontos no `mio::Poll` em vez de varrer todo `globalThis.__atom_active_sockets` a cada iteração.
+- Reduzir overhead de instruções no loop de fallback do interpretador para código frio/não-JIT.
+
+> Nota de direção (29/12/2026): **não** será embutido outro motor JS (como V8 / `rusty_v8`, QuickJS ou JSC). Todas as melhorias de desempenho serão feitas no próprio motor e runtime do ATOM.
 
 ## Estado atual do código (fora do escopo das fases)
 
@@ -296,10 +443,8 @@ nosso runtime, sim.
   `main` ou `module` do `package.json`; segue limitado pelo runtime.
 - Shapes em cadeia: memória do `api.exe` caiu de ~1.022 MB para ~23,5 MB;
   `require("express")` de ~940 MB para ~21 MB.
-- Mudança no event loop: após processar I/O, cede a CPU em vez de dormir
-  (`IO_SPIN_WINDOW` de 2 ms) para não pagar a resolução de ~11–15 ms do
-  `sleep(1 ms)` no Windows. Sem ganho mensurável enquanto o custo por
-  request é dominado pela CPU do interpretador; testes de `atom_runtime` e
-  `atom_vm` passaram.
+- A Fase 5 valida ociosidade próxima de zero em servidor TCP sem tráfego;
+  os benchmarks de throughput seguem limitados principalmente pelo custo de
+  CPU do runtime, sem ganho mensurável nesta rodada.
 - Medições feitas em 28/12/2026; servidores e arquivos temporários de teste
   foram removidos.

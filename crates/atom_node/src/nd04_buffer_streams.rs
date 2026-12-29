@@ -2,6 +2,7 @@ use atom_vm::{VmContext, VmError};
 
 /// Instala ND-04 (`Buffer`) e ND-05 (`stream` + Web Streams).
 pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
+    crate::native_buffer::install_native_buffer_helpers(ctx)?;
     ctx.register_global_fn("__atom_utf8_byte_length", 1, |host, _this, args| {
         let v = args.first().copied().unwrap_or(atom_vm::Value::UNDEFINED);
         let units = if let Some(u) = host.string_units(v) {
@@ -213,87 +214,32 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
 
         class Buffer {
             constructor(value, byteOffset, length) {
-                let bytes;
                 if (value instanceof ArrayBuffer) {
                     const offset = typeof byteOffset === "number" ? byteOffset : 0;
                     const count = typeof length === "number" ? length : value.byteLength - offset;
-                    bytes = Array.from(new Uint8Array(value, offset, count));
-                } else if (typeof value === "number") {
-                    const n = Math.max(0, value | 0);
-                    bytes = new Array(n);
-                    for (let i = 0; i < n; i++) { bytes[i] = 0; this[i] = 0; }
-                    this._bytes = bytes;
-                    this.length = n;
-                    return;
-                } else if (value instanceof Uint8Array || Array.isArray(value)) {
-                    const n = value.length;
-                    bytes = new Array(n);
-                    for (let i = 0; i < n; i++) {
-                        const b = value[i] & 0xff;
-                        bytes[i] = b;
-                        this[i] = b;
-                    }
-                    this._bytes = bytes;
-                    this.length = n;
-                    return;
-                } else if (value instanceof Buffer) {
-                    const n = value.length;
-                    bytes = new Array(n);
-                    for (let i = 0; i < n; i++) {
-                        const b = value[i];
-                        bytes[i] = b;
-                        this[i] = b;
-                    }
-                    this._bytes = bytes;
-                    this.length = n;
-                    return;
-                } else {
-                    bytes = [];
+                    return __atom_buf_from(new Uint8Array(value, offset, count));
                 }
-                this._bytes = bytes;
-                this.length = bytes.length;
-                for (let i = 0; i < bytes.length; i++) this[i] = bytes[i];
+                if (typeof value === "number") return __atom_buf_alloc(value, 0);
+                if (value instanceof Uint8Array || Array.isArray(value) || value instanceof Buffer) {
+                    return __atom_buf_from(value);
+                }
+                return __atom_buf_alloc(0, 0);
             }
             get buffer() { return new Uint8Array(Array.from(this)).buffer; }
             get byteOffset() { return 0; }
             static isBuffer(obj) { return obj instanceof Buffer; }
-            static alloc(size, fill) {
-                const n = Math.max(0, size | 0);
-                const f = typeof fill === "number" ? (fill & 0xff) : 0;
-                const bytes = new Array(n);
-                for (let i = 0; i < n; i++) bytes[i] = f;
-                return new Buffer(bytes);
-            }
-            static allocUnsafe(size) { return Buffer.alloc(size, 0); }
-            static allocUnsafeSlow(size) { return Buffer.alloc(size, 0); }
+            static alloc(size, fill) { return __atom_buf_alloc(size, fill); }
+            static allocUnsafe(size) { return __atom_buf_alloc(size, 0); }
+            static allocUnsafeSlow(size) { return __atom_buf_alloc(size, 0); }
             static from(value, encoding, length) {
                 if (value instanceof ArrayBuffer) return new Buffer(value, encoding || 0, length);
-                if (value instanceof Uint8Array || value instanceof Buffer) return new Buffer(value);
-                if (Array.isArray(value)) return new Buffer(value);
-                if (typeof value === "string") {
-                    const enc = (encoding || "utf8").toLowerCase();
-                    if (enc === "hex") return new Buffer(__hexDecode(value));
-                    if (enc === "base64") return new Buffer(__b64Decode(value));
-                    if (enc === "latin1" || enc === "binary") {
-                        const a = new Array(value.length);
-                        for (let i = 0; i < value.length; i++) a[i] = value.charCodeAt(i) & 0xff;
-                        return new Buffer(a);
-                    }
-                    return new Buffer(__atom_utf8_encode_bytes(value));
+                if (typeof value === "string") return __atom_buf_from(value, encoding);
+                if (value instanceof Uint8Array || value instanceof Buffer || Array.isArray(value)) {
+                    return __atom_buf_from(value);
                 }
-                return new Buffer(0);
+                return __atom_buf_alloc(0, 0);
             }
-            static concat(list, totalLength) {
-                const out = [];
-                for (const b of list) {
-                    if (!b || typeof b.length !== "number") continue;
-                    for (let i = 0; i < b.length; i++) out.push(b[i]);
-                }
-                const length = typeof totalLength === "number" ? Math.max(0, totalLength | 0) : out.length;
-                const result = new Buffer(length);
-                for (let i = 0; i < Math.min(out.length, length); i++) result[i] = out[i];
-                return result;
-            }
+            static concat(list, totalLength) { return __atom_buf_concat(list, totalLength); }
             static byteLength(str, encoding) {
                 if (typeof str === "string") {
                     const enc = (encoding || "utf8").toLowerCase();
@@ -311,23 +257,9 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                 if (str && typeof str.length === "number") return str.length;
                 return __atom_utf8_byte_length(String(str));
             }
-            toString(encoding, start, end) {
-                const from = start === undefined ? 0 : start;
-                const to = end === undefined ? this.length : end;
-                const slice = Array.from(this).slice(from, to);
-                let enc = encoding === undefined || encoding === null ? "utf8" : (typeof encoding === "string" ? encoding : String(encoding));
-                if (enc !== "utf8" && enc !== "UTF-8" && enc !== "utf-8") enc = enc.toLowerCase();
-                if (enc === "hex") return __hexEncode(slice);
-                if (enc === "base64") return __b64Encode(slice);
-                if (enc === "latin1" || enc === "binary") {
-                    const chunk = new Array(slice.length);
-                    for (let i = 0; i < slice.length; i++) chunk[i] = slice[i] & 0xff;
-                    return String.fromCharCode.apply(null, chunk);
-                }
-                return __atom_utf8_decode_bytes(slice);
-            }
-            slice(start, end) { return new Buffer(Array.from(this).slice(start, end)); }
-            subarray(start, end) { return this.slice(start, end); }
+            toString(encoding, start, end) { return __atom_buf_tostring(this, encoding, start, end); }
+            slice(start, end) { return __atom_buf_slice(this, start, end); }
+            subarray(start, end) { return __atom_buf_slice(this, start, end); }
             set(source, offset) {
                 const start = offset || 0;
                 for (let i = 0; i < source.length && start + i < this.length; i++) {
@@ -360,6 +292,7 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
             }
             writeUInt32BE(val, offset) { const o = offset || 0; this[o] = (val >>> 24) & 0xff; this[o + 1] = (val >>> 16) & 0xff; this[o + 2] = (val >>> 8) & 0xff; this[o + 3] = val & 0xff; return o + 4; }
         }
+        globalThis.__atom_buffer_proto = Buffer.prototype;
         Object.defineProperty(Buffer, Symbol.species, { value: Buffer });
         globalThis.Buffer = Buffer;
         globalThis.__nodeModules.buffer = { Buffer };

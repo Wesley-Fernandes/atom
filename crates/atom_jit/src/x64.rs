@@ -135,6 +135,9 @@ impl Emitter {
     pub(crate) fn mov_r8_rax(&mut self) {
         self.raw(&[0x49, 0x89, 0xC0]);
     }
+    pub(crate) fn mov_r11_rax(&mut self) {
+        self.raw(&[0x49, 0x89, 0xC3]);
+    }
 
     /// `mov rax, r8`.
     pub(crate) fn mov_rax_r8(&mut self) {

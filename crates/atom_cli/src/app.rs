@@ -79,7 +79,10 @@ fn find_entry(dir: &Path, project_root: &Path, explicit: Option<&str>) -> Result
         p.is_file()
     };
     if let Some(entry) = explicit {
-        let rel = entry.replace('\\', "/").trim_start_matches("./").to_string();
+        let rel = entry
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
         if !exists(&rel) {
             return Err(format!(
                 "Arquivo de entrada '{entry}' nao existe em {}",
@@ -110,10 +113,7 @@ fn find_entry(dir: &Path, project_root: &Path, explicit: Option<&str>) -> Result
             let Some(main) = json_string_field(&raw, key) else {
                 continue;
             };
-            let mapped = main
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .to_string();
+            let mapped = main.replace('\\', "/").trim_start_matches("./").to_string();
             let mapped = if let Some(stem) = mapped
                 .strip_suffix(".ts")
                 .or_else(|| mapped.strip_suffix(".tsx"))
@@ -170,8 +170,8 @@ fn collect_files(
             let _ = root;
             collect_files(root, &path, &rel, files)?;
         } else if file_type.is_file() {
-            let data = fs::read(&path)
-                .map_err(|e| format!("Falha ao ler '{}': {e}", path.display()))?;
+            let data =
+                fs::read(&path).map_err(|e| format!("Falha ao ler '{}': {e}", path.display()))?;
             files.push((rel, data));
         }
     }
@@ -231,7 +231,10 @@ pub fn cmd_app(
         }
     }
     if files.is_empty() {
-        return Err(format!("Nenhum arquivo encontrado em {}", input_dir.display()));
+        return Err(format!(
+            "Nenhum arquivo encontrado em {}",
+            input_dir.display()
+        ));
     }
 
     // Hash do conteudo para diferenciar versoes no cache de extracao
@@ -274,8 +277,12 @@ pub fn cmd_app(
             return Err("O executavel de saida nao pode ser o proprio atom.exe".to_string());
         }
     }
-    fs::copy(&exe_src, &out_path)
-        .map_err(|e| format!("Falha ao copiar atom.exe para '{}': {e}", out_path.display()))?;
+    fs::copy(&exe_src, &out_path).map_err(|e| {
+        format!(
+            "Falha ao copiar atom.exe para '{}': {e}",
+            out_path.display()
+        )
+    })?;
     let exe_size = fs::metadata(&out_path)
         .map_err(|e| format!("Falha ao consultar '{}': {e}", out_path.display()))?
         .len();
@@ -302,7 +309,11 @@ pub fn cmd_app(
         size_mb,
         files.len(),
         entry_rel,
-        if terminal { "terminal" } else { "terminal (padrao)" }
+        if terminal {
+            "terminal"
+        } else {
+            "terminal (padrao)"
+        }
     );
     Ok(())
 }
@@ -336,9 +347,7 @@ fn safe_relative_path(rel: &str) -> Result<PathBuf, String> {
         }
         out.push(part);
     }
-    if out.as_os_str().is_empty()
-        || out.components().any(|c| !matches!(c, Component::Normal(_)))
-    {
+    if out.as_os_str().is_empty() || out.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(format!("Caminho invalido no pacote: {rel}"));
     }
     Ok(out)
@@ -386,9 +395,8 @@ fn run_embedded_app<R: Read>(r: &mut R, payload_len: u64) -> Result<i32, String>
             let out_rel = safe_relative_path(&rel)?;
             let out_path = dir.join(&out_rel);
             if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("Falha ao criar '{}': {e}", parent.display())
-                })?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Falha ao criar '{}': {e}", parent.display()))?;
             }
             let mut out_file = File::create(&out_path)
                 .map_err(|e| format!("Falha ao extrair '{}': {e}", out_path.display()))?;
@@ -397,8 +405,7 @@ fn run_embedded_app<R: Read>(r: &mut R, payload_len: u64) -> Result<i32, String>
             total_read += data_len;
             let _ = total_read;
         }
-        fs::write(&marker, b"ok")
-            .map_err(|e| format!("Falha ao gravar marcador: {e}"))?;
+        fs::write(&marker, b"ok").map_err(|e| format!("Falha ao gravar marcador: {e}"))?;
     }
 
     let entry_str = entry_path.to_string_lossy().to_string();
