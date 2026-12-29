@@ -35,6 +35,9 @@ const OSR_THRESHOLD: u32 = 64;
 /// Profundidade máxima de chamadas diretas JIT→JIT (usa a pilha nativa).
 const MAX_DIRECT_DEPTH: usize = 256;
 
+/// Argumentos que cabem em buffers da pilha nativa sem alocar `Vec`.
+const INLINE_JIT_ARGS: usize = 8;
+
 /// Contadores da integração JIT para diagnóstico e testes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JitStats {
@@ -47,7 +50,7 @@ pub struct JitStats {
 
 struct JitEntry {
     function: Rc<FunctionInfo>,
-    arg_kinds: Vec<SlotKind>,
+    arg_kinds: Rc<[SlotKind]>,
     compiled: Option<Rc<CompiledJitFunction>>,
 }
 
@@ -82,7 +85,7 @@ pub(crate) struct JitCache {
     last_compiled: Option<(
         usize,
         Rc<FunctionInfo>,
-        Vec<SlotKind>,
+        Rc<[SlotKind]>,
         Option<Rc<CompiledJitFunction>>,
     )>,
     last_call: Option<DirectTarget>,
@@ -145,15 +148,15 @@ impl JitCache {
         if let Some((cached_key, cached_function, cached_arg_kinds, compiled)) = &self.last_compiled
             && *cached_key == key
             && Rc::ptr_eq(cached_function, function)
-            && cached_arg_kinds == arg_kinds
+            && cached_arg_kinds.as_ref() == arg_kinds
         {
             return compiled.clone();
         }
-        let compiled = if let Some(entry) = self.entries.get(&key)
+        let (arg_kinds_rc, compiled) = if let Some(entry) = self.entries.get(&key)
             && Rc::ptr_eq(&entry.function, function)
-            && entry.arg_kinds == arg_kinds
+            && entry.arg_kinds.as_ref() == arg_kinds
         {
-            entry.compiled.clone()
+            (entry.arg_kinds.clone(), entry.compiled.clone())
         } else {
             let compiled = match self
                 .compiler
@@ -168,17 +171,18 @@ impl JitCache {
                     None
                 }
             };
+            let arg_kinds_rc: Rc<[SlotKind]> = Rc::from(arg_kinds);
             self.entries.insert(
                 key,
                 JitEntry {
                     function: function.clone(),
-                    arg_kinds: arg_kinds.to_vec(),
+                    arg_kinds: arg_kinds_rc.clone(),
                     compiled: compiled.clone(),
                 },
             );
-            compiled
+            (arg_kinds_rc, compiled)
         };
-        self.last_compiled = Some((key, function.clone(), arg_kinds.to_vec(), compiled.clone()));
+        self.last_compiled = Some((key, function.clone(), arg_kinds_rc, compiled.clone()));
         compiled
     }
 }
@@ -188,12 +192,23 @@ struct InterpJitHost<'a> {
     interp: &'a mut Interpreter,
     error: Option<RuntimeError>,
     fn_ctx: u64,
-    result_roots: Vec<atom_gc::RootGuard>,
+    /// HandleScope criado sob demanda para a chamada JIT atual: enraíza os
+    /// resultados de heap e é liberado por inteiro ao fim da chamada.
+    result_scope: Option<atom_gc::HandleScope>,
 }
 
 impl InterpJitHost<'_> {
+    #[inline]
     fn root_result(&mut self, value: Value) {
-        self.result_roots.push(self.interp.runtime.roots.pin(value));
+        if value.as_cell().is_none() {
+            return;
+        }
+        if self.result_scope.is_none() {
+            self.result_scope = Some(self.interp.runtime.roots.handle_scope());
+        }
+        if let Some(scope) = &self.result_scope {
+            let _ = scope.handle(value);
+        }
     }
 }
 
@@ -249,11 +264,21 @@ impl JitHost for InterpJitHost<'_> {
                 return Err(JitCallFailure::Abort);
             }
         }
-        let values: Vec<Value> = args
-            .iter()
-            .map(|raw| Value::from_i32(*raw as i32))
-            .collect();
-        match self.interp.invoke_callable_from_jit(callee, this, &values) {
+        let mut inline = [Value::UNDEFINED; 8];
+        let heap;
+        let values: &[Value] = if args.len() <= inline.len() {
+            for (slot, raw) in inline.iter_mut().zip(args.iter()) {
+                *slot = Value::from_i32(*raw as i32);
+            }
+            &inline[..args.len()]
+        } else {
+            heap = args
+                .iter()
+                .map(|raw| Value::from_i32(*raw as i32))
+                .collect::<Vec<_>>();
+            &heap
+        };
+        match self.interp.invoke_callable_from_jit(callee, this, values) {
             Ok(value) => match value.as_int32() {
                 Some(number) => {
                     *out = i64::from(number);
@@ -293,28 +318,53 @@ impl JitHost for InterpJitHost<'_> {
         }
         let callee = Value::from_bits(callee_bits).map_err(|_| JitCallFailure::Fallback)?;
         let this = Value::from_bits(this_bits).map_err(|_| JitCallFailure::Fallback)?;
-        let mut values = Vec::with_capacity(args.len());
-        for (index, raw) in args.iter().copied().enumerate() {
-            let bit = 1u64 << index;
-            let value = if raw_mask & bit != 0 {
-                Value::from_bits(raw as u64).map_err(|_| JitCallFailure::Fallback)?
-            } else if bool_mask & bit != 0 {
-                match raw {
-                    0 => Value::FALSE,
-                    1 => Value::TRUE,
-                    _ => return Err(JitCallFailure::Fallback),
-                }
-            } else {
-                let Ok(number) = i32::try_from(raw) else {
-                    return Err(JitCallFailure::Fallback);
+        let mut inline = [Value::UNDEFINED; 8];
+        let heap;
+        let values: &[Value] = if args.len() <= inline.len() {
+            for (index, raw) in args.iter().copied().enumerate() {
+                let bit = 1u64 << index;
+                inline[index] = if raw_mask & bit != 0 {
+                    Value::from_bits(raw as u64).map_err(|_| JitCallFailure::Fallback)?
+                } else if bool_mask & bit != 0 {
+                    match raw {
+                        0 => Value::FALSE,
+                        1 => Value::TRUE,
+                        _ => return Err(JitCallFailure::Fallback),
+                    }
+                } else {
+                    let Ok(number) = i32::try_from(raw) else {
+                        return Err(JitCallFailure::Fallback);
+                    };
+                    Value::from_i32(number)
                 };
-                Value::from_i32(number)
-            };
-            values.push(value);
-        }
+            }
+            &inline[..args.len()]
+        } else {
+            let mut list = Vec::with_capacity(args.len());
+            for (index, raw) in args.iter().copied().enumerate() {
+                let bit = 1u64 << index;
+                let value = if raw_mask & bit != 0 {
+                    Value::from_bits(raw as u64).map_err(|_| JitCallFailure::Fallback)?
+                } else if bool_mask & bit != 0 {
+                    match raw {
+                        0 => Value::FALSE,
+                        1 => Value::TRUE,
+                        _ => return Err(JitCallFailure::Fallback),
+                    }
+                } else {
+                    let Ok(number) = i32::try_from(raw) else {
+                        return Err(JitCallFailure::Fallback);
+                    };
+                    Value::from_i32(number)
+                };
+                list.push(value);
+            }
+            heap = list;
+            &heap
+        };
         // Nested frames stay interpreted while this native caller is active.
         let jit_enabled = std::mem::replace(&mut self.interp.jit.enabled, false);
-        let call_result = self.interp.invoke_callable_from_jit(callee, this, &values);
+        let call_result = self.interp.invoke_callable_from_jit(callee, this, values);
         self.interp.jit.enabled = jit_enabled;
         match call_result {
             Ok(value) => {
@@ -340,42 +390,46 @@ impl JitHost for InterpJitHost<'_> {
             Ok(value) => value,
             Err(_) => return Err(JitCallFailure::Fallback),
         };
-        let function = if self.fn_ctx == 0 {
-            self.interp
-                .stack
-                .top()
-                .map(|frame| frame.function().clone())
+        let validate = |function: &FunctionInfo| {
+            matches!(
+                function.constants.get(key_index as usize),
+                Some(atom_bytecode::Constant::String(_))
+            ) && feedback_slot < u32::from(function.feedback_count)
+        };
+        let fn_id = if self.fn_ctx == 0 {
+            let Some(frame) = self.interp.stack.top() else {
+                return Err(JitCallFailure::Abort);
+            };
+            let function = frame.function();
+            if !validate(function) {
+                return Err(JitCallFailure::Abort);
+            }
+            Rc::as_ptr(function) as usize as u64
         } else {
-            self.fn_ctx
+            let Some(function) = self
+                .fn_ctx
                 .checked_sub(1)
                 .and_then(|slot| self.interp.jit.fn_ctxs.get(slot as usize))
-                .map(|(function, _)| function.clone())
+                .map(|(function, _)| function)
+            else {
+                return Err(JitCallFailure::Abort);
+            };
+            if !validate(function) {
+                return Err(JitCallFailure::Abort);
+            }
+            Rc::as_ptr(function) as usize as u64
         };
-        let Some(function) = function else {
-            return Err(JitCallFailure::Abort);
-        };
-        let Some(atom_bytecode::Constant::String(_)) = function.constants.get(key_index as usize)
-        else {
-            return Err(JitCallFailure::Abort);
-        };
-        if feedback_slot >= u32::from(function.feedback_count) {
-            return Err(JitCallFailure::Abort);
-        }
-        let fn_id = Rc::as_ptr(&function) as usize as u64;
         let Some(shape) = atom_objects::object_shape_id(&self.interp.runtime.heap, object) else {
             self.interp.runtime.ic_table.prop_misses += 1;
             return Err(JitCallFailure::Fallback);
         };
-        if self.interp.runtime.shapes.has_accessors(shape) {
-            self.interp.runtime.ic_table.prop_misses += 1;
-            return Err(JitCallFailure::Fallback);
-        }
+        // O IC só contém shapes sem acessores (validado na inserção pelo
+        // interpretador); o hit não precisa reconsultar a ShapeTable.
         let cached_slot = self
             .interp
             .runtime
             .ic_table
-            .get_prop_ic(fn_id, feedback_slot as u16)
-            .and_then(|ic| ic.lookup(shape));
+            .lookup_prop(fn_id, feedback_slot as u16, shape);
         let Some(value) = cached_slot.and_then(|slot| {
             atom_objects::object_get_slot(&self.interp.runtime.heap, object, shape, slot)
         }) else {
@@ -448,42 +502,44 @@ impl JitHost for InterpJitHost<'_> {
                 return Err(JitCallFailure::Abort);
             }
         };
-        let function = if self.fn_ctx == 0 {
-            self.interp
-                .stack
-                .top()
-                .map(|frame| frame.function().clone())
+        let validate = |function: &FunctionInfo| {
+            matches!(
+                function.constants.get(key_index as usize),
+                Some(atom_bytecode::Constant::String(_))
+            ) && feedback_slot < u32::from(function.feedback_count)
+        };
+        let fn_id = if self.fn_ctx == 0 {
+            let Some(frame) = self.interp.stack.top() else {
+                return Err(JitCallFailure::Abort);
+            };
+            let function = frame.function();
+            if !validate(function) {
+                return Err(JitCallFailure::Abort);
+            }
+            Rc::as_ptr(function) as usize as u64
         } else {
-            self.fn_ctx
+            let Some(function) = self
+                .fn_ctx
                 .checked_sub(1)
                 .and_then(|slot| self.interp.jit.fn_ctxs.get(slot as usize))
-                .map(|(function, _)| function.clone())
+                .map(|(function, _)| function)
+            else {
+                return Err(JitCallFailure::Abort);
+            };
+            if !validate(function) {
+                return Err(JitCallFailure::Abort);
+            }
+            Rc::as_ptr(function) as usize as u64
         };
-        let Some(function) = function else {
-            return Err(JitCallFailure::Abort);
-        };
-        if !matches!(
-            function.constants.get(key_index as usize),
-            Some(atom_bytecode::Constant::String(_))
-        ) || feedback_slot >= u32::from(function.feedback_count)
-        {
-            return Err(JitCallFailure::Abort);
-        }
-        let fn_id = Rc::as_ptr(&function) as usize as u64;
         let Some(shape) = atom_objects::object_shape_id(&self.interp.runtime.heap, object) else {
             self.interp.runtime.ic_table.prop_misses += 1;
             return Err(JitCallFailure::Fallback);
         };
-        if self.interp.runtime.shapes.has_accessors(shape) {
-            self.interp.runtime.ic_table.prop_misses += 1;
-            return Err(JitCallFailure::Fallback);
-        }
         let cached_slot = self
             .interp
             .runtime
             .ic_table
-            .get_prop_ic(fn_id, feedback_slot as u16)
-            .and_then(|ic| ic.lookup(shape));
+            .lookup_prop(fn_id, feedback_slot as u16, shape);
         let Some(slot) = cached_slot else {
             self.interp.runtime.ic_table.prop_misses += 1;
             return Err(JitCallFailure::Fallback);
@@ -731,7 +787,7 @@ impl Interpreter {
                     interp: self,
                     error: None,
                     fn_ctx: target.fn_ctx,
-                    result_roots: Vec::new(),
+                    result_scope: None,
                 };
                 let outcome = JitHostRuntime::with(&mut host as &mut dyn JitHost, |table| {
                     compiler.execute_with_runtime_ctx(&compiled, regs, table, target.fn_ctx)
@@ -787,21 +843,44 @@ impl Interpreter {
         }
         let reg_count = usize::from(function.reg_count);
         let arg_count = JitCompiler::required_arg_slots(&function);
-        let mut arg_values = Vec::with_capacity(arg_count);
-        let mut arg_kinds = Vec::with_capacity(arg_count);
-        for index in 0..arg_count {
-            let value = self.load_argument(index as u32)?;
-            let kind = if value.is_int32() {
-                SlotKind::Int32
-            } else if value.as_bool().is_some() {
-                SlotKind::Bool
-            } else {
-                SlotKind::Value
-            };
-            arg_values.push(value);
-            arg_kinds.push(kind);
+        let mut inline_values = [Value::UNDEFINED; INLINE_JIT_ARGS];
+        let mut inline_kinds = [SlotKind::Int32; INLINE_JIT_ARGS];
+        let mut heap_values: Vec<Value> = Vec::new();
+        let mut heap_kinds: Vec<SlotKind> = Vec::new();
+        if arg_count <= INLINE_JIT_ARGS {
+            for index in 0..arg_count {
+                let value = self.load_argument(index as u32)?;
+                inline_values[index] = value;
+                inline_kinds[index] = if value.is_int32() {
+                    SlotKind::Int32
+                } else if value.as_bool().is_some() {
+                    SlotKind::Bool
+                } else {
+                    SlotKind::Value
+                };
+            }
+        } else {
+            heap_values.reserve(arg_count);
+            heap_kinds.reserve(arg_count);
+            for index in 0..arg_count {
+                let value = self.load_argument(index as u32)?;
+                let kind = if value.is_int32() {
+                    SlotKind::Int32
+                } else if value.as_bool().is_some() {
+                    SlotKind::Bool
+                } else {
+                    SlotKind::Value
+                };
+                heap_values.push(value);
+                heap_kinds.push(kind);
+            }
         }
-        let Some(compiled) = self.jit.compiled_for(&function, &arg_kinds) else {
+        let (arg_values, arg_kinds): (&[Value], &[SlotKind]) = if arg_count <= inline_values.len() {
+            (&inline_values[..arg_count], &inline_kinds[..arg_count])
+        } else {
+            (&heap_values, &heap_kinds)
+        };
+        let Some(compiled) = self.jit.compiled_for(&function, arg_kinds) else {
             return Ok(None);
         };
         let register_count = compiled.register_count;
@@ -815,7 +894,8 @@ impl Interpreter {
             large.as_mut_slice()
         };
         for (index, (value, kind)) in arg_values
-            .into_iter()
+            .iter()
+            .copied()
             .zip(compiled.arg_kinds.iter().copied())
             .enumerate()
         {
@@ -844,7 +924,7 @@ impl Interpreter {
                     interp: self,
                     error: None,
                     fn_ctx: 0,
-                    result_roots: Vec::new(),
+                    result_scope: None,
                 };
                 let outcome = JitHostRuntime::with(&mut host as &mut dyn JitHost, |table| {
                     compiler.execute_with_runtime_ctx(&compiled, &mut *regs, table, 0)

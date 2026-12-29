@@ -189,7 +189,13 @@ event loop e na fronteira JS↔Rust do módulo `net`/`http`.
 - **Aceite**: reexecutar `throughput-bench.mjs` e confirmar ganho em TCP/HTTP
   (1 e 10 conexões) sem crescimento de memória em execuções longas.
 
-### Fase 9 — `FeedbackVector` por função e remoção de alocações no JIT/GC
+### Fase 9 — `FeedbackVector` por função e remoção de alocações no JIT/GC ✅ CONCLUÍDA
+
+> **Status:** concluída em 29/12/2026. Testes de `atom_interp`, `atom_node` e
+> `atom_runtime` passando; microbenchmarks (baseline → atual): `GetProp`/`SetProp`
+> no interpretador 703 → 658 ms (-6,4%), no JIT 676 → 634 ms (-6,2%), chamadas
+> de função 2.743 → 2.321 ms (-15,4%); Express 360 → 372 req/s (1 conexão) e
+> 378 → 395 req/s (10 conexões).
 
 - Substituir `IcTable::prop_ics: HashMap<(u64, u16), PropertyIc>` por vetor
   indexado por `feedback_slot` ligado à função / metadados de runtime.

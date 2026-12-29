@@ -1027,8 +1027,7 @@ fn opt02_property_inline_cache_becomes_polymorphic() {
     assert!(
         interp
             .ic_table()
-            .prop_ics
-            .values()
+            .prop_ics()
             .any(|ic| matches!(ic, crate::PropertyIc::Polymorphic { len: 2, .. }))
     );
     assert!(interp.ic_table().prop_hits > 0);

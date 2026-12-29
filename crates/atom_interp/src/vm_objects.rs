@@ -193,6 +193,26 @@ pub(crate) fn execute(
         }
         Op::GetProp => {
             let object_value = register(interp, pc, args[0])?;
+            let function_ptr = {
+                let frame = interp.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                Rc::as_ptr(frame.function()) as usize as u64
+            };
+            let feedback_slot = args[2] as u16;
+            // O IC só guarda shapes sem acessores (validado na inserção); no
+            // hit basta comparar a shape e ler o slot direto.
+            if let Some(shape) = atom_objects::object_shape_id(&interp.runtime.heap, object_value)
+                && let Some(slot) =
+                    interp
+                        .runtime
+                        .ic_table
+                        .lookup_prop(function_ptr, feedback_slot, shape)
+                && let Some(value) =
+                    atom_objects::object_get_slot(&interp.runtime.heap, object_value, shape, slot)
+            {
+                interp.runtime.ic_table.prop_hits += 1;
+                return set_acc(interp, value);
+            }
+            interp.runtime.ic_table.prop_misses += 1;
             let function = interp
                 .stack
                 .top()
@@ -210,21 +230,6 @@ pub(crate) fn execute(
                     return Err(RuntimeError::InvalidConstant { pc, index: args[1] });
                 }
             };
-            let fn_id = Rc::as_ptr(&function) as usize as u64;
-            let feedback_slot = args[2] as u16;
-            if let Some(shape) = cacheable_shape(interp, object_value)
-                && let Some(slot) = interp
-                    .runtime
-                    .ic_table
-                    .get_prop_ic(fn_id, feedback_slot)
-                    .and_then(|ic| ic.lookup(shape))
-                && let Some(value) =
-                    atom_objects::object_get_slot(&interp.runtime.heap, object_value, shape, slot)
-            {
-                interp.runtime.ic_table.prop_hits += 1;
-                return set_acc(interp, value);
-            }
-            interp.runtime.ic_table.prop_misses += 1;
             let key = PropertyKey::from_utf16(units);
             let value = get_property_value(interp, object_value, &key)?;
             if let Some(shape) = cacheable_shape(interp, object_value)
@@ -242,6 +247,29 @@ pub(crate) fn execute(
         Op::SetProp => {
             let object_value = register(interp, pc, args[0])?;
             let value = acc(interp)?;
+            let function_ptr = {
+                let frame = interp.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                Rc::as_ptr(frame.function()) as usize as u64
+            };
+            let feedback_slot = args[2] as u16;
+            if let Some(shape) = atom_objects::object_shape_id(&interp.runtime.heap, object_value)
+                && let Some(slot) =
+                    interp
+                        .runtime
+                        .ic_table
+                        .lookup_prop(function_ptr, feedback_slot, shape)
+                && atom_objects::object_set_slot(
+                    &mut interp.runtime.heap,
+                    object_value,
+                    shape,
+                    slot,
+                    value,
+                )
+            {
+                interp.runtime.ic_table.prop_hits += 1;
+                return set_acc(interp, value);
+            }
+            interp.runtime.ic_table.prop_misses += 1;
             let function = interp
                 .stack
                 .top()
@@ -259,26 +287,6 @@ pub(crate) fn execute(
                     return Err(RuntimeError::InvalidConstant { pc, index: args[1] });
                 }
             };
-            let fn_id = Rc::as_ptr(&function) as usize as u64;
-            let feedback_slot = args[2] as u16;
-            if let Some(shape) = cacheable_shape(interp, object_value)
-                && let Some(slot) = interp
-                    .runtime
-                    .ic_table
-                    .get_prop_ic(fn_id, feedback_slot)
-                    .and_then(|ic| ic.lookup(shape))
-                && atom_objects::object_set_slot(
-                    &mut interp.runtime.heap,
-                    object_value,
-                    shape,
-                    slot,
-                    value,
-                )
-            {
-                interp.runtime.ic_table.prop_hits += 1;
-                return set_acc(interp, value);
-            }
-            interp.runtime.ic_table.prop_misses += 1;
             let key = PropertyKey::from_utf16(units);
             let strict = current_strict(interp);
             set_property_value(interp, object_value, &key, value, strict)?;

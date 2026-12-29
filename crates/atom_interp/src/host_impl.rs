@@ -109,6 +109,7 @@ impl BuiltinHost for Interpreter {
     }
 
     fn collect_gc(&mut self) -> usize {
+        self.runtime.ic_table.prune_dead_functions();
         self.runtime.heap.collect().freed
     }
 

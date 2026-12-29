@@ -58,7 +58,7 @@ mod vm_objects;
 mod vm_ops;
 
 pub use error::RuntimeError;
-pub use ic::{CallIc, IcTable, PropertyIc};
+pub use ic::{CallIc, FeedbackVector, IcTable, PropertyIc};
 pub use interp::Interpreter;
 pub use jit::JitStats;
 pub use profile::{FunctionProfile, Profiler};

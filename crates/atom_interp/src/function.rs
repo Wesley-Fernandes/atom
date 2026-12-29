@@ -385,13 +385,24 @@ impl Interpreter {
         this: Value,
         args: &[Value],
     ) -> Result<Value, RuntimeError> {
-        let _function_root = self.runtime.roots.pin(function);
-        let _this_root = self.runtime.roots.pin(this);
-        let _argument_roots: Vec<_> = args
-            .iter()
-            .copied()
-            .map(|value| self.runtime.roots.pin(value))
-            .collect();
+        let _function_root = (function.as_cell().is_some())
+            .then(|| self.runtime.roots.pin(function));
+        let _this_root = (this.as_cell().is_some()).then(|| self.runtime.roots.pin(this));
+        let mut inline_roots: [Option<atom_gc::RootGuard>; 8] = std::array::from_fn(|_| None);
+        let mut heap_roots: Vec<atom_gc::RootGuard> = Vec::new();
+        if args.len() <= inline_roots.len() {
+            for (slot, value) in inline_roots.iter_mut().zip(args.iter()) {
+                if value.as_cell().is_some() {
+                    *slot = Some(self.runtime.roots.pin(*value));
+                }
+            }
+        } else {
+            for value in args.iter().copied() {
+                if value.as_cell().is_some() {
+                    heap_roots.push(self.runtime.roots.pin(value));
+                }
+            }
+        }
         self.invoke_callable_inner(function, this, args, false, false)
     }
 

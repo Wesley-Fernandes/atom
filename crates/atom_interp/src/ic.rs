@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
@@ -105,26 +106,124 @@ impl CallIc {
     }
 }
 
-/// Tabela de ICs por `(função_id, slot_de_feedback)`.
+/// Vetor de feedback de uma função, indexado diretamente pelo `feedback_slot`.
 #[derive(Debug, Default)]
+pub struct FeedbackVector {
+    prop_ics: Vec<PropertyIc>,
+}
+
+impl FeedbackVector {
+    pub fn new(len: usize) -> Self {
+        Self {
+            prop_ics: vec![PropertyIc::Uninitialized; len],
+        }
+    }
+
+    /// Lê o IC do slot, se dentro da faixa.
+    #[inline]
+    pub fn prop_ic(&self, slot: u16) -> Option<&PropertyIc> {
+        self.prop_ics.get(usize::from(slot))
+    }
+
+    /// Atualiza o IC do slot, expandindo o vetor defensivamente se preciso.
+    pub fn update_prop(&mut self, slot: u16, shape: ShapeId, offset: usize) {
+        let index = usize::from(slot);
+        if index >= self.prop_ics.len() {
+            self.prop_ics
+                .resize(index + 1, PropertyIc::Uninitialized);
+        }
+        self.prop_ics[index].update(shape, offset);
+    }
+
+    /// Todos os ICs de propriedade desta função.
+    pub fn prop_ics(&self) -> &[PropertyIc] {
+        &self.prop_ics
+    }
+}
+
+#[derive(Debug)]
+struct FunctionFeedback {
+    function: Weak<FunctionInfo>,
+    vector: FeedbackVector,
+}
+
+/// Intervalo entre podas periódicas de funções mortas.
+const PRUNE_INTERVAL: u32 = 1024;
+
+/// Tabela de ICs por função, com vetor de feedback indexado por slot.
+#[derive(Debug)]
 pub struct IcTable {
-    pub prop_ics: HashMap<(u64, u16), PropertyIc>,
+    functions: Vec<FunctionFeedback>,
+    by_function: HashMap<usize, usize>,
+    /// Último par `(ponteiro da função, índice do vetor)` para evitar hash em
+    /// acessos repetidos dentro do mesmo frame.
+    last_function: Cell<(usize, usize)>,
     pub call_ics: HashMap<(u64, u16), CallIc>,
     pub prop_hits: u64,
     pub prop_misses: u64,
-    function_refs: HashMap<u64, Weak<FunctionInfo>>,
+    updates_since_prune: u32,
+}
+
+impl Default for IcTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IcTable {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            functions: Vec::new(),
+            by_function: HashMap::new(),
+            last_function: Cell::new((0, 0)),
+            call_ics: HashMap::new(),
+            prop_hits: 0,
+            prop_misses: 0,
+            updates_since_prune: 0,
+        }
     }
 
     #[inline]
-    pub fn get_prop_ic(&self, fn_id: u64, slot: u16) -> Option<&PropertyIc> {
-        self.prop_ics.get(&(fn_id, slot))
+    fn index_for(&self, fn_id: u64) -> Option<usize> {
+        let ptr = fn_id as usize;
+        let (cached_ptr, cached_index) = self.last_function.get();
+        if cached_ptr == ptr
+            && let Some(feedback) = self.functions.get(cached_index)
+            && feedback.function.strong_count() > 0
+        {
+            return Some(cached_index);
+        }
+        let index = *self.by_function.get(&ptr)?;
+        let feedback = self.functions.get(index)?;
+        // Um endereço pode ser reutilizado por outra `FunctionInfo` depois que
+        // a anterior morre; entrada morta não pode contaminar o novo função.
+        if feedback.function.strong_count() == 0 {
+            return None;
+        }
+        self.last_function.set((ptr, index));
+        Some(index)
     }
 
+    /// Lê o IC de um slot de função, se a função já tiver feedback.
+    #[inline]
+    pub fn get_prop_ic(&self, fn_id: u64, slot: u16) -> Option<&PropertyIc> {
+        let index = self.index_for(fn_id)?;
+        self.functions.get(index)?.vector.prop_ic(slot)
+    }
+
+    /// Procura o slot de propriedade em cache para `shape`.
+    #[inline]
+    pub fn lookup_prop(&self, fn_id: u64, slot: u16, shape: ShapeId) -> Option<usize> {
+        let index = self.index_for(fn_id)?;
+        self.functions
+            .get(index)?
+            .vector
+            .prop_ic(slot)?
+            .lookup(shape)
+    }
+
+    /// Atualiza o IC de propriedade do slot. A poda de funções mortas é feita
+    /// periodicamente (e no GC), não em cada aquecimento de IC.
     pub fn update_prop_ic(
         &mut self,
         function: &Rc<FunctionInfo>,
@@ -132,29 +231,68 @@ impl IcTable {
         shape: ShapeId,
         offset: usize,
     ) {
-        self.prune_dead_functions();
-        let fn_id = Rc::as_ptr(function) as usize as u64;
-        self.function_refs
-            .entry(fn_id)
-            .or_insert_with(|| Rc::downgrade(function));
-        self.prop_ics
-            .entry((fn_id, slot))
-            .or_default()
-            .update(shape, offset);
+        let ptr = Rc::as_ptr(function) as usize;
+        let index = if let Some(&index) = self.by_function.get(&ptr) {
+            if self.functions[index].function.strong_count() == 0 {
+                self.functions[index] = FunctionFeedback {
+                    function: Rc::downgrade(function),
+                    vector: FeedbackVector::new(usize::from(function.feedback_count)),
+                };
+            }
+            index
+        } else {
+            let index = self.functions.len();
+            self.functions.push(FunctionFeedback {
+                function: Rc::downgrade(function),
+                vector: FeedbackVector::new(usize::from(function.feedback_count)),
+            });
+            self.by_function.insert(ptr, index);
+            index
+        };
+        self.last_function.set((ptr, index));
+        self.functions[index].vector.update_prop(slot, shape, offset);
+        // Poda apenas em ciclo periódico (e no GC), nunca a cada atualização.
+        self.updates_since_prune = self.updates_since_prune.saturating_add(1);
+        if self.updates_since_prune >= PRUNE_INTERVAL {
+            self.prune_dead_functions();
+        }
     }
 
-    fn prune_dead_functions(&mut self) {
-        let dead: std::collections::HashSet<u64> = self
-            .function_refs
+    /// Remove vetores de funções que já não têm referência viva.
+    pub fn prune_dead_functions(&mut self) {
+        self.updates_since_prune = 0;
+        if !self
+            .functions
             .iter()
-            .filter_map(|(&id, function)| (function.strong_count() == 0).then_some(id))
-            .collect();
-        if dead.is_empty() {
+            .any(|feedback| feedback.function.strong_count() == 0)
+        {
             return;
         }
-        self.prop_ics.retain(|(id, _), _| !dead.contains(id));
-        self.call_ics.retain(|(id, _), _| !dead.contains(id));
-        self.function_refs.retain(|id, _| !dead.contains(id));
+        let old = std::mem::take(&mut self.functions);
+        self.by_function.clear();
+        self.last_function.set((0, 0));
+        let mut dead_ptrs = Vec::new();
+        for feedback in old {
+            if feedback.function.strong_count() == 0 {
+                dead_ptrs.push(feedback.function.as_ptr() as usize);
+                continue;
+            }
+            let ptr = feedback.function.as_ptr() as usize;
+            let index = self.functions.len();
+            self.functions.push(feedback);
+            self.by_function.insert(ptr, index);
+        }
+        if !dead_ptrs.is_empty() {
+            self.call_ics
+                .retain(|(id, _), _| !dead_ptrs.contains(&(*id as usize)));
+        }
+    }
+
+    /// Itera sobre todos os ICs de propriedade vivos (diagnóstico e testes).
+    pub fn prop_ics(&self) -> impl Iterator<Item = &PropertyIc> {
+        self.functions
+            .iter()
+            .flat_map(|feedback| feedback.vector.prop_ics.iter())
     }
 
     pub fn record_call(&mut self, fn_id: u64, slot: u16, callee: CellId) {
