@@ -174,3 +174,29 @@ fn non_arrays_are_rejected() {
         Err(ObjectError::NotArray)
     );
 }
+
+#[test]
+fn array_high_index_switches_to_sparse_without_growing() {
+    let mut heap = JsHeap::new();
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+    let array = alloc_array(&mut heap).expect("array");
+    let _handle = scope.handle(array);
+    array_set(&mut heap, array, 0, Value::from_i32(1)).unwrap();
+    array_set(&mut heap, array, 1, Value::from_i32(2)).unwrap();
+    array_set(&mut heap, array, 1_000_000, Value::from_i32(3)).unwrap();
+    assert_eq!(array_length(&heap, array), Some(1_000_001));
+    assert_eq!(array_is_holey(&heap, array), Some(true));
+    assert_eq!(array_get(&heap, array, 0), Some(Value::from_i32(1)));
+    assert_eq!(array_get(&heap, array, 1), Some(Value::from_i32(2)));
+    assert_eq!(array_get(&heap, array, 500), None);
+    assert_eq!(array_get(&heap, array, 1_000_000), Some(Value::from_i32(3)));
+    array_set(&mut heap, array, 999_999, Value::from_i32(9)).unwrap();
+    assert_eq!(array_get(&heap, array, 999_999), Some(Value::from_i32(9)));
+    array_set_length(&mut heap, array, 10).unwrap();
+    assert_eq!(array_length(&heap, array), Some(10));
+    assert_eq!(array_get(&heap, array, 1_000_000), None);
+    assert_eq!(array_get(&heap, array, 9), None);
+    array_set(&mut heap, array, 5, Value::from_f64(1.5)).unwrap();
+    assert_eq!(array_get(&heap, array, 5), Some(Value::from_f64(1.5)));
+}

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use atom_gc::{GcError, Tracer, write_ref};
 use atom_value::{CellId, Value};
 
@@ -21,14 +23,20 @@ enum ArrayElements {
     Generic(Vec<Value>),
 }
 
+/// Distância a partir da qual um índice muito alto passa o array para o modo
+/// esparso, em vez de crescer o vetor denso.
+const SPARSE_GAP: u32 = 1024;
+
 /// Dados de um array: tipo dos elementos, flag de buracos, comprimento e
-/// armazenamento denso até o último índice escrito.
+/// armazenamento denso até o último índice escrito (ou esparso quando há
+/// buracos grandes).
 #[derive(Debug)]
 pub struct ArrayData {
     kind: ElementsKind,
     holey: bool,
     length: u32,
     elements: ArrayElements,
+    sparse: Option<BTreeMap<u32, Value>>,
     props: ObjectData,
 }
 
@@ -82,6 +90,7 @@ impl ArrayData {
             holey: false,
             length: 0,
             elements: ArrayElements::Int32(Vec::new()),
+            sparse: None,
             props: ObjectData::new(),
         }
     }
@@ -110,6 +119,11 @@ impl ArrayData {
     }
 
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        if let Some(sparse) = &self.sparse {
+            for &value in sparse.values() {
+                tracer.mark_value(value);
+            }
+        }
         if let ArrayElements::Generic(slots) = &self.elements {
             for &value in slots {
                 tracer.mark_value(value);
@@ -129,6 +143,12 @@ impl ArrayData {
     pub(crate) fn get(&self, index: u32) -> Option<Value> {
         if index >= self.length {
             return None;
+        }
+        if let Some(sparse) = &self.sparse {
+            return sparse
+                .get(&index)
+                .copied()
+                .filter(|value| !value.is_empty());
         }
         let index = index as usize;
         match &self.elements {
@@ -205,6 +225,30 @@ impl ArrayData {
         if index > old_length || (index as usize) > self.storage_len() {
             self.holey = true;
         }
+        if let Some(sparse) = &mut self.sparse {
+            sparse.insert(index, value);
+            if index >= old_length {
+                self.length = new_length;
+            }
+            return Ok(());
+        }
+        if index >= self.storage_len() as u32 + SPARSE_GAP {
+            let mut sparse = BTreeMap::new();
+            for current in 0..self.length {
+                if let Some(existing) = self.get(current) {
+                    sparse.insert(current, existing);
+                }
+            }
+            sparse.insert(index, value);
+            self.elements = ArrayElements::Int32(Vec::new());
+            self.kind = ElementsKind::Generic;
+            self.sparse = Some(sparse);
+            self.holey = true;
+            if index >= old_length {
+                self.length = new_length;
+            }
+            return Ok(());
+        }
         let target_kind = next_kind(self.kind, value_kind(value));
         self.transition(target_kind)?;
         let target_len = new_length as usize;
@@ -238,6 +282,10 @@ impl ArrayData {
             return false;
         }
         self.holey = true;
+        if let Some(sparse) = &mut self.sparse {
+            sparse.remove(&index);
+            return true;
+        }
         let index = index as usize;
         match &mut self.elements {
             ArrayElements::Int32(slots) => {
@@ -267,6 +315,9 @@ impl ArrayData {
                 ArrayElements::Int32(slots) => slots.truncate(target),
                 ArrayElements::Double(slots) => slots.truncate(target),
                 ArrayElements::Generic(slots) => slots.truncate(target),
+            }
+            if let Some(sparse) = &mut self.sparse {
+                sparse.retain(|&key, _| (key as usize) < target);
             }
         } else if new_length > self.length {
             self.length = new_length;

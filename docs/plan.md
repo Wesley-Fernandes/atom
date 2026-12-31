@@ -169,7 +169,7 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - Pronto quando: criar closure fica várias vezes mais barato.
   - Teste: descritores, `Object.getOwnPropertyNames`, `delete` e reatribuição.
 
-- [ ] **T2.7: arrays densos**
+- [x] **T2.7: arrays densos**
   - Fazer: armazenamento separado para inteiros, doubles e valores genéricos; passa para esparso quando há buracos grandes.
   - Pronto quando: ler e escrever por índice não passa por chave de texto.
   - Teste: transições entre tipos, buracos, `length`, índice muito alto, getter no protótipo.
