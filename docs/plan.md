@@ -136,7 +136,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
 
 O interpretador atual precisa continuar funcionando durante esta fase. Antes de qualquer GC que mova objetos (T2.10 em diante), desligar o JIT antigo, porque o código dele guarda referências que ficariam inválidas.
 
-- [ ] **T2.1: documento de projeto**
+- [x] **T2.1: documento de projeto**
   - Fazer: `docs/v2/modelo.md` descrevendo como um valor é codificado, o cabeçalho e o layout de cada célula, como o GC acha referências e como migrar do `CellId`.
   - Pronto quando: você revisou e aprovou. Não seguir sem isso.
 

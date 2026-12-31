@@ -1,6 +1,6 @@
 # ATOM v2 — modelo de dados e coleta de lixo (T2.1)
 
-Status: rascunho para revisão. **Não seguir para T2.2 sem aprovação.**
+Status: aprovado. T2.2 e seguintes podem seguir este documento.
 
 Este documento descreve o modelo de dados alvo da Fase 2. O interpretador
 atual continua funcionando durante a migração; cada seção indica como o código
