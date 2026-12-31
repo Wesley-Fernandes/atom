@@ -241,6 +241,16 @@ fn alloc_ab(
     max: Option<usize>,
     shared: bool,
 ) -> Result<Value, HostError> {
+    alloc_ab_with_bytes(host, vec![0u8; len], max, shared)
+}
+
+fn alloc_ab_with_bytes(
+    host: &mut dyn BuiltinHost,
+    bytes: Vec<u8>,
+    max: Option<usize>,
+    shared: bool,
+) -> Result<Value, HostError> {
+    let len = bytes.len();
     let proto = if shared {
         host.intrinsics().shared_array_buffer_proto
     } else {
@@ -248,7 +258,7 @@ fn alloc_ab(
     };
     let obj = host.alloc_builtin(
         Box::new(ArrayBufferData {
-            bytes: vec![0u8; len],
+            bytes,
             detached: false,
             max_byte_length: max,
             shared,
@@ -268,6 +278,45 @@ fn alloc_ab(
     set_data_prop(host, obj, "detached", Value::FALSE, false, false, true)?;
     drop(g);
     Ok(obj)
+}
+
+/// Cria um `ArrayBuffer` comuns que passa a ser dono dos bytes dados.
+pub fn alloc_array_buffer_bytes(
+    host: &mut dyn BuiltinHost,
+    bytes: Vec<u8>,
+) -> Result<Value, HostError> {
+    alloc_ab_with_bytes(host, bytes, None, false)
+}
+
+/// Célula e comprimento de um `ArrayBuffer` vivo (não destachado).
+pub fn array_buffer_cell_and_len(heap: &JsHeap, value: Value) -> Option<(CellId, usize)> {
+    let cell = value.as_cell()?;
+    let HeapCell::Builtin(b) = heap.get(cell)?.data() else {
+        return None;
+    };
+    let ab = b.as_any().downcast_ref::<ArrayBufferData>()?;
+    if ab.detached {
+        return None;
+    }
+    Some((cell, ab.bytes.len()))
+}
+
+/// Fatia de bytes de um `ArrayBuffer` sem copiar.
+pub fn array_buffer_range<'a>(
+    heap: &'a JsHeap,
+    buffer: CellId,
+    offset: usize,
+    len: usize,
+) -> Option<&'a [u8]> {
+    let HeapCell::Builtin(b) = heap.get(buffer)?.data() else {
+        return None;
+    };
+    let ab = b.as_any().downcast_ref::<ArrayBufferData>()?;
+    if ab.detached {
+        return None;
+    }
+    let end = offset.checked_add(len)?;
+    ab.bytes.get(offset..end)
 }
 
 fn array_buffer_ctor(

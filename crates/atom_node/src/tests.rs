@@ -769,3 +769,50 @@ fn websocket_client_interoperates_with_tungstenite_server() {
         "hello from tungstenite"
     );
 }
+
+#[test]
+fn t29_buffer_views_share_memory_and_negative_bounds() {
+    let mut ctx = VmContext::new().unwrap();
+    install_node_compat(&mut ctx).unwrap();
+    ctx.eval_script(
+        r#"
+        const assert = require("node:assert");
+        const base = Buffer.from([1, 2, 3, 4, 5]);
+        const slice = base.slice(1, 4);
+        const sub = base.subarray(-3, -1);
+        slice[0] = 99;
+        assert.strictEqual(base[1], 99);
+        sub[0] = 77;
+        assert.strictEqual(base[2], 77);
+        assert.strictEqual(slice.length, 3);
+        assert.strictEqual(sub.length, 2);
+        const ab = base.buffer;
+        assert.strictEqual(ab instanceof ArrayBuffer, true);
+        assert.strictEqual(ab.byteLength, 5);
+        assert.strictEqual(base.byteOffset, 0);
+        assert.strictEqual(slice.byteOffset, 1);
+        assert.strictEqual(slice.buffer, base.buffer);
+        assert.strictEqual(base.slice(-2).length, 2);
+        assert.strictEqual(base.slice(10, 20).length, 0);
+        assert.strictEqual(base.slice(3, 1).length, 0);
+        const view = Buffer.from(ab, 1, 2);
+        view[0] = 88;
+        assert.strictEqual(base[1], 88);
+        assert.strictEqual(view.byteOffset, 1);
+        assert.strictEqual(view.length, 2);
+        const u = new Uint8Array(ab);
+        assert.strictEqual(u[1], 88);
+        u[4] = 66;
+        assert.strictEqual(base[4], 66);
+        base[0] = 111;
+        assert.strictEqual(u[0], 111);
+        const fromAb = Buffer.from(ab);
+        assert.strictEqual(fromAb.length, 5);
+        fromAb[2] = 55;
+        assert.strictEqual(base[2], 55);
+        globalThis.__t29 = true;
+        "#,
+    )
+    .unwrap();
+    assert_eq!(ctx.get_global("__t29").unwrap().as_bool(), Some(true));
+}

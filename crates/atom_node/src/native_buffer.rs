@@ -8,36 +8,48 @@ use atom_objects::{
 use atom_value::{CellId, Value};
 use atom_vm::{VmContext, VmError};
 
-/// Armazenamento nativo de `Buffer` em `Vec<u8>`, evitando cópia byte a byte em propriedades JS.
+/// Visão de `Buffer` sobre um `ArrayBuffer`: referência, deslocamento e tamanho.
+///
+/// Várias visões podem apontar para o mesmo bloco de bytes; escrever em uma
+/// altera as outras, como no Node.
 #[derive(Debug)]
 pub struct NativeBufferData {
-    pub self_cell: Option<CellId>,
-    pub bytes: Vec<u8>,
+    pub buffer: CellId,
+    pub offset: usize,
+    pub length: usize,
 }
 
 impl BuiltinPayload for NativeBufferData {
-    fn trace(&self, _tracer: &mut Tracer) {}
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.mark(self.buffer);
+    }
 
     fn supports_indexed(&self) -> bool {
         true
     }
 
-    fn indexed_get(&self, _heap: &JsHeap, index: u32) -> Option<Result<Value, HostError>> {
+    fn indexed_get(&self, heap: &JsHeap, index: u32) -> Option<Result<Value, HostError>> {
         let idx = index as usize;
-        if idx >= self.bytes.len() {
+        if idx >= self.length {
             return Some(Ok(Value::UNDEFINED));
         }
-        Some(Ok(Value::from_i32(i32::from(self.bytes[idx]))))
+        let slice = atom_builtins::std09_buffers::array_buffer_range(
+            heap,
+            self.buffer,
+            self.offset + idx,
+            1,
+        );
+        Some(Ok(match slice {
+            Some(bytes) => Value::from_i32(i32::from(bytes[0])),
+            None => Value::UNDEFINED,
+        }))
     }
 
     fn indexed_write(&self, index: u32, value: f64) -> Option<Result<IndexedWrite, HostError>> {
         let idx = index as usize;
-        let Some(buffer) = self.self_cell else {
-            return None;
-        };
-        if idx >= self.bytes.len() {
+        if idx >= self.length {
             return Some(Ok(IndexedWrite {
-                buffer,
+                buffer: self.buffer,
                 offset: 0,
                 len: 0,
                 bytes: [0; 8],
@@ -49,19 +61,11 @@ impl BuiltinPayload for NativeBufferData {
             0
         };
         Some(Ok(IndexedWrite {
-            buffer,
-            offset: idx,
+            buffer: self.buffer,
+            offset: self.offset + idx,
             len: 1,
             bytes: [byte, 0, 0, 0, 0, 0, 0, 0],
         }))
-    }
-
-    fn write_bytes_at(&mut self, offset: usize, bytes: &[u8]) -> Result<bool, HostError> {
-        let end = offset.saturating_add(bytes.len());
-        if end <= self.bytes.len() {
-            self.bytes[offset..end].copy_from_slice(bytes);
-        }
-        Ok(true)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -77,11 +81,12 @@ thread_local! {
     static BUFFER_LENGTH_KEY: PropertyKey = PropertyKey::from_utf8("length");
 }
 
-pub(crate) fn alloc_native_buffer(
+fn alloc_buffer_view(
     host: &mut dyn BuiltinHost,
-    bytes: Vec<u8>,
+    buffer: CellId,
+    offset: usize,
+    length: usize,
 ) -> Result<Value, HostError> {
-    let len = bytes.len();
     let intrinsics_proto = host.intrinsics().buffer_proto;
     let proto = if host.is_object(intrinsics_proto) {
         intrinsics_proto
@@ -90,25 +95,19 @@ pub(crate) fn alloc_native_buffer(
     };
     let obj = host.alloc_builtin(
         Box::new(NativeBufferData {
-            self_cell: None,
-            bytes,
+            buffer,
+            offset,
+            length,
         }),
         proto,
     )?;
-    if let Some(cell) = obj.as_cell()
-        && let Some(cell_ref) = host.heap_mut().get_mut(cell)
-        && let HeapCell::Builtin(payload) = cell_ref.data_mut()
-        && let Some(buf) = payload.as_any_mut().downcast_mut::<NativeBufferData>()
-    {
-        buf.self_cell = Some(cell);
-    }
     let guard = host.roots().pin(obj);
     BUFFER_LENGTH_KEY.with(|key| {
         host.define_own_property(
             obj,
             key,
             PropertyDescriptor {
-                value: Some(Value::from_i32(len as i32)),
+                value: Some(Value::from_i32(length as i32)),
                 writable: Some(false),
                 enumerable: Some(false),
                 configurable: Some(true),
@@ -120,14 +119,31 @@ pub(crate) fn alloc_native_buffer(
     Ok(obj)
 }
 
-pub(crate) fn native_buffer_bytes(host: &dyn BuiltinHost, val: Value) -> Option<&[u8]> {
+pub(crate) fn alloc_native_buffer(
+    host: &mut dyn BuiltinHost,
+    bytes: Vec<u8>,
+) -> Result<Value, HostError> {
+    let len = bytes.len();
+    let ab = atom_builtins::std09_buffers::alloc_array_buffer_bytes(host, bytes)?;
+    let guard = host.roots().pin(ab);
+    let buffer = ab.as_cell().expect("célula do ArrayBuffer");
+    let view = alloc_buffer_view(host, buffer, 0, len)?;
+    drop(guard);
+    Ok(view)
+}
+
+fn native_buffer_view(host: &dyn BuiltinHost, val: Value) -> Option<(CellId, usize, usize)> {
     let cell = val.as_cell()?;
     let HeapCell::Builtin(b) = host.heap().get(cell)?.data() else {
         return None;
     };
-    b.as_any()
-        .downcast_ref::<NativeBufferData>()
-        .map(|nb| nb.bytes.as_slice())
+    let nb = b.as_any().downcast_ref::<NativeBufferData>()?;
+    Some((nb.buffer, nb.offset, nb.length))
+}
+
+pub(crate) fn native_buffer_bytes(host: &dyn BuiltinHost, val: Value) -> Option<&[u8]> {
+    let (buffer, offset, length) = native_buffer_view(host, val)?;
+    atom_builtins::std09_buffers::array_buffer_range(host.heap(), buffer, offset, length)
 }
 
 pub(crate) fn encode_utf16_to_utf8(units: &[u16]) -> Vec<u8> {
@@ -441,14 +457,55 @@ pub fn install_native_buffer_helpers(ctx: &mut VmContext) -> Result<(), VmError>
 
     ctx.register_global_fn("__atom_buf_slice", 3, |host, _this, args| {
         let buf_val = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let len = native_buffer_bytes(host, buf_val)
-            .map(|b| b.len())
-            .unwrap_or(0);
+        let Some((buffer, base, len)) = native_buffer_view(host, buf_val) else {
+            return alloc_native_buffer(host, Vec::new());
+        };
         let (start, end) = slice_range(len, args.get(1).copied(), args.get(2).copied(), host)?;
-        let sliced = native_buffer_bytes(host, buf_val)
-            .map(|b| b[start..end].to_vec())
-            .unwrap_or_default();
-        alloc_native_buffer(host, sliced)
+        alloc_buffer_view(host, buffer, base + start, end - start)
+    })?;
+
+    ctx.register_global_fn("__atom_buf_buffer", 1, |host, _this, args| {
+        let buf_val = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let Some((buffer, _, _)) = native_buffer_view(host, buf_val) else {
+            return Ok(Value::UNDEFINED);
+        };
+        Ok(Value::from_cell(buffer))
+    })?;
+
+    ctx.register_global_fn("__atom_buf_offset", 1, |host, _this, args| {
+        let buf_val = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let offset = native_buffer_view(host, buf_val)
+            .map(|(_, offset, _)| offset)
+            .unwrap_or(0);
+        Ok(Value::from_f64(offset as f64))
+    })?;
+
+    ctx.register_global_fn("__atom_buf_from_ab", 3, |host, _this, args| {
+        let ab = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let Some((buffer, byte_len)) =
+            atom_builtins::std09_buffers::array_buffer_cell_and_len(host.heap(), ab)
+        else {
+            return Err(HostError::TypeError("Expected ArrayBuffer".to_string()));
+        };
+        let offset = match args.get(1).copied() {
+            Some(v) if !v.is_undefined() => host.to_number(v)?.max(0.0).trunc() as usize,
+            _ => 0,
+        };
+        if offset > byte_len {
+            return Err(HostError::RangeError(
+                "byteOffset is outside the bounds of the ArrayBuffer".to_string(),
+            ));
+        }
+        let length = match args.get(2).copied() {
+            Some(v) if !v.is_undefined() => host.to_number(v)?.max(0.0).trunc() as usize,
+            _ => byte_len - offset,
+        };
+        if offset.saturating_add(length) > byte_len {
+            return Err(HostError::RangeError(
+                "length is outside the bounds of the ArrayBuffer".to_string(),
+            ));
+        }
+        alloc_buffer_view(host, buffer, offset, length)
     })?;
 
     Ok(())

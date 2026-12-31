@@ -217,7 +217,7 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                 if (value instanceof ArrayBuffer) {
                     const offset = typeof byteOffset === "number" ? byteOffset : 0;
                     const count = typeof length === "number" ? length : value.byteLength - offset;
-                    return __atom_buf_from(new Uint8Array(value, offset, count));
+                    return __atom_buf_from_ab(value, offset, count);
                 }
                 if (typeof value === "number") return __atom_buf_alloc(value, 0);
                 if (value instanceof Uint8Array || Array.isArray(value) || value instanceof Buffer) {
@@ -225,8 +225,8 @@ pub fn install_nd04_05(ctx: &mut VmContext) -> Result<(), VmError> {
                 }
                 return __atom_buf_alloc(0, 0);
             }
-            get buffer() { return new Uint8Array(Array.from(this)).buffer; }
-            get byteOffset() { return 0; }
+            get buffer() { return __atom_buf_buffer(this); }
+            get byteOffset() { return __atom_buf_offset(this); }
             static isBuffer(obj) { return obj instanceof Buffer; }
             static alloc(size, fill) { return __atom_buf_alloc(size, fill); }
             static allocUnsafe(size) { return __atom_buf_alloc(size, 0); }

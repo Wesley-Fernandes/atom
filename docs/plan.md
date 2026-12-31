@@ -180,7 +180,7 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - Pronto quando: montar uma resposta HTTP por concatenação deixa de ser quadrático.
   - Teste: indexação, comparação, hash, surrogates e rope profunda sem estouro de pilha.
 
-- [ ] **T2.9: memória de Buffer**
+- [x] **T2.9: memória de Buffer**
   - Problema: `slice` e `subarray` de Buffer hoje copiam os bytes (`native_buffer.rs`). No Node eles compartilham a memória, então também é diferença de comportamento.
   - Fazer: um bloco de bytes com referência, deslocamento e tamanho, usado por ArrayBuffer, TypedArray e Buffer.
   - Pronto quando: alterar um slice altera o original e criar slice não copia.

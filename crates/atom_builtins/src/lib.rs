@@ -23,7 +23,7 @@ mod std05_iter;
 mod std06_regexp;
 mod std07_json;
 mod std08_date_temporal;
-mod std09_buffers;
+pub mod std09_buffers;
 mod std10_proxy_reflect;
 mod std11_intl;
 
