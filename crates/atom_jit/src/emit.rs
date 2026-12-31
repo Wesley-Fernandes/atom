@@ -1203,7 +1203,9 @@ pub(crate) fn emit_region(
     let last_pc = cg
         .liveness
         .instructions
-        .last()
+        .iter()
+        .rev()
+        .find(|instruction| cg.offsets.contains_key(&instruction.pc))
         .map(|instruction| instruction.pc)
         .ok_or_else(|| "função JIT vazia".to_string())?;
     let last_index = cg

@@ -121,7 +121,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: `Math.floor` fica perto do custo de um método comum.
   - Teste: reatribuir, apagar, redefinir com getter e criar `let` com o mesmo nome depois do cache aquecido.
 
-- [ ] **T1.8: verificar cache de nomes do JIT**
+- [x] **T1.8: verificar cache de nomes do JIT**
   - Suspeita (não testada): `host_resolve_name` em `atom_jit/src/lib.rs` grava o valor no cache, e uma reatribuição poderia não ser vista. O valor também pode não estar enraizado para o GC.
   - Fazer: primeiro escrever o teste (ler global em função quente, reatribuir, ler de novo). Só corrigir se falhar.
   - Pronto quando: o teste passa no Windows, com e sem `ATOM_GC_STRESS=1`.

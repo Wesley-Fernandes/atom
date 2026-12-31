@@ -210,6 +210,55 @@ fn global_load_name_cache_is_invalidated_by_getter_redefinition() {
 }
 
 #[test]
+fn jit_name_cache_sees_global_binding_reassignment() {
+    let mut interpreter = Interpreter::new();
+    run_script_source(
+        &mut interpreter,
+        "let value = 1; function readValue() { return value; }",
+    )
+    .unwrap();
+    let value = eval_expr_result(&mut interpreter, "readValue()").unwrap();
+    assert_eq!(number_of(&mut interpreter, value), 1.0);
+    run_script_source(
+        &mut interpreter,
+        "for (var i = 0; i < 20; i++) readValue();",
+    )
+    .unwrap();
+    assert!(
+        interpreter.jit_stats().executed > 0,
+        "o teste precisa executar pelo JIT: {:?}",
+        interpreter.jit_stats()
+    );
+    run_script_source(&mut interpreter, "value = 2;").unwrap();
+    let value = eval_expr_result(&mut interpreter, "readValue()").unwrap();
+    assert_eq!(number_of(&mut interpreter, value), 2.0);
+
+    run_script_source(&mut interpreter, "value = 'primeiro';").unwrap();
+    let value = eval_expr_result(&mut interpreter, "readValue()").unwrap();
+    let text = text_of(&mut interpreter, value);
+    assert_eq!(text, "primeiro");
+    run_script_source(
+        &mut interpreter,
+        "var junk = []; for (var k = 0; k < 100; k++) junk.push('x' + k); value = 'segundo'; junk = null;",
+    )
+    .unwrap();
+    let value = eval_expr_result(&mut interpreter, "readValue()").unwrap();
+    let text = text_of(&mut interpreter, value);
+    assert_eq!(text, "segundo");
+}
+
+fn text_of(interpreter: &mut Interpreter, value: Value) -> String {
+    let text = interpreter
+        .runtime_mut()
+        .coerce_string(value)
+        .expect("string");
+    interpreter
+        .runtime_mut()
+        .string_text(text)
+        .expect("texto")
+}
+
+#[test]
 fn global_load_name_cache_is_invalidated_by_lexical_shadowing() {
     let mut interpreter = Interpreter::new();
     warm_global_load_cache(&mut interpreter);
