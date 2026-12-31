@@ -453,8 +453,17 @@ pub(crate) fn define_own_data(
     key: &PropertyKey,
     value: Value,
 ) -> Result<(), RuntimeError> {
-    clear_accessors(rt, object, key)?;
     let target = resolve_backing(rt, object);
+    if target == rt.global_object {
+        let has_data = own_named_get(rt, target, key).is_some();
+        let units = key.as_utf16();
+        let has_accessor = own_named_get(rt, target, &accessor_key(b'g', units)).is_some()
+            || own_named_get(rt, target, &accessor_key(b's', units)).is_some();
+        if !has_data || has_accessor {
+            rt.bump_global_version();
+        }
+    }
+    clear_accessors(rt, object, key)?;
     match heap_kind(rt, target) {
         Some(HeapKind::Object) => {
             object_set(&mut rt.heap, &mut rt.shapes, target, key.clone(), value)?;
@@ -531,6 +540,9 @@ pub(crate) fn delete_property(
     object: Value,
     key: &PropertyKey,
 ) -> Result<bool, RuntimeError> {
+    if object == rt.global_object || resolve_backing(rt, object) == rt.global_object {
+        rt.bump_global_version();
+    }
     match heap_kind(rt, object) {
         Some(HeapKind::Object) => {
             clear_accessors(rt, object, key)?;
@@ -710,6 +722,9 @@ pub(crate) fn define_accessor(
 ) -> Result<(), RuntimeError> {
     if !is_object_like(rt, object) {
         return Err(RuntimeError::TypeError("acessor exige objeto".to_string()));
+    }
+    if object == rt.global_object || resolve_backing(rt, object) == rt.global_object {
+        rt.bump_global_version();
     }
     let data_missing = match heap_kind(rt, object) {
         Some(HeapKind::Object) => object_get(&rt.heap, &rt.shapes, object, key).is_none(),

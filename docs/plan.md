@@ -114,7 +114,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: buscar a primeira e a última chave de um objeto com 500 custa parecido.
   - Teste: unitário de inserção, busca, remoção e ordem de enumeração.
 
-- [ ] **T1.7: cache de globais**
+- [x] **T1.7: cache de globais**
   - Problema: cada `Math` ou `Buffer` cria uma chave e percorre o objeto global duas vezes.
   - Onde: `resolve_name_from` e `get_property_value` em `atom_interp/src/vm_ops.rs`.
   - Fazer: guardar por instrução a posição encontrada e a versão do global; invalidar em criação, remoção, getter ou sombreamento.

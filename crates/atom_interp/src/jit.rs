@@ -704,11 +704,23 @@ impl Interpreter {
     /// Resolve `LoadName` para o JIT: lê o nome pelo escopo léxico/global.
     pub(crate) fn jit_load_name(&mut self, index: u32) -> Result<(Value, bool), RuntimeError> {
         let function = self.current_function()?;
+        let fn_id = Rc::as_ptr(&function) as usize as u64;
+        if let Some(value) = crate::vm_ops::cached_jit_global_value(self, fn_id, index) {
+            return Ok((value, false));
+        }
         let units = crate::vm_ops::constant_units_of(&function, 0, index)?;
-        match crate::vm_ops::resolve_name(self, units)? {
+        let start = crate::vm_ops::current_env(self)?;
+        let (resolution, saw_with) = crate::vm_ops::resolve_name_from_scoped(self, start, units)?;
+        match resolution {
             crate::vm_ops::NameResolution::Binding(_, snapshot) => Ok((snapshot.value, true)),
             crate::vm_ops::NameResolution::Object { object, key } => {
-                crate::vm_ops::get_property_value(self, object, &key).map(|value| (value, false))
+                let value = crate::vm_ops::get_property_value(self, object, &key)?;
+                if !saw_with && object == self.runtime.global_object {
+                    crate::vm_ops::cache_jit_global_resolution(
+                        self, &function, index, object, &key,
+                    );
+                }
+                Ok((value, false))
             }
             crate::vm_ops::NameResolution::Unbound => Err(RuntimeError::ReferenceError(format!(
                 "{} is not defined",
@@ -725,15 +737,23 @@ impl Interpreter {
         env: Option<CellId>,
         index: u32,
     ) -> Result<(Value, bool), RuntimeError> {
+        let fn_id = Rc::as_ptr(function) as usize as u64;
+        if let Some(value) = crate::vm_ops::cached_jit_global_value(self, fn_id, index) {
+            return Ok((value, false));
+        }
         let units = crate::vm_ops::constant_units_of(function, 0, index)?;
-        let resolution = match env.or(self.runtime.global_env) {
-            Some(start) => crate::vm_ops::resolve_name_from(self, start, units)?,
-            None => crate::vm_ops::NameResolution::Unbound,
+        let (resolution, saw_with) = match env.or(self.runtime.global_env) {
+            Some(start) => crate::vm_ops::resolve_name_from_scoped(self, start, units)?,
+            None => (crate::vm_ops::NameResolution::Unbound, false),
         };
         match resolution {
             crate::vm_ops::NameResolution::Binding(_, snapshot) => Ok((snapshot.value, true)),
             crate::vm_ops::NameResolution::Object { object, key } => {
-                crate::vm_ops::get_property_value(self, object, &key).map(|value| (value, false))
+                let value = crate::vm_ops::get_property_value(self, object, &key)?;
+                if !saw_with && object == self.runtime.global_object {
+                    crate::vm_ops::cache_jit_global_resolution(self, function, index, object, &key);
+                }
+                Ok((value, false))
             }
             crate::vm_ops::NameResolution::Unbound => Err(RuntimeError::ReferenceError(format!(
                 "{} is not defined",
@@ -1028,7 +1048,10 @@ impl Interpreter {
                     .ok_or_else(|| {
                         RuntimeError::TypeError("metadados de deopt ausentes para JIT".to_string())
                     })?;
-                let frame = self.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
+                let frame = self
+                    .stack
+                    .top_mut()
+                    .ok_or_else(|| RuntimeError::MissingFrame)?;
                 for &(slot, kind) in &metadata.stack_map.live_slots {
                     let raw = if slot == u16::MAX {
                         regs[compiled.acc_slot]
@@ -1064,7 +1087,10 @@ impl Interpreter {
                     Value::from_bits(regs[compiled.acc_slot] as u64).map_err(|error| {
                         RuntimeError::TypeError(format!("retorno JIT inválido: {error}"))
                     })?;
-                let frame = self.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
+                let frame = self
+                    .stack
+                    .top_mut()
+                    .ok_or_else(|| RuntimeError::MissingFrame)?;
                 for &(slot, kind) in &metadata.stack_map.live_slots {
                     if slot == u16::MAX {
                         continue;

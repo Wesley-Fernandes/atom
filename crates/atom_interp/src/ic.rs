@@ -106,17 +106,64 @@ impl CallIc {
     }
 }
 
+/// Cache de resolução de um nome global em uma instrução (T1.7).
+///
+/// Guarda a posição de dados encontrada no objeto global e a versão global em
+/// que a resolução foi feita. Qualquer criação, remoção, acessor ou ligação
+/// léxica que possa sombrear o nome incrementa a versão e invalida a entrada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalIc {
+    pub version: u64,
+    pub shape: ShapeId,
+    pub slot: usize,
+}
+
 /// Vetor de feedback de uma função, indexado diretamente pelo `feedback_slot`.
 #[derive(Debug, Default)]
 pub struct FeedbackVector {
     prop_ics: Vec<PropertyIc>,
+    global_ics: Vec<Option<GlobalIc>>,
+    jit_global_ics: Vec<Option<GlobalIc>>,
 }
 
 impl FeedbackVector {
     pub fn new(len: usize) -> Self {
         Self {
             prop_ics: vec![PropertyIc::Uninitialized; len],
+            global_ics: Vec::new(),
+            jit_global_ics: Vec::new(),
         }
+    }
+
+    /// Lê o cache global da instrução no `pc`, se existir.
+    #[inline]
+    pub fn global_ic(&self, pc: u32) -> Option<GlobalIc> {
+        self.global_ics.get(pc as usize).copied().flatten()
+    }
+
+    /// Atualiza o cache global da instrução no `pc`.
+    pub fn update_global(&mut self, pc: u32, ic: GlobalIc) {
+        let index = pc as usize;
+        if index >= self.global_ics.len() {
+            self.global_ics.resize(index + 1, None);
+        }
+        self.global_ics[index] = Some(ic);
+    }
+
+    /// Lê o cache global de uma instrução executada pelo JIT, indexado pelo
+    /// índice da constante do nome.
+    #[inline]
+    pub fn jit_global_ic(&self, index: u32) -> Option<GlobalIc> {
+        self.jit_global_ics.get(index as usize).copied().flatten()
+    }
+
+    /// Atualiza o cache global usado pelo JIT para o índice de nome.
+    pub fn update_jit_global(&mut self, index: u32, ic: GlobalIc) {
+        let index = index as usize;
+        if index >= self.jit_global_ics.len() {
+            self.jit_global_ics.resize(index + 1, None);
+        }
+        self.jit_global_ics[index] = Some(ic);
     }
 
     /// Lê o IC do slot, se dentro da faixa.
@@ -129,8 +176,7 @@ impl FeedbackVector {
     pub fn update_prop(&mut self, slot: u16, shape: ShapeId, offset: usize) {
         let index = usize::from(slot);
         if index >= self.prop_ics.len() {
-            self.prop_ics
-                .resize(index + 1, PropertyIc::Uninitialized);
+            self.prop_ics.resize(index + 1, PropertyIc::Uninitialized);
         }
         self.prop_ics[index].update(shape, offset);
     }
@@ -161,6 +207,8 @@ pub struct IcTable {
     pub call_ics: HashMap<(u64, u16), CallIc>,
     pub prop_hits: u64,
     pub prop_misses: u64,
+    pub global_hits: u64,
+    pub global_misses: u64,
     updates_since_prune: u32,
 }
 
@@ -179,6 +227,8 @@ impl IcTable {
             call_ics: HashMap::new(),
             prop_hits: 0,
             prop_misses: 0,
+            global_hits: 0,
+            global_misses: 0,
             updates_since_prune: 0,
         }
     }
@@ -224,13 +274,7 @@ impl IcTable {
 
     /// Atualiza o IC de propriedade do slot. A poda de funções mortas é feita
     /// periodicamente (e no GC), não em cada aquecimento de IC.
-    pub fn update_prop_ic(
-        &mut self,
-        function: &Rc<FunctionInfo>,
-        slot: u16,
-        shape: ShapeId,
-        offset: usize,
-    ) {
+    fn feedback_index_for(&mut self, function: &Rc<FunctionInfo>) -> usize {
         let ptr = Rc::as_ptr(function) as usize;
         let index = if let Some(&index) = self.by_function.get(&ptr) {
             if self.functions[index].function.strong_count() == 0 {
@@ -250,7 +294,20 @@ impl IcTable {
             index
         };
         self.last_function.set((ptr, index));
-        self.functions[index].vector.update_prop(slot, shape, offset);
+        index
+    }
+
+    pub fn update_prop_ic(
+        &mut self,
+        function: &Rc<FunctionInfo>,
+        slot: u16,
+        shape: ShapeId,
+        offset: usize,
+    ) {
+        let index = self.feedback_index_for(function);
+        self.functions[index]
+            .vector
+            .update_prop(slot, shape, offset);
         // Poda apenas em ciclo periódico (e no GC), nunca a cada atualização.
         self.updates_since_prune = self.updates_since_prune.saturating_add(1);
         if self.updates_since_prune >= PRUNE_INTERVAL {
@@ -259,6 +316,35 @@ impl IcTable {
     }
 
     /// Remove vetores de funções que já não têm referência viva.
+    #[inline]
+    pub fn get_global_ic(&self, fn_id: u64, pc: u32) -> Option<GlobalIc> {
+        let index = self.index_for(fn_id)?;
+        self.functions.get(index)?.vector.global_ic(pc)
+    }
+
+    pub fn update_global_ic(&mut self, function: &Rc<FunctionInfo>, pc: u32, ic: GlobalIc) {
+        let index = self.feedback_index_for(function);
+        self.functions[index].vector.update_global(pc, ic);
+    }
+
+    #[inline]
+    pub fn get_jit_global_ic(&self, fn_id: u64, name_index: u32) -> Option<GlobalIc> {
+        let index = self.index_for(fn_id)?;
+        self.functions.get(index)?.vector.jit_global_ic(name_index)
+    }
+
+    pub fn update_jit_global_ic(
+        &mut self,
+        function: &Rc<FunctionInfo>,
+        name_index: u32,
+        ic: GlobalIc,
+    ) {
+        let index = self.feedback_index_for(function);
+        self.functions[index]
+            .vector
+            .update_jit_global(name_index, ic);
+    }
+
     pub fn prune_dead_functions(&mut self) {
         self.updates_since_prune = 0;
         if !self

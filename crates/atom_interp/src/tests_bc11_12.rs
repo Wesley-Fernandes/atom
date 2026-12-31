@@ -3,6 +3,7 @@
 use atom_compiler::{compile_expression, compile_script};
 use atom_value::Value;
 
+use crate::RuntimeError;
 use crate::interp::Interpreter;
 
 #[allow(dead_code)]
@@ -121,4 +122,108 @@ fn script_run_still_works() {
     let value = interpreter.run(info).unwrap();
     let number = interpreter.runtime_mut().coerce_number(value).unwrap();
     let _ = number;
+}
+
+fn run_script_source(interpreter: &mut Interpreter, source: &str) -> Result<Value, RuntimeError> {
+    let info = compile_script(source).unwrap_or_else(|e| panic!("compila `{source}`: {e}"));
+    interpreter.run(info)
+}
+
+fn eval_expr_result(interpreter: &mut Interpreter, source: &str) -> Result<Value, RuntimeError> {
+    let info = compile_expression(source).unwrap_or_else(|e| panic!("compila `{source}`: {e}"));
+    interpreter.run(info)
+}
+
+fn number_of(interpreter: &mut Interpreter, value: Value) -> f64 {
+    interpreter
+        .runtime_mut()
+        .coerce_number(value)
+        .expect("numero")
+}
+
+/// Prepara `readTarget()` e a propriedade global `TARGET = 1`, aquece o cache
+/// de resolução de nomes e devolve o interpretador pronto para o caso do teste.
+fn warm_global_load_cache(interpreter: &mut Interpreter) {
+    run_script_source(
+        interpreter,
+        "function readTarget() { return TARGET; } globalThis.TARGET = 1;",
+    )
+    .unwrap();
+    run_script_source(interpreter, "for (var i = 0; i < 50; i++) readTarget();").unwrap();
+    let value = eval_expr_result(interpreter, "readTarget()").unwrap();
+    assert_eq!(
+        number_of(interpreter, value),
+        1.0,
+        "leitura global aquecida"
+    );
+    assert!(
+        interpreter.ic_table().global_hits > 0,
+        "o cache de nomes globais precisa ser aquecido"
+    );
+}
+
+#[test]
+fn global_load_name_cache_sees_reassignment() {
+    let mut interpreter = Interpreter::new();
+    warm_global_load_cache(&mut interpreter);
+    run_script_source(&mut interpreter, "TARGET = 7;").unwrap();
+    let value = eval_expr_result(&mut interpreter, "readTarget()").unwrap();
+    assert_eq!(number_of(&mut interpreter, value), 7.0);
+    let value = eval_expr_result(
+        &mut interpreter,
+        "(function(){ var s = 0; for (var j = 0; j < 10; j++) s += readTarget(); return s; })()",
+    )
+    .unwrap();
+    assert_eq!(number_of(&mut interpreter, value), 70.0);
+}
+
+#[test]
+fn global_load_name_cache_is_invalidated_by_delete() {
+    let mut interpreter = Interpreter::new();
+    warm_global_load_cache(&mut interpreter);
+    run_script_source(&mut interpreter, "delete globalThis.TARGET;").unwrap();
+    let error = eval_expr_result(&mut interpreter, "readTarget()").unwrap_err();
+    assert!(
+        matches!(&error, RuntimeError::ReferenceError(_))
+            || matches!(&error, RuntimeError::Uncaught { name, .. } if name == "ReferenceError"),
+        "erro inesperado: {error:?}"
+    );
+}
+
+#[test]
+fn global_load_name_cache_is_invalidated_by_getter_redefinition() {
+    let mut interpreter = Interpreter::new();
+    warm_global_load_cache(&mut interpreter);
+    let key = atom_objects::PropertyKey::from_utf8("TARGET");
+    let getter = eval_expr_result(&mut interpreter, "(function(){ return 11; })").unwrap();
+    let global = interpreter.runtime.global_object;
+    crate::object::define_accessor(&mut interpreter.runtime, global, &key, Some(getter), None)
+        .unwrap();
+    let value = eval_expr_result(&mut interpreter, "readTarget()").unwrap();
+    assert_eq!(number_of(&mut interpreter, value), 11.0);
+    let getter = eval_expr_result(&mut interpreter, "(function(){ return 13; })").unwrap();
+    let global = interpreter.runtime.global_object;
+    crate::object::define_accessor(&mut interpreter.runtime, global, &key, Some(getter), None)
+        .unwrap();
+    let value = eval_expr_result(&mut interpreter, "readTarget()").unwrap();
+    assert_eq!(number_of(&mut interpreter, value), 13.0);
+}
+
+#[test]
+fn global_load_name_cache_is_invalidated_by_lexical_shadowing() {
+    let mut interpreter = Interpreter::new();
+    warm_global_load_cache(&mut interpreter);
+    let units: Vec<u16> = "TARGET".encode_utf16().collect();
+    let global_env = interpreter.runtime.global_env.expect("ambiente global");
+    crate::env::declare_binding(
+        interpreter.runtime_mut(),
+        global_env,
+        &units,
+        true,
+        true,
+        Value::from_f64(42.0),
+    )
+    .unwrap();
+    let value = eval_expr_result(&mut interpreter, "readTarget()").unwrap();
+    assert_eq!(number_of(&mut interpreter, value), 42.0);
 }

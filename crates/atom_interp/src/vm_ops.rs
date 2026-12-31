@@ -94,9 +94,18 @@ pub(crate) fn resolve_name_from(
     start: CellId,
     units: &[u16],
 ) -> Result<NameResolution, RuntimeError> {
+    resolve_name_from_scoped(interp, start, units).map(|(resolution, _)| resolution)
+}
+
+pub(crate) fn resolve_name_from_scoped(
+    interp: &Interpreter,
+    start: CellId,
+    units: &[u16],
+) -> Result<(NameResolution, bool), RuntimeError> {
     let rt = &interp.runtime;
     let mut current = Some(start);
     let mut guard = 0;
+    let mut saw_with = false;
     while let Some(env_cell) = current {
         if guard > 4096 {
             break;
@@ -106,12 +115,16 @@ pub(crate) fn resolve_name_from(
             break;
         };
         if let Some(with_object) = step.with_object {
+            saw_with = true;
             let key = PropertyKey::from_utf16(units);
             if has_property(rt, with_object, &key) {
-                return Ok(NameResolution::Object {
-                    object: with_object,
-                    key,
-                });
+                return Ok((
+                    NameResolution::Object {
+                        object: with_object,
+                        key,
+                    },
+                    saw_with,
+                ));
             }
         }
         if let Some(snapshot) = step.binding {
@@ -121,18 +134,108 @@ pub(crate) fn resolve_name_from(
                     units_text(units)
                 )));
             }
-            return Ok(NameResolution::Binding(env_cell, snapshot));
+            return Ok((NameResolution::Binding(env_cell, snapshot), saw_with));
         }
         current = step.parent;
     }
     let key = PropertyKey::from_utf16(units);
     if object::has_property(rt, rt.global_object, &key) {
-        return Ok(NameResolution::Object {
-            object: rt.global_object,
-            key,
-        });
+        return Ok((
+            NameResolution::Object {
+                object: rt.global_object,
+                key,
+            },
+            saw_with,
+        ));
     }
-    Ok(NameResolution::Unbound)
+    Ok((NameResolution::Unbound, saw_with))
+}
+
+fn lookup_global_ic(interp: &mut Interpreter, ic: Option<crate::ic::GlobalIc>) -> Option<Value> {
+    let Some(ic) = ic else {
+        interp.runtime.ic_table.global_misses += 1;
+        return None;
+    };
+    if ic.version != interp.runtime.global_version {
+        interp.runtime.ic_table.global_misses += 1;
+        return None;
+    }
+    match atom_objects::object_get_slot(
+        &interp.runtime.heap,
+        interp.runtime.global_object,
+        ic.shape,
+        ic.slot,
+    ) {
+        Some(value) => {
+            interp.runtime.ic_table.global_hits += 1;
+            Some(value)
+        }
+        None => {
+            interp.runtime.ic_table.global_misses += 1;
+            None
+        }
+    }
+}
+
+pub(crate) fn cached_global_value(interp: &mut Interpreter, fn_id: u64, pc: u32) -> Option<Value> {
+    let ic = interp.runtime.ic_table.get_global_ic(fn_id, pc);
+    lookup_global_ic(interp, ic)
+}
+
+pub(crate) fn cached_jit_global_value(
+    interp: &mut Interpreter,
+    fn_id: u64,
+    name_index: u32,
+) -> Option<Value> {
+    let ic = interp.runtime.ic_table.get_jit_global_ic(fn_id, name_index);
+    lookup_global_ic(interp, ic)
+}
+
+fn build_global_ic(
+    interp: &Interpreter,
+    object: Value,
+    key: &PropertyKey,
+) -> Option<crate::ic::GlobalIc> {
+    if object != interp.runtime.global_object {
+        return None;
+    }
+    if object::own_getter(&interp.runtime, object, key).is_some() {
+        return None;
+    }
+    let shape = atom_objects::object_shape_id(&interp.runtime.heap, object)?;
+    let slot = interp.runtime.shapes.find(shape, key)?;
+    Some(crate::ic::GlobalIc {
+        version: interp.runtime.global_version,
+        shape,
+        slot,
+    })
+}
+
+pub(crate) fn cache_global_resolution(
+    interp: &mut Interpreter,
+    function: &std::rc::Rc<FunctionInfo>,
+    pc: u32,
+    object: Value,
+    key: &PropertyKey,
+) {
+    if let Some(ic) = build_global_ic(interp, object, key) {
+        interp.runtime.ic_table.update_global_ic(function, pc, ic);
+    }
+}
+
+pub(crate) fn cache_jit_global_resolution(
+    interp: &mut Interpreter,
+    function: &std::rc::Rc<FunctionInfo>,
+    name_index: u32,
+    object: Value,
+    key: &PropertyKey,
+) {
+    if let Some(ic) = build_global_ic(interp, object, key) {
+        interp
+            .runtime
+            .ic_table
+            .update_jit_global_ic(function, name_index, ic);
+    }
 }
 
 /// Lê uma propriedade, invocando o getter quando houver.
@@ -185,7 +288,10 @@ pub(crate) fn set_property_value(
         object::SetOutcome::Setter(setter) => {
             if object::function_info(&interp.runtime, setter).is_some() {
                 {
-                    let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
+                    let frame = interp
+                        .stack
+                        .top_mut()
+                        .ok_or_else(|| RuntimeError::MissingFrame)?;
                     frame.pending_setter = true;
                     frame.set_internal(INTERNAL_PENDING, value);
                     frame.set_accumulator(value);
@@ -217,28 +323,23 @@ pub(crate) fn execute(
     args: &[u32; 5],
 ) -> Result<(), RuntimeError> {
     match op {
-        Op::LoadName | Op::TypeofName => {
+        Op::LoadName => {
             let function = interp.current_function()?;
-            let units = constant_units_of(&function, pc, args[0])?;
-            if op == Op::TypeofName {
-                let resolution = resolve_name(interp, units)?;
-                let value = match resolution {
-                    NameResolution::Binding(_, snapshot) => snapshot.value,
-                    NameResolution::Object { object, key } => {
-                        get_property_value(interp, object, &key)?
-                    }
-                    NameResolution::Unbound => {
-                        let text = interp.runtime.intern_ascii("undefined")?;
-                        return set_acc(interp, text);
-                    }
-                };
-                let text = interp.runtime.typeof_value(value)?;
-                return set_acc(interp, text);
+            let fn_id = std::rc::Rc::as_ptr(&function) as usize as u64;
+            let pc32 = pc as u32;
+            if let Some(value) = cached_global_value(interp, fn_id, pc32) {
+                return set_acc(interp, value);
             }
-            match resolve_name(interp, units)? {
+            let units = constant_units_of(&function, pc, args[0])?;
+            let start = current_env(interp)?;
+            let (resolution, saw_with) = resolve_name_from_scoped(interp, start, units)?;
+            match resolution {
                 NameResolution::Binding(_, snapshot) => set_acc(interp, snapshot.value),
                 NameResolution::Object { object, key } => {
                     let value = get_property_value(interp, object, &key)?;
+                    if !saw_with && object == interp.runtime.global_object {
+                        cache_global_resolution(interp, &function, pc32, object, &key);
+                    }
                     set_acc(interp, value)
                 }
                 NameResolution::Unbound => Err(RuntimeError::ReferenceError(format!(
@@ -246,6 +347,21 @@ pub(crate) fn execute(
                     units_text(units)
                 ))),
             }
+        }
+        Op::TypeofName => {
+            let function = interp.current_function()?;
+            let units = constant_units_of(&function, pc, args[0])?;
+            let resolution = resolve_name(interp, units)?;
+            let value = match resolution {
+                NameResolution::Binding(_, snapshot) => snapshot.value,
+                NameResolution::Object { object, key } => get_property_value(interp, object, &key)?,
+                NameResolution::Unbound => {
+                    let text = interp.runtime.intern_ascii("undefined")?;
+                    return set_acc(interp, text);
+                }
+            };
+            let text = interp.runtime.typeof_value(value)?;
+            set_acc(interp, text)
         }
         Op::StoreName => {
             let function = interp.current_function()?;
@@ -377,7 +493,10 @@ pub(crate) fn execute(
         Op::PushScope => {
             let parent = current_env(interp)?;
             let new_env = env::create_env(&mut interp.runtime, Some(parent), false, None)?;
-            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
+            let frame = interp
+                .stack
+                .top_mut()
+                .ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_env(Some(new_env));
             frame.scope_depth = frame.scope_depth.saturating_add(1);
             Ok(())
@@ -388,7 +507,10 @@ pub(crate) fn execute(
             let count = args[1] as usize;
             let new_env =
                 env::create_env_slots(&mut interp.runtime, Some(parent), false, None, key, count)?;
-            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
+            let frame = interp
+                .stack
+                .top_mut()
+                .ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_env(Some(new_env));
             frame.scope_depth = frame.scope_depth.saturating_add(1);
             Ok(())
@@ -467,7 +589,10 @@ pub(crate) fn execute(
             set_acc(interp, value)
         }
         Op::PopScope | Op::PopWith => {
-            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
+            let frame = interp
+                .stack
+                .top_mut()
+                .ok_or_else(|| RuntimeError::MissingFrame)?;
             let current = frame.env();
             let parent = current.and_then(|cell| env::parent_of(&interp.runtime, cell));
             frame.set_env(parent);
@@ -482,7 +607,10 @@ pub(crate) fn execute(
             let parent = current_env(interp)?;
             let new_env =
                 env::create_env(&mut interp.runtime, Some(parent), false, Some(object_value))?;
-            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
+            let frame = interp
+                .stack
+                .top_mut()
+                .ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_env(Some(new_env));
             frame.scope_depth = frame.scope_depth.saturating_add(1);
             Ok(())
@@ -615,7 +743,10 @@ pub(crate) fn collect_array(
 
 fn super_call(interp: &mut Interpreter, values: &[Value]) -> Result<(), RuntimeError> {
     let (callee, new_target, current_this) = {
-        let frame = interp.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
+        let frame = interp
+            .stack
+            .top()
+            .ok_or_else(|| RuntimeError::MissingFrame)?;
         (frame.callee(), frame.new_target(), frame.this())
     };
     if !current_this.is_empty() && callee.is_undefined() {
@@ -638,7 +769,10 @@ fn super_call(interp: &mut Interpreter, values: &[Value]) -> Result<(), RuntimeE
             || object::host_native_id(&interp.runtime, super_ctor).is_some()
         {
             let value = interp.invoke_callable(super_ctor, Value::UNDEFINED, values, true)?;
-            let frame = interp.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
+            let frame = interp
+                .stack
+                .top()
+                .ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_this(value);
             set_acc(interp, value)?;
             return Ok(());
@@ -658,7 +792,10 @@ fn super_call(interp: &mut Interpreter, values: &[Value]) -> Result<(), RuntimeE
         let this_object = alloc_object_with_proto(&mut interp.runtime, proto)?;
         let this_guard = interp.runtime.roots.pin(this_object);
         {
-            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
+            let frame = interp
+                .stack
+                .top_mut()
+                .ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.pending_super = true;
             frame.set_internal(INTERNAL_RESERVED, this_object);
         }

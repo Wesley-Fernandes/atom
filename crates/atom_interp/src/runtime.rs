@@ -95,6 +95,12 @@ pub(crate) struct Runtime {
     pub(crate) next_symbol_id: u64,
     pub(crate) global_object: Value,
     pub(crate) global_env: Option<CellId>,
+    /// Versão do ambiente/objeto global para invalidar caches de resolução de
+    /// nomes por instrução (T1.7).
+    pub(crate) global_version: u64,
+    /// Profundidade de `eval` direto ativo; declarações dinâmicas dentro de
+    /// `eval` também invalidam os caches de nomes.
+    pub(crate) eval_depth: u32,
     pub(crate) stdout_buf: BufWriter<Stdout>,
     pins: Vec<RootGuard>,
 }
@@ -151,6 +157,8 @@ impl Runtime {
             next_symbol_id: 1,
             global_object: Value::UNDEFINED,
             global_env: None,
+            global_version: 0,
+            eval_depth: 0,
             stdout_buf: BufWriter::with_capacity(64 * 1024, std::io::stdout()),
             pins: Vec::new(),
         };
@@ -160,6 +168,12 @@ impl Runtime {
 
     pub(crate) fn flush_stdout(&mut self) {
         let _ = self.stdout_buf.flush();
+    }
+
+    /// Invalida caches de resolução de nomes globais.
+    #[inline]
+    pub(crate) fn bump_global_version(&mut self) {
+        self.global_version = self.global_version.wrapping_add(1);
     }
 
     /// Devolve o objeto backing de um builtin, se a célula ainda for um

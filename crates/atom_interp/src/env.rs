@@ -232,6 +232,9 @@ pub(crate) fn declare_binding(
             mutable,
         },
     );
+    if Some(env) == rt.global_env || rt.eval_depth > 0 {
+        rt.bump_global_version();
+    }
     Ok(())
 }
 
@@ -244,8 +247,9 @@ pub(crate) fn set_binding_value(
     let Some(data) = env_data_mut(rt, env) else {
         return Err(RuntimeError::TypeError("ambiente inv�lido".to_string()));
     };
-    if let Some(binding) = data.bindings.get_mut(name) {
+    let inserted = if let Some(binding) = data.bindings.get_mut(name) {
         binding.value = value;
+        false
     } else {
         data.bindings.insert(
             name.to_vec(),
@@ -255,6 +259,10 @@ pub(crate) fn set_binding_value(
                 mutable: true,
             },
         );
+        true
+    };
+    if inserted && (Some(env) == rt.global_env || rt.eval_depth > 0) {
+        rt.bump_global_version();
     }
     Ok(())
 }
