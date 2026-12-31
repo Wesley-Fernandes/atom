@@ -75,7 +75,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
 
 ## Fase 1: correções da base atual
 
-- [ ] **T1.1: teste da recompilação**
+- [x] **T1.1: teste da recompilação**
   - Problema: o cache do JIT guarda uma assinatura de tipos por função e recompila quando ela muda.
   - Onde: `atom_interp/src/jit.rs` (`compiled_for`) e os testes do crate.
   - Fazer: teste que chama a mesma função 1.000 vezes alternando número e string no segundo argumento e conta `JitStats.compiled`.
@@ -88,7 +88,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: a mesma chamada gera a mesma assinatura pelos três caminhos.
   - Teste: unitário da função e de chamada com argumento faltando.
 
-- [ ] **T1.3: cache por assinatura**
+- [x] **T1.3: cache por assinatura**
   - Fazer: chave `(função, assinatura)` com limite pequeno (ex.: 2); passou do limite, compilar uma versão toda `Value` e ficar nela. Falha de compilação também fica em cache.
   - Pronto quando: o teste T1.1 mostra no máximo 3 compilações.
   - Teste: T1.1, mais um que confirma o resultado correto com os tipos alternados.

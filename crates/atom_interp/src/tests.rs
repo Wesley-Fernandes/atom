@@ -653,6 +653,283 @@ fn jit_writes_feedback_cached_property() {
 }
 
 #[test]
+fn jit_recompilation_is_bounded_when_argument_types_alternate() {
+    let mut child_builder = BytecodeBuilder::new("jit_alternating_arg");
+    child_builder.param_count = 2;
+    child_builder.has_env = false;
+    child_builder.uses_arguments = false;
+    child_builder.emit(Op::LoadArg, &[0]);
+    child_builder.emit(Op::LoadArg, &[1]);
+    child_builder.emit(Op::Return, &[]);
+    let child = Rc::new(child_builder.finish(vec![]));
+
+    let mut parent = BytecodeBuilder::new("jit_alternating_caller");
+    let child_index = parent.add_function(child);
+    let number = parent.number_constant(7.0);
+    let text = parent.string_constant("alternating");
+    let feedback = parent.alloc_feedback();
+    let callee = parent.alloc_reg();
+    let this = parent.alloc_reg();
+    let first = parent.alloc_reg();
+    let second = parent.alloc_reg();
+    parent.emit(Op::CreateClosure, &[child_index]);
+    parent.emit(Op::StoreReg, &[u32::from(callee)]);
+    parent.emit(Op::LoadUndefined, &[]);
+    parent.emit(Op::StoreReg, &[u32::from(this)]);
+    parent.emit(Op::LoadConst, &[number]);
+    parent.emit(Op::StoreReg, &[u32::from(first)]);
+    for index in 0..1_000u32 {
+        parent.emit(Op::LoadConst, &[if index % 2 == 0 { number } else { text }]);
+        parent.emit(Op::StoreReg, &[u32::from(second)]);
+        parent.emit(
+            Op::Call,
+            &[
+                u32::from(callee),
+                u32::from(this),
+                u32::from(first),
+                2,
+                u32::from(feedback),
+            ],
+        );
+    }
+    parent.emit(Op::Return, &[]);
+    let parent = Rc::new(parent.finish(vec![]));
+
+    let mut interpreter = Interpreter::new();
+    let result = interpreter
+        .run(parent)
+        .expect("chama função alternando tipos");
+    let units = string_units(interpreter.heap(), result).expect("retorno string");
+    assert_eq!(String::from_utf16(&units).expect("UTF-16"), "alternating");
+    let stats = interpreter.jit_stats();
+    assert!(stats.compile_attempts <= 3, "recompilou demais: {stats:?}");
+    assert!(stats.compiled <= 3, "compilações demais: {stats:?}");
+}
+
+#[test]
+fn jit_alternating_types_keep_correct_results() {
+    let mut child_builder = BytecodeBuilder::new("jit_alternating_result");
+    child_builder.param_count = 2;
+    child_builder.has_env = false;
+    child_builder.uses_arguments = false;
+    child_builder.emit(Op::LoadArg, &[0]);
+    child_builder.emit(Op::LoadArg, &[1]);
+    child_builder.emit(Op::Return, &[]);
+    let child = Rc::new(child_builder.finish(vec![]));
+
+    let mut number_caller = BytecodeBuilder::new("call_with_number");
+    let child_index = number_caller.add_function(child.clone());
+    let number = number_caller.number_constant(11.0);
+    let feedback = number_caller.alloc_feedback();
+    let callee = number_caller.alloc_reg();
+    let this = number_caller.alloc_reg();
+    let first = number_caller.alloc_reg();
+    let second = number_caller.alloc_reg();
+    number_caller.emit(Op::CreateClosure, &[child_index]);
+    number_caller.emit(Op::StoreReg, &[u32::from(callee)]);
+    number_caller.emit(Op::LoadUndefined, &[]);
+    number_caller.emit(Op::StoreReg, &[u32::from(this)]);
+    number_caller.emit(Op::LoadConst, &[number]);
+    number_caller.emit(Op::StoreReg, &[u32::from(first)]);
+    number_caller.emit(Op::LoadConst, &[number]);
+    number_caller.emit(Op::StoreReg, &[u32::from(second)]);
+    number_caller.emit(
+        Op::Call,
+        &[
+            u32::from(callee),
+            u32::from(this),
+            u32::from(first),
+            2,
+            u32::from(feedback),
+        ],
+    );
+    number_caller.emit(Op::Return, &[]);
+    let number_caller = Rc::new(number_caller.finish(vec![]));
+
+    let mut text_caller = BytecodeBuilder::new("call_with_string");
+    let child_index = text_caller.add_function(child);
+    let number = text_caller.number_constant(11.0);
+    let text = text_caller.string_constant("alternating-result");
+    let feedback = text_caller.alloc_feedback();
+    let callee = text_caller.alloc_reg();
+    let this = text_caller.alloc_reg();
+    let first = text_caller.alloc_reg();
+    let second = text_caller.alloc_reg();
+    text_caller.emit(Op::CreateClosure, &[child_index]);
+    text_caller.emit(Op::StoreReg, &[u32::from(callee)]);
+    text_caller.emit(Op::LoadUndefined, &[]);
+    text_caller.emit(Op::StoreReg, &[u32::from(this)]);
+    text_caller.emit(Op::LoadConst, &[number]);
+    text_caller.emit(Op::StoreReg, &[u32::from(first)]);
+    text_caller.emit(Op::LoadConst, &[text]);
+    text_caller.emit(Op::StoreReg, &[u32::from(second)]);
+    text_caller.emit(
+        Op::Call,
+        &[
+            u32::from(callee),
+            u32::from(this),
+            u32::from(first),
+            2,
+            u32::from(feedback),
+        ],
+    );
+    text_caller.emit(Op::Return, &[]);
+    let text_caller = Rc::new(text_caller.finish(vec![]));
+
+    let mut interpreter = Interpreter::new();
+    for _ in 0..3 {
+        assert_eq!(
+            interpreter
+                .run(number_caller.clone())
+                .expect("retorno numérico"),
+            Value::from_i32(11)
+        );
+        let text = interpreter
+            .run(text_caller.clone())
+            .expect("retorno string");
+        let units = string_units(interpreter.heap(), text).expect("string retornada");
+        assert_eq!(
+            String::from_utf16(&units).expect("UTF-16"),
+            "alternating-result"
+        );
+    }
+}
+
+#[test]
+fn jit_signature_limit_falls_back_to_generic_value_and_caches_failure() {
+    let mut child_builder = BytecodeBuilder::new("jit_three_signatures");
+    child_builder.param_count = 2;
+    child_builder.has_env = false;
+    child_builder.uses_arguments = false;
+    child_builder.emit(Op::LoadArg, &[0]);
+    child_builder.emit(Op::LoadArg, &[1]);
+    child_builder.emit(Op::Return, &[]);
+    let child = Rc::new(child_builder.finish(vec![]));
+
+    let mut parent = BytecodeBuilder::new("jit_three_signatures_caller");
+    let child_index = parent.add_function(child.clone());
+    let number = parent.number_constant(7.0);
+    let text = parent.string_constant("alternating");
+    let feedback = parent.alloc_feedback();
+    let callee = parent.alloc_reg();
+    let this = parent.alloc_reg();
+    let first = parent.alloc_reg();
+    let second = parent.alloc_reg();
+    parent.emit(Op::CreateClosure, &[child_index]);
+    parent.emit(Op::StoreReg, &[u32::from(callee)]);
+    parent.emit(Op::LoadUndefined, &[]);
+    parent.emit(Op::StoreReg, &[u32::from(this)]);
+    for (first_const, second_const) in [
+        (number, number),
+        (number, text),
+        (text, number),
+        (number, number),
+        (number, number),
+    ] {
+        parent.emit(Op::LoadConst, &[first_const]);
+        parent.emit(Op::StoreReg, &[u32::from(first)]);
+        parent.emit(Op::LoadConst, &[second_const]);
+        parent.emit(Op::StoreReg, &[u32::from(second)]);
+        parent.emit(
+            Op::Call,
+            &[
+                u32::from(callee),
+                u32::from(this),
+                u32::from(first),
+                2,
+                u32::from(feedback),
+            ],
+        );
+    }
+    parent.emit(Op::Return, &[]);
+    let parent = Rc::new(parent.finish(vec![]));
+
+    let mut interpreter = Interpreter::new();
+    assert_eq!(
+        interpreter.run(parent.clone()).expect("três assinaturas"),
+        Value::from_i32(7)
+    );
+    let first = interpreter.jit_stats();
+    assert!(
+        first.compile_attempts <= 4,
+        "limite de assinaturas não segurou: {first:?}"
+    );
+    assert_eq!(
+        interpreter.run(parent).expect("repetição genérica"),
+        Value::from_i32(7)
+    );
+    assert_eq!(
+        interpreter.jit_stats().compile_attempts,
+        first.compile_attempts,
+        "versão genérica deveria ficar em cache"
+    );
+
+    let mut inner_builder = BytecodeBuilder::new("jit_unsupported_inner");
+    inner_builder.emit(Op::LoadUndefined, &[]);
+    inner_builder.emit(Op::Return, &[]);
+    let inner = Rc::new(inner_builder.finish(vec![]));
+    let mut failing_builder = BytecodeBuilder::new("jit_failing_compile");
+    failing_builder.has_env = false;
+    failing_builder.uses_arguments = false;
+    let inner_index = failing_builder.add_function(inner);
+    failing_builder.emit(Op::CreateClosure, &[inner_index]);
+    failing_builder.emit(Op::Return, &[]);
+    let failing = Rc::new(failing_builder.finish(vec![]));
+    let mut closure_builder = BytecodeBuilder::new("make_failing_closure");
+    let failing_index = closure_builder.add_function(failing);
+    closure_builder.emit(Op::CreateClosure, &[failing_index]);
+    closure_builder.emit(Op::Return, &[]);
+    let failing_value = interpreter
+        .run(finish(closure_builder))
+        .expect("cria função com opcode não suportado");
+    let global = interpreter.runtime.global_object;
+    crate::object::define_own_data(
+        &mut interpreter.runtime,
+        global,
+        &atom_objects::PropertyKey::from_utf8("jitFailingTarget"),
+        failing_value,
+    )
+    .expect("define alvo não compilável");
+
+    let mut failing_caller = BytecodeBuilder::new("jit_failing_caller");
+    let name = failing_caller.string_constant("jitFailingTarget");
+    let failing_feedback = failing_caller.alloc_feedback();
+    let callee = failing_caller.alloc_reg();
+    let this = failing_caller.alloc_reg();
+    let arg = failing_caller.alloc_reg();
+    let seven = failing_caller.number_constant(7.0);
+    failing_caller.emit(Op::LoadName, &[name]);
+    failing_caller.emit(Op::StoreReg, &[u32::from(callee)]);
+    failing_caller.emit(Op::LoadUndefined, &[]);
+    failing_caller.emit(Op::StoreReg, &[u32::from(this)]);
+    failing_caller.emit(Op::LoadConst, &[seven]);
+    failing_caller.emit(Op::StoreReg, &[u32::from(arg)]);
+    failing_caller.emit(
+        Op::Call,
+        &[
+            u32::from(callee),
+            u32::from(this),
+            u32::from(arg),
+            1,
+            u32::from(failing_feedback),
+        ],
+    );
+    failing_caller.emit(Op::Return, &[]);
+    let failing_caller = Rc::new(failing_caller.finish(vec![]));
+
+    let before = interpreter.jit_stats().compile_attempts;
+    assert!(interpreter.run(failing_caller.clone()).is_ok());
+    let after_first = interpreter.jit_stats().compile_attempts;
+    assert!(after_first > before, "compilação falha deveria ser tentada");
+    assert!(interpreter.run(failing_caller).is_ok());
+    assert_eq!(
+        interpreter.jit_stats().compile_attempts,
+        after_first,
+        "falha de compilação deveria ficar em cache"
+    );
+}
+
+#[test]
 fn jit_argument_classification_is_unique_and_missing_is_value() {
     use atom_jit::SlotKind;
 

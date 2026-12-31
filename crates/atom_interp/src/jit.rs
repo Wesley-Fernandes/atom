@@ -62,20 +62,31 @@ const MAX_DIRECT_DEPTH: usize = 256;
 /// Argumentos que cabem em buffers da pilha nativa sem alocar `Vec`.
 const INLINE_JIT_ARGS: usize = 8;
 
+/// Quantas assinaturas especializadas cada função mantém antes de cair na
+/// versão genérica `Value`.
+const MAX_SIGNATURE_VARIANTS: usize = 2;
+
 /// Contadores da integração JIT para diagnóstico e testes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JitStats {
     pub compiled: u64,
+    /// Tentativas de compilação, inclusive as que falham (a falha fica em cache).
+    pub compile_attempts: u64,
     pub executed: u64,
     pub fallbacks: u64,
     pub osr_compiled: u64,
     pub osr_executed: u64,
 }
 
-struct JitEntry {
-    function: Rc<FunctionInfo>,
+struct JitVariant {
     arg_kinds: Rc<[SlotKind]>,
     compiled: Option<Rc<CompiledJitFunction>>,
+}
+
+struct JitEntry {
+    function: Rc<FunctionInfo>,
+    variants: Vec<JitVariant>,
+    generic_only: bool,
 }
 
 enum OsrState {
@@ -180,15 +191,35 @@ impl JitCache {
         {
             return compiled.clone();
         }
-        let (arg_kinds_rc, compiled) = if let Some(entry) = self.entries.get(&key)
-            && Rc::ptr_eq(&entry.function, function)
-            && entry.arg_kinds.as_ref() == arg_kinds
+        let requested: Rc<[SlotKind]> = Rc::from(arg_kinds);
+        let mut entry = match self.entries.remove(&key) {
+            Some(entry) if Rc::ptr_eq(&entry.function, function) => entry,
+            _ => JitEntry {
+                function: function.clone(),
+                variants: Vec::new(),
+                generic_only: false,
+            },
+        };
+        let (compiled, variant_kinds) = if entry.generic_only {
+            let variant = &entry.variants[0];
+            (variant.compiled.clone(), requested)
+        } else if let Some(variant) = entry
+            .variants
+            .iter()
+            .find(|variant| variant.arg_kinds.as_ref() == arg_kinds)
         {
-            (entry.arg_kinds.clone(), entry.compiled.clone())
+            (variant.compiled.clone(), requested)
         } else {
+            let to_compile = if entry.variants.len() < MAX_SIGNATURE_VARIANTS {
+                requested.clone()
+            } else {
+                entry.generic_only = true;
+                entry.variants.clear();
+                Rc::from(vec![SlotKind::Value; arg_kinds.len()])
+            };
             let compiled = match self
                 .compiler
-                .compile_baseline_with_arg_kinds(function, arg_kinds)
+                .compile_baseline_with_arg_kinds(function, &to_compile)
             {
                 Ok(code) => {
                     self.stats.compiled += 1;
@@ -199,18 +230,15 @@ impl JitCache {
                     None
                 }
             };
-            let arg_kinds_rc: Rc<[SlotKind]> = Rc::from(arg_kinds);
-            self.entries.insert(
-                key,
-                JitEntry {
-                    function: function.clone(),
-                    arg_kinds: arg_kinds_rc.clone(),
-                    compiled: compiled.clone(),
-                },
-            );
-            (arg_kinds_rc, compiled)
+            self.stats.compile_attempts += 1;
+            entry.variants.push(JitVariant {
+                arg_kinds: to_compile,
+                compiled: compiled.clone(),
+            });
+            (compiled, requested)
         };
-        self.last_compiled = Some((key, function.clone(), arg_kinds_rc, compiled.clone()));
+        self.entries.insert(key, entry);
+        self.last_compiled = Some((key, function.clone(), variant_kinds, compiled.clone()));
         compiled
     }
 }
@@ -453,11 +481,11 @@ impl JitHost for InterpJitHost<'_> {
         };
         // O IC só contém shapes sem acessores (validado na inserção pelo
         // interpretador); o hit não precisa reconsultar a ShapeTable.
-        let cached_slot = self
-            .interp
-            .runtime
-            .ic_table
-            .lookup_prop(fn_id, feedback_slot as u16, shape);
+        let cached_slot =
+            self.interp
+                .runtime
+                .ic_table
+                .lookup_prop(fn_id, feedback_slot as u16, shape);
         let Some(value) = cached_slot.and_then(|slot| {
             atom_objects::object_get_slot(&self.interp.runtime.heap, object, shape, slot)
         }) else {
@@ -563,11 +591,11 @@ impl JitHost for InterpJitHost<'_> {
             self.interp.runtime.ic_table.prop_misses += 1;
             return Err(JitCallFailure::Fallback);
         };
-        let cached_slot = self
-            .interp
-            .runtime
-            .ic_table
-            .lookup_prop(fn_id, feedback_slot as u16, shape);
+        let cached_slot =
+            self.interp
+                .runtime
+                .ic_table
+                .lookup_prop(fn_id, feedback_slot as u16, shape);
         let Some(slot) = cached_slot else {
             self.interp.runtime.ic_table.prop_misses += 1;
             return Err(JitCallFailure::Fallback);
@@ -634,7 +662,9 @@ impl JitHost for InterpJitHost<'_> {
             .iter()
             .map(|raw| Value::from_i32(*raw as i32))
             .collect();
-        let target = self.interp.direct_target_for(callee_bits, callee, &values)?;
+        let target = self
+            .interp
+            .direct_target_for(callee_bits, callee, &values)?;
         let compiled = &target.compiled;
         let frame_size = (((compiled.register_count * 8) + 15) & !15) as u32;
         let arg_disp = ((1 + usize::from(target.info.reg_count)) * 8) as u32;
@@ -757,16 +787,16 @@ impl Interpreter {
         }
         let required = JitCompiler::required_arg_slots(&info);
         let arg_kinds: Vec<SlotKind> = (0..required)
-            .map(|index| {
-                jit_arg_kind(
-                    args.get(index)
-                        .copied()
-                        .unwrap_or(Value::UNDEFINED),
-                )
-            })
+            .map(|index| jit_arg_kind(args.get(index).copied().unwrap_or(Value::UNDEFINED)))
             .collect();
         let compiled = self.jit.compiled_for(&info, &arg_kinds)?;
-        if compiled.uses_runtime || compiled.return_kind != SlotKind::Int32 {
+        if compiled.uses_runtime
+            || compiled.return_kind != SlotKind::Int32
+            || compiled
+                .arg_kinds
+                .iter()
+                .any(|kind| *kind != SlotKind::Int32)
+        {
             return None;
         }
         if args.len() < compiled.arg_slots {
@@ -818,13 +848,9 @@ impl Interpreter {
             &mut heap_regs[..]
         };
         for index in 0..arg_count {
-            regs[1 + reg_count + index] = i64::from(
-                args[index]
-                    .as_int32()
-                    .ok_or_else(|| {
-                        RuntimeError::TypeError("argumento JIT int32 inválido".to_string())
-                    })?,
-            );
+            regs[1 + reg_count + index] = i64::from(args[index].as_int32().ok_or_else(|| {
+                RuntimeError::TypeError("argumento JIT int32 inválido".to_string())
+            })?);
         }
         if self.jit.direct_depth >= MAX_DIRECT_DEPTH {
             return Err(RuntimeError::StackOverflow);
