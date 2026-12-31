@@ -181,7 +181,7 @@ pub trait JitHost {
         feedback_slot: u32,
     ) -> Result<(), JitCallFailure>;
     /// Procura o alvo compilado para preencher o cache do `call` inline.
-    fn lookup_call(&mut self, _callee_bits: u64) -> Option<JitCallTarget> {
+    fn lookup_call(&mut self, _callee_bits: u64, _args: &[i64]) -> Option<JitCallTarget> {
         None
     }
     /// Carrega uma constante por índice devolvendo bits de `Value`.
@@ -400,7 +400,7 @@ unsafe extern "C" fn host_call(ctx: *mut c_void, request: *mut JitCallRequest) -
             req.out = out;
             if req.want_raw_return == 0
                 && !req.data_ptr.is_null()
-                && let Some(target) = cell.host.lookup_call(req.callee)
+                && let Some(target) = cell.host.lookup_call(req.callee, raw_args)
             {
                 let packed = u64::from(target.frame_size) | (u64::from(target.arg_disp) << 32);
                 let base = unsafe { req.data_ptr.add(req.cache_slot as usize * 5) };

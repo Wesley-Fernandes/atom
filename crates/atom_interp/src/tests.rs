@@ -653,6 +653,94 @@ fn jit_writes_feedback_cached_property() {
 }
 
 #[test]
+fn jit_argument_classification_is_unique_and_missing_is_value() {
+    use atom_jit::SlotKind;
+
+    assert_eq!(
+        crate::jit::jit_arg_kind(Value::from_i32(42)),
+        SlotKind::Int32
+    );
+    assert_eq!(crate::jit::jit_arg_kind(Value::TRUE), SlotKind::Bool);
+    assert_eq!(crate::jit::jit_arg_kind(Value::FALSE), SlotKind::Bool);
+    assert_eq!(crate::jit::jit_arg_kind(Value::UNDEFINED), SlotKind::Value);
+    assert_eq!(crate::jit::jit_arg_kind(Value::NULL), SlotKind::Value);
+    assert_eq!(
+        crate::jit::jit_arg_kind(Value::from_f64(1.5)),
+        SlotKind::Value
+    );
+}
+
+#[test]
+fn jit_missing_argument_keeps_undefined_semantics() {
+    let mut interpreter = Interpreter::new();
+    let mut child_builder = BytecodeBuilder::new("jit_missing_arg_target");
+    child_builder.param_count = 2;
+    child_builder.has_env = false;
+    child_builder.uses_arguments = false;
+    child_builder.emit(Op::LoadArg, &[0]);
+    child_builder.emit(Op::LoadArg, &[1]);
+    child_builder.emit(Op::Return, &[]);
+    let child = Rc::new(child_builder.finish(vec![]));
+
+    let mut closure_builder = BytecodeBuilder::new("create_jit_missing_arg_target");
+    let child_index = closure_builder.add_function(child);
+    closure_builder.emit(Op::CreateClosure, &[child_index]);
+    closure_builder.emit(Op::Return, &[]);
+    let target = interpreter
+        .run(finish(closure_builder))
+        .expect("cria alvo com dois parâmetros");
+    let global = interpreter.runtime.global_object;
+    crate::object::define_own_data(
+        &mut interpreter.runtime,
+        global,
+        &atom_objects::PropertyKey::from_utf8("jitMissingArgTarget"),
+        target,
+    )
+    .expect("define alvo global");
+
+    let mut builder = BytecodeBuilder::new("jit_missing_arg_caller");
+    let name = builder.string_constant("jitMissingArgTarget");
+    let five = builder.number_constant(5.0);
+    let feedback = builder.alloc_feedback();
+    let callee = builder.alloc_reg();
+    let this = builder.alloc_reg();
+    let arg = builder.alloc_reg();
+    builder.emit(Op::LoadName, &[name]);
+    builder.emit(Op::StoreReg, &[u32::from(callee)]);
+    builder.emit(Op::LoadUndefined, &[]);
+    builder.emit(Op::StoreReg, &[u32::from(this)]);
+    builder.emit(Op::LoadConst, &[five]);
+    builder.emit(Op::StoreReg, &[u32::from(arg)]);
+    builder.emit(
+        Op::Call,
+        &[
+            u32::from(callee),
+            u32::from(this),
+            u32::from(arg),
+            1,
+            u32::from(feedback),
+        ],
+    );
+    builder.emit(Op::Return, &[]);
+    let caller = Rc::new(builder.finish(vec![]));
+
+    for attempt in 0..2 {
+        assert_eq!(
+            interpreter
+                .run(caller.clone())
+                .expect("chama função com argumento faltando"),
+            Value::UNDEFINED,
+            "argumento ausente deveria ser undefined na chamada {attempt}"
+        );
+    }
+    let stats = interpreter.jit_stats();
+    assert!(
+        stats.compiled <= 2,
+        "assinatura não deve mudar entre caminhos: {stats:?}"
+    );
+}
+
+#[test]
 fn executes_numeric_operators_and_bitwise_shifts() {
     let mut builder = BytecodeBuilder::new("ops");
     let register = builder.alloc_reg();

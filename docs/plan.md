@@ -82,7 +82,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: o teste falha no código atual. Guardar junto com a T1.3 no mesmo commit se a regra de não commitar teste falhando exigir.
   - Atenção: fora do Windows a compilação falha, então contar tentativas, não só sucessos.
 
-- [ ] **T1.2: uma só classificação de argumentos**
+- [x] **T1.2: uma só classificação de argumentos**
   - Problema: `direct_target_for` e `lookup_call` completam argumentos ausentes como `Int32`; `try_jit_top_frame` trata `undefined` como `Value`.
   - Fazer: uma função única que recebe o valor e devolve o tipo, usada nos três pontos. Ausente é `Value`.
   - Pronto quando: a mesma chamada gera a mesma assinatura pelos três caminhos.

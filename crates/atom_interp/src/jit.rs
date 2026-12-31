@@ -29,6 +29,30 @@ struct DirectTarget {
     fn_ctx: u64,
 }
 
+/// Classificação única dos argumentos para a assinatura do JIT.
+///
+/// Argumentos ausentes chegam como `undefined` e caem em `SlotKind::Value`.
+#[inline]
+pub(crate) fn jit_arg_kind(value: Value) -> SlotKind {
+    if value.is_int32() {
+        SlotKind::Int32
+    } else if value.as_bool().is_some() {
+        SlotKind::Bool
+    } else {
+        SlotKind::Value
+    }
+}
+
+fn args_match_compiled(compiled: &CompiledJitFunction, args: &[Value]) -> bool {
+    let required = compiled.arg_slots;
+    args.len() >= required
+        && args
+            .iter()
+            .take(required)
+            .zip(compiled.arg_kinds.iter())
+            .all(|(value, kind)| jit_arg_kind(*value) == *kind)
+}
+
 /// Execuções do corpo antes de tentar compilar uma região OSR.
 const OSR_THRESHOLD: u32 = 64;
 
@@ -115,9 +139,13 @@ impl JitCache {
         }
     }
 
-    fn last_call_for(&self, callee_bits: u64) -> Option<DirectTarget> {
+    fn last_call_for(&self, callee_bits: u64, args: &[Value]) -> Option<DirectTarget> {
         match &self.last_call {
-            Some(target) if target.callee_bits == callee_bits && !target.compiled.uses_property => {
+            Some(target)
+                if target.callee_bits == callee_bits
+                    && !target.compiled.uses_property
+                    && args_match_compiled(&target.compiled, args) =>
+            {
                 Some(target.clone())
             }
             _ => None,
@@ -253,17 +281,6 @@ impl JitHost for InterpJitHost<'_> {
                 return Err(JitCallFailure::Abort);
             }
         };
-        match self.interp.try_call_jit_direct_raw(callee, this, args) {
-            Ok(Some(number)) => {
-                *out = i64::from(number);
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(error) => {
-                self.error = Some(error);
-                return Err(JitCallFailure::Abort);
-            }
-        }
         let mut inline = [Value::UNDEFINED; 8];
         let heap;
         let values: &[Value] = if args.len() <= inline.len() {
@@ -278,6 +295,17 @@ impl JitHost for InterpJitHost<'_> {
                 .collect::<Vec<_>>();
             &heap
         };
+        match self.interp.try_call_jit_direct_raw(callee, this, values) {
+            Ok(Some(number)) => {
+                *out = i64::from(number);
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.error = Some(error);
+                return Err(JitCallFailure::Abort);
+            }
+        }
         match self.interp.invoke_callable_from_jit(callee, this, values) {
             Ok(value) => match value.as_int32() {
                 Some(number) => {
@@ -600,9 +628,13 @@ impl JitHost for InterpJitHost<'_> {
         )))
     }
 
-    fn lookup_call(&mut self, callee_bits: u64) -> Option<JitCallTarget> {
+    fn lookup_call(&mut self, callee_bits: u64, args: &[i64]) -> Option<JitCallTarget> {
         let callee = Value::from_bits(callee_bits).ok()?;
-        let target = self.interp.direct_target_for(callee_bits, callee)?;
+        let values: Vec<Value> = args
+            .iter()
+            .map(|raw| Value::from_i32(*raw as i32))
+            .collect();
+        let target = self.interp.direct_target_for(callee_bits, callee, &values)?;
         let compiled = &target.compiled;
         let frame_size = (((compiled.register_count * 8) + 15) & !15) as u32;
         let arg_disp = ((1 + usize::from(target.info.reg_count)) * 8) as u32;
@@ -699,11 +731,16 @@ impl Interpreter {
     }
 
     /// Resolve o alvo de chamada direta e registra o handle de contexto.
-    fn direct_target_for(&mut self, callee_bits: u64, function: Value) -> Option<DirectTarget> {
+    fn direct_target_for(
+        &mut self,
+        callee_bits: u64,
+        function: Value,
+        args: &[Value],
+    ) -> Option<DirectTarget> {
         if !self.jit.enabled {
             return None;
         }
-        if let Some(target) = self.jit.last_call_for(callee_bits) {
+        if let Some(target) = self.jit.last_call_for(callee_bits, args) {
             return Some(target);
         }
         let info = crate::object::function_info(&self.runtime, function)?;
@@ -718,9 +755,21 @@ impl Interpreter {
         {
             return None;
         }
-        let arg_kinds = vec![SlotKind::Int32; JitCompiler::required_arg_slots(&info)];
+        let required = JitCompiler::required_arg_slots(&info);
+        let arg_kinds: Vec<SlotKind> = (0..required)
+            .map(|index| {
+                jit_arg_kind(
+                    args.get(index)
+                        .copied()
+                        .unwrap_or(Value::UNDEFINED),
+                )
+            })
+            .collect();
         let compiled = self.jit.compiled_for(&info, &arg_kinds)?;
         if compiled.uses_runtime || compiled.return_kind != SlotKind::Int32 {
+            return None;
+        }
+        if args.len() < compiled.arg_slots {
             return None;
         }
         let env = self.read_closure_env(function);
@@ -742,23 +791,20 @@ impl Interpreter {
         &mut self,
         function: Value,
         _this: Value,
-        args: &[i64],
+        args: &[Value],
     ) -> Result<Option<i32>, RuntimeError> {
         if !self.jit.enabled {
             return Ok(None);
         }
         let callee_bits = function.to_bits();
-        let Some(target) = self.direct_target_for(callee_bits, function) else {
+        let Some(target) = self.direct_target_for(callee_bits, function, args) else {
             return Ok(None);
         };
         let arg_count = target.compiled.arg_slots;
         if arg_count > args.len() {
             return Ok(None);
         }
-        if args[..arg_count]
-            .iter()
-            .any(|raw| i32::try_from(*raw).is_err())
-        {
+        if args[..arg_count].iter().any(|value| !value.is_int32()) {
             return Ok(None);
         }
         let reg_count = usize::from(target.info.reg_count);
@@ -772,7 +818,13 @@ impl Interpreter {
             &mut heap_regs[..]
         };
         for index in 0..arg_count {
-            regs[1 + reg_count + index] = args[index];
+            regs[1 + reg_count + index] = i64::from(
+                args[index]
+                    .as_int32()
+                    .ok_or_else(|| {
+                        RuntimeError::TypeError("argumento JIT int32 inválido".to_string())
+                    })?,
+            );
         }
         if self.jit.direct_depth >= MAX_DIRECT_DEPTH {
             return Err(RuntimeError::StackOverflow);
@@ -851,28 +903,15 @@ impl Interpreter {
             for index in 0..arg_count {
                 let value = self.load_argument(index as u32)?;
                 inline_values[index] = value;
-                inline_kinds[index] = if value.is_int32() {
-                    SlotKind::Int32
-                } else if value.as_bool().is_some() {
-                    SlotKind::Bool
-                } else {
-                    SlotKind::Value
-                };
+                inline_kinds[index] = jit_arg_kind(value);
             }
         } else {
             heap_values.reserve(arg_count);
             heap_kinds.reserve(arg_count);
             for index in 0..arg_count {
                 let value = self.load_argument(index as u32)?;
-                let kind = if value.is_int32() {
-                    SlotKind::Int32
-                } else if value.as_bool().is_some() {
-                    SlotKind::Bool
-                } else {
-                    SlotKind::Value
-                };
                 heap_values.push(value);
-                heap_kinds.push(kind);
+                heap_kinds.push(jit_arg_kind(value));
             }
         }
         let (arg_values, arg_kinds): (&[Value], &[SlotKind]) = if arg_count <= inline_values.len() {
