@@ -61,7 +61,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: os três rodam nos dois motores sem erro.
   - Teste: uma execução curta de cada.
 
-- [ ] **T0.4: linha de base**
+- [x] **T0.4: linha de base**
   - Fazer: salvar em `bench/baseline.md` os resultados de Node, ATOM e ATOM com `ATOM_NO_JIT=1`, com máquina, sistema e commit.
   - Como: sempre build `--release`, três execuções, usar a mediana.
   - Pronto quando: há números de todos os casos no Windows.
