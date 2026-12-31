@@ -653,6 +653,62 @@ fn jit_writes_feedback_cached_property() {
 }
 
 #[test]
+fn jit_disables_function_after_repeated_fallbacks() {
+    let mut child_builder = BytecodeBuilder::new("jit_raw_add");
+    child_builder.param_count = 2;
+    child_builder.has_env = false;
+    child_builder.uses_arguments = false;
+    let left = child_builder.alloc_reg();
+    child_builder.emit(Op::LoadArg, &[0]);
+    child_builder.emit(Op::StoreReg, &[u32::from(left)]);
+    child_builder.emit(Op::LoadArg, &[1]);
+    child_builder.emit(Op::Add, &[u32::from(left)]);
+    child_builder.emit(Op::Return, &[]);
+    let child = Rc::new(child_builder.finish(vec![]));
+
+    let mut parent = BytecodeBuilder::new("jit_raw_add_caller");
+    let child_index = parent.add_function(child);
+    let feedback = parent.alloc_feedback();
+    let callee = parent.alloc_reg();
+    let this = parent.alloc_reg();
+    let first = parent.alloc_reg();
+    let second = parent.alloc_reg();
+    let left_number = parent.number_constant(1.5);
+    let right_number = parent.number_constant(2.5);
+    parent.emit(Op::CreateClosure, &[child_index]);
+    parent.emit(Op::StoreReg, &[u32::from(callee)]);
+    parent.emit(Op::LoadUndefined, &[]);
+    parent.emit(Op::StoreReg, &[u32::from(this)]);
+    for _ in 0..10 {
+        parent.emit(Op::LoadConst, &[left_number]);
+        parent.emit(Op::StoreReg, &[u32::from(first)]);
+        parent.emit(Op::LoadConst, &[right_number]);
+        parent.emit(Op::StoreReg, &[u32::from(second)]);
+        parent.emit(
+            Op::Call,
+            &[
+                u32::from(callee),
+                u32::from(this),
+                u32::from(first),
+                2,
+                u32::from(feedback),
+            ],
+        );
+    }
+    parent.emit(Op::Return, &[]);
+    let parent = Rc::new(parent.finish(vec![]));
+
+    let mut interpreter = Interpreter::new();
+    let result = interpreter.run(parent).expect("soma com deopt repetido");
+    assert_eq!(result.as_f64().ok(), Some(4.0));
+    let stats = interpreter.jit_stats();
+    // Uma falha do chamador (CreateClosure) e quatro do filho antes de
+    // desligar o JIT para ele; as chamadas seguintes rodam interpretadas.
+    assert_eq!(stats.fallbacks, 5, "{stats:?}");
+    assert_eq!(stats.executed, 0, "{stats:?}");
+}
+
+#[test]
 fn jit_recompilation_is_bounded_when_argument_types_alternate() {
     let mut child_builder = BytecodeBuilder::new("jit_alternating_arg");
     child_builder.param_count = 2;

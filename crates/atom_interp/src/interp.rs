@@ -777,15 +777,25 @@ impl Interpreter {
             let name = self.frame()?.function().name.clone();
             self.runtime.profiler.record_back_edge(&name);
         }
-        let frame = self.frame_mut()?;
-        if target > frame.function().code.len() {
-            return Err(RuntimeError::InvalidBytecode(format!(
-                "salto para {target} fora do código em pc {pc}"
-            )));
-        }
-        frame.set_pc(target);
-        if target <= pc {
-            self.maybe_enter_osr(target as u32)?;
+        let jit_enabled = self.jit.enabled;
+        let ptr = {
+            let frame = self.frame_mut()?;
+            if target > frame.function().code.len() {
+                return Err(RuntimeError::InvalidBytecode(format!(
+                    "salto para {target} fora do código em pc {pc}"
+                )));
+            }
+            frame.set_pc(target);
+            (target <= pc
+                && jit_enabled
+                && frame.kind() == FrameKind::Interpreter
+                && !frame.osr_disabled)
+                .then(|| std::rc::Rc::as_ptr(frame.function()) as usize)
+        };
+        if let Some(ptr) = ptr {
+            if !self.jit.osr_is_disabled(ptr, target as u32) {
+                self.maybe_enter_osr(target as u32)?;
+            }
         }
         Ok(())
     }

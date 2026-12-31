@@ -87,6 +87,8 @@ struct JitEntry {
     function: Rc<FunctionInfo>,
     variants: Vec<JitVariant>,
     generic_only: bool,
+    /// Função que falhou seguidamente no JIT fica fora dele.
+    disabled: bool,
 }
 
 enum OsrState {
@@ -108,10 +110,65 @@ enum OsrAction {
     Run(Rc<CompiledJitFunction>),
 }
 
+/// Entrada do cache rápido de entrada de função (uma por slot, indexado pelo
+/// ponteiro da função). Evita `HashMap`, clone de `Rc` e varredura do bytecode
+/// a cada chamada JS.
+struct FastEntry {
+    ptr: usize,
+    /// Número de argumentos lidos pela função; `u32::MAX` marca função que
+    /// nunca entra no JIT (flags incompatíveis ou compilação que falhou).
+    required: u32,
+    /// Tipos de argumento comprimidos (2 bits cada, até 8 argumentos).
+    kinds_bits: u32,
+    compiled: Option<Rc<CompiledJitFunction>>,
+    /// `true` quando `compiled` já foi resolvido para `kinds_bits`.
+    probed: bool,
+    /// Execuções nativas seguidas que caíram no interpretador.
+    fail_streak: u16,
+}
+
+fn pack_kinds(kinds: &[SlotKind]) -> Option<u32> {
+    if kinds.len() > INLINE_JIT_ARGS {
+        return None;
+    }
+    let mut bits = 0u32;
+    for (index, kind) in kinds.iter().enumerate() {
+        bits |= (*kind as u32) << (index * 2);
+    }
+    Some(bits)
+}
+
+fn kinds_fit(bits: u32, kinds: &[SlotKind]) -> bool {
+    if kinds.len() > INLINE_JIT_ARGS {
+        return false;
+    }
+    kinds
+        .iter()
+        .enumerate()
+        .all(|(index, kind)| (bits >> (index * 2)) & 3 == *kind as u32)
+}
+
+const FAST_SETS: usize = 256;
+const FAST_WAYS: usize = 4;
+const FAST_CACHE_SIZE: usize = FAST_SETS * FAST_WAYS;
+const FAST_REJECT: u32 = u32::MAX;
+
+/// Falhas seguidas na execução nativa desligam o JIT para a função.
+const MAX_JIT_FALLBACK_STREAK: u32 = 4;
+
+/// Cache direto de cabeçalhos de laço que já ficaram fora do OSR.
+const OSR_DISABLED_SLOTS: usize = 128;
+
 pub(crate) struct JitCache {
-    enabled: bool,
+    pub(crate) enabled: bool,
     compiler: JitCompiler,
     entries: HashMap<usize, JitEntry>,
+    /// Cache direto para `try_jit_top_frame`.
+    fast: [Option<FastEntry>; FAST_CACHE_SIZE],
+    /// Mantém vivas as funções cujo ponteiro está no cache rápido.
+    live_fns: Vec<Rc<FunctionInfo>>,
+    /// Cabeçalhos de laço desligados do OSR (checagem sem `HashMap`).
+    osr_disabled: [Option<(usize, u32)>; OSR_DISABLED_SLOTS],
     osr: HashMap<(usize, u32), OsrEntry>,
     /// Último alvo de OSR desabilitado: evita consultar o `HashMap` a cada
     /// salto de retorno de um laço que não pode ser promovido.
@@ -139,6 +196,9 @@ impl JitCache {
             enabled: !disabled,
             compiler: JitCompiler::new(),
             entries: HashMap::new(),
+            fast: std::array::from_fn(|_| None),
+            live_fns: Vec::new(),
+            osr_disabled: std::array::from_fn(|_| None),
             osr: HashMap::new(),
             osr_quiet: None,
             last_compiled: None,
@@ -165,6 +225,152 @@ impl JitCache {
 
     fn remember_call(&mut self, target: DirectTarget) {
         self.last_call = Some(target);
+    }
+
+    fn fast_slot(ptr: usize) -> usize {
+        let hash = (ptr >> 4).wrapping_mul(0x9E37_79B1);
+        ((hash >> 16) & (FAST_SETS - 1)) * FAST_WAYS
+    }
+
+    fn fast_get(&self, ptr: usize) -> Option<&FastEntry> {
+        let base = Self::fast_slot(ptr);
+        self.fast[base..base + FAST_WAYS]
+            .iter()
+            .flatten()
+            .find(|entry| entry.ptr == ptr)
+    }
+
+    fn fast_put(&mut self, entry: FastEntry) {
+        let base = Self::fast_slot(entry.ptr);
+        let ways = &mut self.fast[base..base + FAST_WAYS];
+        for way in ways.iter_mut() {
+            if way.as_ref().is_some_and(|slot| slot.ptr == entry.ptr) {
+                *way = Some(entry);
+                return;
+            }
+        }
+        for way in ways.iter_mut() {
+            if way.is_none() {
+                *way = Some(entry);
+                return;
+            }
+        }
+        let victim = (entry.ptr.wrapping_mul(0x9E37_79B9) >> 5) % FAST_WAYS;
+        ways[victim] = Some(entry);
+    }
+
+    fn note_live(&mut self, function: &Rc<FunctionInfo>) {
+        self.live_fns.push(function.clone());
+    }
+
+    fn osr_disabled_slot(ptr: usize, target: u32) -> usize {
+        ((ptr >> 4) ^ (target as usize).wrapping_mul(0x9E37_79B9)) & (OSR_DISABLED_SLOTS - 1)
+    }
+
+    #[inline]
+    pub(crate) fn osr_is_disabled(&self, ptr: usize, target: u32) -> bool {
+        let key = (ptr, target);
+        self.osr_quiet == Some(key)
+            || self.osr_disabled[Self::osr_disabled_slot(ptr, target)] == Some(key)
+    }
+
+    fn mark_osr_disabled(&mut self, ptr: usize, target: u32) {
+        let slot = Self::osr_disabled_slot(ptr, target);
+        self.osr_disabled[slot] = Some((ptr, target));
+    }
+
+    fn store_fast(
+        &mut self,
+        function: &Rc<FunctionInfo>,
+        required: usize,
+        arg_kinds: &[SlotKind],
+        compiled: Option<Rc<CompiledJitFunction>>,
+    ) {
+        let Some(kinds_bits) = pack_kinds(arg_kinds) else {
+            return;
+        };
+        let ptr = Rc::as_ptr(function) as usize;
+        self.note_live(function);
+        self.fast_put(FastEntry {
+            ptr,
+            required: required.min(u32::MAX as usize) as u32,
+            kinds_bits,
+            compiled,
+            probed: true,
+            fail_streak: 0,
+        });
+    }
+
+    /// Zera a contagem de falhas após uma execução nativa completa.
+    fn note_jit_success(&mut self, ptr: usize) {
+        let base = Self::fast_slot(ptr);
+        for way in &mut self.fast[base..base + FAST_WAYS] {
+            if let Some(entry) = way {
+                if entry.ptr == ptr {
+                    entry.fail_streak = 0;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Conta uma falha de execução nativa; após `MAX_JIT_FALLBACK_STREAK`
+    /// seguidas, tira a função do JIT.
+    fn note_jit_fallback(&mut self, ptr: usize) {
+        let base = Self::fast_slot(ptr);
+        let mut disable = false;
+        for way in &mut self.fast[base..base + FAST_WAYS] {
+            if let Some(entry) = way {
+                if entry.ptr == ptr {
+                    entry.fail_streak += 1;
+                    if u32::from(entry.fail_streak) >= MAX_JIT_FALLBACK_STREAK {
+                        entry.compiled = None;
+                        entry.probed = false;
+                        entry.required = FAST_REJECT;
+                        disable = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if disable {
+            if let Some(entry) = self.entries.get_mut(&ptr) {
+                entry.disabled = true;
+            }
+            if let Some((cached_key, _, _, _)) = &self.last_compiled {
+                if *cached_key == ptr {
+                    self.last_compiled = None;
+                }
+            }
+        }
+    }
+
+    /// Guarda só o número de argumentos lidos, sem resolver a compilação.
+    fn store_fast_required(&mut self, function: &Rc<FunctionInfo>, required: usize) {
+        let ptr = Rc::as_ptr(function) as usize;
+        self.note_live(function);
+        self.fast_put(FastEntry {
+            ptr,
+            required: required.min(u32::MAX as usize - 1) as u32,
+            kinds_bits: 0,
+            compiled: None,
+            probed: false,
+            fail_streak: 0,
+        });
+    }
+
+    /// Marca a função como nunca elegível (flags incompatíveis).
+    fn store_fast_reject(&mut self, function: &Rc<FunctionInfo>) {
+        let ptr = Rc::as_ptr(function) as usize;
+        self.note_live(function);
+        self.fast_put(FastEntry {
+            ptr,
+            required: FAST_REJECT,
+            kinds_bits: 0,
+            compiled: None,
+            probed: false,
+            fail_streak: 0,
+        });
     }
 
     fn intern_fn_ctx(&mut self, info: &Rc<FunctionInfo>, env: Option<CellId>) -> u64 {
@@ -198,8 +404,14 @@ impl JitCache {
                 function: function.clone(),
                 variants: Vec::new(),
                 generic_only: false,
+                disabled: false,
             },
         };
+        if entry.disabled {
+            self.entries.insert(key, entry);
+            self.store_fast_reject(function);
+            return None;
+        }
         let (compiled, variant_kinds) = if entry.generic_only {
             let variant = &entry.variants[0];
             (variant.compiled.clone(), requested)
@@ -237,8 +449,27 @@ impl JitCache {
             });
             (compiled, requested)
         };
+        if compiled.is_none() {
+            // Compilação falhou para esta função: não tentar de novo a cada
+            // chamada; a falha fica em cache e a função roda no interpretador.
+            entry.disabled = true;
+            self.entries.insert(key, entry);
+            self.store_fast_reject(function);
+            return None;
+        }
         self.entries.insert(key, entry);
-        self.last_compiled = Some((key, function.clone(), variant_kinds, compiled.clone()));
+        self.last_compiled = Some((
+            key,
+            function.clone(),
+            variant_kinds.clone(),
+            compiled.clone(),
+        ));
+        self.store_fast(
+            function,
+            JitCompiler::required_arg_slots(function),
+            arg_kinds,
+            compiled.clone(),
+        );
         compiled
     }
 }
@@ -920,27 +1151,68 @@ impl Interpreter {
 
     /// Tenta executar o frame do topo pelo JIT. Retorna `None` para continuar
     /// no interpretador, ou `Some(resultado)` quando o frame terminou.
+    #[inline(always)]
     pub(crate) fn try_jit_top_frame(&mut self) -> Result<Option<Option<Value>>, RuntimeError> {
         if !self.jit.enabled {
             return Ok(None);
         }
-        let Some(frame) = self.stack.top() else {
-            return Ok(None);
+        // Chamado só na primeira entrada de um frame de interpretador em pc 0.
+        // Rejeição rápida: função já comprovadamente fora do JIT.
+        if let Some(frame) = self.stack.top() {
+            let fn_ptr = Rc::as_ptr(frame.function()) as usize;
+            if let Some(entry) = self.jit.fast_get(fn_ptr) {
+                if entry.required == FAST_REJECT
+                    || (entry.probed && entry.compiled.is_none())
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        self.try_jit_top_frame_enabled()
+    }
+
+    fn try_jit_top_frame_enabled(&mut self) -> Result<Option<Option<Value>>, RuntimeError> {
+        let fn_ptr = {
+            let Some(frame) = self.stack.top() else {
+                return Ok(None);
+            };
+            if frame.pc() != 0 || frame.kind() != FrameKind::Interpreter {
+                return Ok(None);
+            }
+            Rc::as_ptr(frame.function()) as usize
         };
-        if frame.pc() != 0 || frame.kind() != FrameKind::Interpreter {
-            return Ok(None);
-        }
-        let function = frame.function().clone();
-        if function.is_constructor
-            || function.is_derived_constructor
-            || function.is_generator
-            || function.is_async
-            || function.is_module
-        {
-            return Ok(None);
-        }
-        let reg_count = usize::from(function.reg_count);
-        let arg_count = JitCompiler::required_arg_slots(&function);
+        let cached_required = self.jit.fast_get(fn_ptr).map(|entry| entry.required);
+        let arg_count = match cached_required {
+            Some(FAST_REJECT) => return Ok(None),
+            Some(required) => required as usize,
+            None => {
+                let function = self
+                    .stack
+                    .top()
+                    .ok_or_else(|| RuntimeError::MissingFrame)?
+                    .function()
+                    .clone();
+                if function.is_constructor
+                    || function.is_derived_constructor
+                    || function.is_generator
+                    || function.is_async
+                    || function.is_module
+                {
+                    self.jit.store_fast_reject(&function);
+                    return Ok(None);
+                }
+                let required = JitCompiler::required_arg_slots(&function);
+                self.jit.store_fast_required(&function, required);
+                required
+            }
+        };
+        let reg_count = usize::from(
+            self.stack
+                .top()
+                .ok_or_else(|| RuntimeError::MissingFrame)?
+                .function()
+                .reg_count,
+        );
         let mut inline_values = [Value::UNDEFINED; INLINE_JIT_ARGS];
         let mut inline_kinds = [SlotKind::Int32; INLINE_JIT_ARGS];
         let mut heap_values: Vec<Value> = Vec::new();
@@ -965,7 +1237,21 @@ impl Interpreter {
         } else {
             (&heap_values, &heap_kinds)
         };
-        let Some(compiled) = self.jit.compiled_for(&function, arg_kinds) else {
+        let compiled = match self.jit.fast_get(fn_ptr) {
+            Some(entry) if entry.probed && kinds_fit(entry.kinds_bits, arg_kinds) => {
+                entry.compiled.clone()
+            }
+            _ => {
+                let function = self
+                    .stack
+                    .top()
+                    .ok_or_else(|| RuntimeError::MissingFrame)?
+                    .function()
+                    .clone();
+                self.jit.compiled_for(&function, arg_kinds)
+            }
+        };
+        let Some(compiled) = compiled else {
             return Ok(None);
         };
         let register_count = compiled.register_count;
@@ -1029,6 +1315,7 @@ impl Interpreter {
         match outcome {
             JitExecOutcome::Returned(ret) if regs[0] == 0 => {
                 self.jit.stats.executed += 1;
+                self.jit.note_jit_success(fn_ptr);
                 let value = match compiled.return_kind {
                     SlotKind::Value => Value::from_bits(ret as u64).map_err(|error| {
                         RuntimeError::TypeError(format!("retorno JIT inválido: {error}"))
@@ -1070,6 +1357,7 @@ impl Interpreter {
                 frame.set_pc(resume_pc as usize);
                 frame.fault_pc = resume_pc as usize;
                 self.jit.stats.fallbacks += 1;
+                self.jit.note_jit_fallback(fn_ptr);
                 Ok(Some(None))
             }
             JitExecOutcome::DeoptAfterCall { resume_pc } => {
@@ -1107,10 +1395,12 @@ impl Interpreter {
                 frame.set_pc(resume_pc as usize);
                 frame.fault_pc = resume_pc as usize;
                 self.jit.stats.fallbacks += 1;
+                self.jit.note_jit_fallback(fn_ptr);
                 Ok(Some(None))
             }
             _ => {
                 self.jit.stats.fallbacks += 1;
+                self.jit.note_jit_fallback(fn_ptr);
                 Ok(None)
             }
         }
@@ -1118,10 +1408,24 @@ impl Interpreter {
 
     /// Conta um salto de retorno e, ao atingir o limiar, tenta entrar no OSR
     /// para o cabeçalho `target`. O `pc` do frame já deve apontar para o alvo.
+    #[inline]
     pub(crate) fn maybe_enter_osr(&mut self, target: u32) -> Result<(), RuntimeError> {
         if !self.jit.enabled {
             return Ok(());
         }
+        // Laço já marcado como fora do OSR: sai sem chamar o caminho lento.
+        if let Some(frame) = self.stack.top() {
+            if frame.kind() == FrameKind::Interpreter && frame.pc() == target as usize {
+                let ptr = Rc::as_ptr(frame.function()) as usize;
+                if self.jit.osr_is_disabled(ptr, target) {
+                    return Ok(());
+                }
+            }
+        }
+        self.maybe_enter_osr_enabled(target)
+    }
+
+    fn maybe_enter_osr_enabled(&mut self, target: u32) -> Result<(), RuntimeError> {
         let Some(frame) = self.stack.top() else {
             return Ok(());
         };
@@ -1129,11 +1433,11 @@ impl Interpreter {
             return Ok(());
         }
         let ptr = Rc::as_ptr(frame.function()) as usize;
-        if self.jit.osr_quiet == Some((ptr, target)) {
+        let key = (ptr, target);
+        if self.jit.osr_is_disabled(ptr, target) {
             return Ok(());
         }
         let function = frame.function().clone();
-        let key = (ptr, target);
         let action = match self.jit.osr.get_mut(&key) {
             Some(entry) if Rc::ptr_eq(&entry.function, &function) => match entry.state {
                 OsrState::Disabled => OsrAction::Quiet,
@@ -1163,6 +1467,8 @@ impl Interpreter {
             OsrAction::None => Ok(()),
             OsrAction::Quiet => {
                 self.jit.osr_quiet = Some(key);
+                self.jit.mark_osr_disabled(key.0, key.1);
+                self.mark_frame_osr_disabled();
                 Ok(())
             }
             OsrAction::Compile => match self.jit.compiler.compile_osr(&function, target as usize) {
@@ -1189,6 +1495,8 @@ impl Interpreter {
                             state: OsrState::Disabled,
                         },
                     );
+                    self.jit.mark_osr_disabled(key.0, key.1);
+                    self.mark_frame_osr_disabled();
                     Ok(())
                 }
             },
@@ -1201,6 +1509,14 @@ impl Interpreter {
             entry.state = OsrState::Disabled;
         }
         self.jit.osr_quiet = Some(key);
+        self.jit.mark_osr_disabled(key.0, key.1);
+        self.mark_frame_osr_disabled();
+    }
+
+    fn mark_frame_osr_disabled(&mut self) {
+        if let Some(frame) = self.stack.top_mut() {
+            frame.osr_disabled = true;
+        }
     }
 
     fn run_osr(

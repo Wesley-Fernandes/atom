@@ -71,6 +71,8 @@ pub struct Frame {
     pub(crate) arg_count: u16,
     /// O JIT só pode ser tentado na primeira entrada do frame, em `pc == 0`.
     pub(crate) entry_pending: bool,
+    /// O OSR foi desligado para um laço deste frame.
+    pub(crate) osr_disabled: bool,
 }
 
 /// Estado inicial de um frame de chamada.
@@ -329,6 +331,7 @@ impl VmStack {
                 module_placeholder: Value::UNDEFINED,
                 arg_count: 0,
                 entry_pending: true,
+                osr_disabled: false,
             }
         };
         let index = self.frames.len();
@@ -381,6 +384,7 @@ impl VmStack {
                 module_placeholder: Value::UNDEFINED,
                 arg_count,
                 entry_pending: true,
+                osr_disabled: false,
             }
         };
         if !args.is_empty() {
@@ -444,6 +448,7 @@ impl VmStack {
         frame.module_placeholder = Value::UNDEFINED;
         frame.arg_count = 0;
         frame.entry_pending = true;
+        frame.osr_disabled = false;
         Some(frame)
     }
 

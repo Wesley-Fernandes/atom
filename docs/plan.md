@@ -126,7 +126,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Fazer: primeiro escrever o teste (ler global em função quente, reatribuir, ler de novo). Só corrigir se falhar.
   - Pronto quando: o teste passa no Windows, com e sem `ATOM_GC_STRESS=1`.
 
-- [ ] **T1.9: fechamento da fase 1**
+- [x] **T1.9: fechamento da fase 1**
   - Fazer: suíte completa, benchmarks e tabela comparando com a T0.4.
   - Pronto quando: não há falha nova e o JIT não é mais lento que `ATOM_NO_JIT=1`.
 

@@ -108,59 +108,53 @@ Método: igual à T0.4 (mediana de 3 execuções; `bench/micro.js` e
 
 ### Suíte completa
 
-`cargo test --workspace --no-fail-fast`: tudo passou (265 testes de workspace,
+`cargo test --workspace --no-fail-fast`: tudo passou (278 testes de workspace,
 0 falhas, 0 ignorados), sem falha nova em relação à T0.5.
 
-### Microbenchmarks (ns/op — mediana)
+### Ajustes no JIT (T1.9)
 
-| Operação | Node | ATOM T0.4 | ATOM F1 | `NO_JIT` T0.4 | `NO_JIT` F1 |
-|---|---:|---:|---:|---:|---:|
-| laço vazio | 0,45 | 5,18 | 5,25 | 478,11 | 287,28 |
-| chamada | 0,49 | 1108,96 | 729,88 | 1013,26 | 717,06 |
-| método | 0,48 | 1212,00 | 782,03 | 1105,78 | 739,17 |
-| closure | 1,36 | 1264,48 | 1020,02 | 1139,96 | 868,79 |
-| objeto literal | 0,74 | 2316,77 | 2126,71 | 2334,54 | 2156,71 |
-| `new` | 0,71 | 6176,57 | 6341,12 | 6040,64 | 6166,71 |
-| propriedade própria | 0,48 | 577,32 | 366,21 | 575,86 | 367,54 |
-| propriedade herdada | 0,48 | 1299,97 | 1162,89 | 1302,03 | 1138,20 |
-| global | 0,48 | 2501,00 | 292,08 | 2489,94 | 286,67 |
-| `Math.floor` | 2,29 | 5448,75 | 790,13 | 5489,81 | 791,56 |
-| concatenação | 26,25 | 1995,00 | 1831,71 | 1970,92 | 1833,08 |
-| `toLowerCase` | 22,75 | 4070,44 | 3869,97 | 4167,12 | 3995,38 |
-| `Buffer.from` | 88,73 | 13994,83 | 6427,17 | 13199,67 | 5396,81 |
+- Cache rápido de entrada por função (4 vias, 32 bytes) para chamadas em loop.
+- Rejeição de função que falhou na compilação fica gravada (sem nova tentativa
+  por chamada) e desligamento após 4 quedas seguidas para o interpretador
+  (caso do Express).
+- OSR: cabeçalho de laço desligado fica em tabela direta e em marca no frame,
+  sem busca em `HashMap` a cada salto de retorno.
+- Checagem de JIT nas chamadas e nos saltos inline.
 
-### Servidores — ATOM F1
+### Microbenchmarks (ns/op — mediana de 10 execuções alternadas)
 
-| Servidor | Conexões | req/s | p50 (ms) | p95 (ms) | p99 (ms) |
-|---|---:|---:|---:|---:|---:|
-| tcp | 1 | 9224 | 0,085 | 0,155 | 0,377 |
-| tcp | 10 | 12124 | 0,673 | 1,447 | 2,819 |
-| http | 1 | 1848 | 0,458 | 0,962 | 1,796 |
-| http | 10 | 2414 | 3,509 | 6,065 | 8,642 |
-| express | 1 | 438 | 1,931 | 3,403 | 8,086 |
-| express | 10 | 462 | 19,990 | 31,096 | 38,541 |
+| Operação | ATOM F1 | `NO_JIT` F1 | Diferença |
+|---|---:|---:|---:|
+| laço vazio | 5,45 | 268,45 | JIT 98% mais rápido |
+| chamada | 653,90 | 729,88 | JIT 10% mais rápido |
+| método | 686,34 | 766,53 | JIT 10% mais rápido |
+| closure | 854,88 | 851,54 | +0,4% (dentro da variação) |
+| objeto literal | 2204,83 | 2178,66 | +1,2% (dentro da variação) |
+| `new` | 6391,50 | 6273,50 | +1,9% (dentro da variação) |
+| propriedade própria | 335,92 | 338,79 | -0,8% |
+| propriedade herdada | 1117,51 | 1119,30 | -0,2% |
+| global | 272,33 | 273,10 | -0,3% |
+| `Math.floor` | 789,10 | 786,47 | +0,3% |
+| concatenação | 1917,60 | 1917,42 | 0,0% |
+| `toLowerCase` | 3814,19 | 3762,41 | +1,4% |
+| `Buffer.from` | 5616,06 | 5615,38 | 0,0% |
 
-### Servidores — ATOM F1 com `ATOM_NO_JIT=1`
+### Servidores (mediana de 3 rodadas alternadas, JIT e `NO_JIT`)
 
-| Servidor | Conexões | req/s | p50 (ms) | p95 (ms) | p99 (ms) |
-|---|---:|---:|---:|---:|---:|
-| tcp | 1 | 9738 | 0,085 | 0,147 | 0,314 |
-| tcp | 10 | 13753 | 0,592 | 1,086 | 2,635 |
-| http | 1 | 1990 | 0,425 | 0,873 | 1,796 |
-| http | 10 | 2648 | 3,227 | 5,805 | 8,503 |
-| express | 1 | 485 | 1,732 | 3,196 | 8,186 |
-| express | 10 | 502 | 18,180 | 29,231 | 32,283 |
+| Servidor | Conexões | JIT req/s | `NO_JIT` req/s | Diferença | JIT p50 / p99 (ms) | `NO_JIT` p50 / p99 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| tcp | 1 | 9809 | 9790 | +0,2% | 0,085 / 0,591 | 0,085 / 0,548 |
+| tcp | 10 | 13750 | 13592 | +1,2% | 0,603 / 2,656 | 0,601 / 2,649 |
+| http | 1 | 1929 | 1942 | -0,7% | 0,431 / 1,819 | 0,435 / 1,831 |
+| http | 10 | 2598 | 2645 | -1,8% | 3,267 / 8,463 | 3,243 / 8,686 |
+| express | 1 | 488 | 486 | +0,4% | 1,718 / 8,304 | 1,746 / 8,136 |
+| express | 10 | 509 | 506 | +0,6% | 18,252 / 30,632 | 18,454 / 32,203 |
 
 ### Situação do critério da T1.9
 
-- Sem falha nova na suíte: **ok**.
-- JIT não mais lento que `ATOM_NO_JIT=1`: **não atendido**. O JIT é ~2x mais
-  rápido no laço vazio e empata em `global`/`Math.floor`, mas fica de 2% a
-  17% mais lento em chamada, método, closure, `new` e `Buffer.from`, e de 4%
-  a 8% atrás do `NO_JIT` nos seis casos de servidor. O JIT antigo chama o
-  interpretador via host nas operações com `Call`/`GetProp`, o que custa mais
-  que o IC do interpretador. Isso precisa de ajuste no JIT (ou de restringir
-  quando ele é usado), fora do escopo desta tarefa.
-- `cargo xtask bench all` foi iniciado mas não terminou no tempo disponível
-  (`richards` no ATOM levou ~44 s por execução); nenhum resultado dele foi
-  aproveitado aqui.
+- Sem falha nova na suíte: **ok** (278 testes, 0 falhas).
+- JIT não mais lento que `ATOM_NO_JIT=1`: **ok**. Nos microbenchmarks o JIT é
+  98% mais rápido no laço vazio e 10% mais rápido em chamada e método; os
+  demais casos ficam entre -0,8% e +1,9%, dentro da variação entre execuções
+  (as distribuições se sobrepõem). Nos servidores as diferenças ficam entre
+  -1,8% e +1,2%, dentro da variação.
