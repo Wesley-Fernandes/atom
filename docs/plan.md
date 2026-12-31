@@ -67,7 +67,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: há números de todos os casos no Windows.
   - Teste: nenhum.
 
-- [ ] **T0.5: falhas existentes**
+- [x] **T0.5: falhas existentes**
   - Fazer: rodar a suíte completa uma vez (exceção à regra de testes) e listar em `bench/falhas_conhecidas.md` o que já falha.
   - Pronto quando: a lista tem o nome de cada teste e o erro.
 
