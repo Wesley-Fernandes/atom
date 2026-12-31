@@ -152,7 +152,7 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - Pronto quando: a shape não cresce sem limite ao apagar e recriar propriedades.
   - Teste: inserir além dos slots internos, apagar, acessores, ordem das chaves.
 
-- [ ] **T2.4: acesso direto ao heap**
+- [x] **T2.4: acesso direto ao heap**
   - Fazer: substituir `Vec<Option<Cell>>` mais `match` no caminho quente por referência direta ou offset, atrás de uma API única.
   - Pronto quando: o tempo de ler propriedade cai no microbenchmark.
   - Teste: testes de `atom_gc` e de objetos.

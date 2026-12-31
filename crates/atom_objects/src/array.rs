@@ -283,7 +283,7 @@ fn array_cell(value: Value) -> Result<CellId, ObjectError> {
 
 fn array_data(heap: &JsHeap, value: Value) -> Result<&ArrayData, ObjectError> {
     let cell = array_cell(value)?;
-    match heap.get(cell).map(|cell| cell.data()) {
+    match heap.data(cell) {
         Some(HeapCell::Array(array)) => Ok(array),
         _ => Err(ObjectError::NotArray),
     }
@@ -291,7 +291,7 @@ fn array_data(heap: &JsHeap, value: Value) -> Result<&ArrayData, ObjectError> {
 
 fn array_data_mut(heap: &mut JsHeap, value: Value) -> Result<&mut ArrayData, ObjectError> {
     let cell = array_cell(value)?;
-    match heap.get_mut(cell).map(|cell| cell.data_mut()) {
+    match heap.data_mut(cell) {
         Some(HeapCell::Array(array)) => Ok(array),
         _ => Err(ObjectError::NotArray),
     }

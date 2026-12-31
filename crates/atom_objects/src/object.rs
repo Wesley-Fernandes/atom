@@ -237,7 +237,7 @@ fn object_cell(value: Value) -> Result<CellId, ObjectError> {
 
 fn object_data(heap: &JsHeap, value: Value) -> Result<&ObjectData, ObjectError> {
     let cell = object_cell(value)?;
-    match heap.get(cell).map(|cell| cell.data()) {
+    match heap.data(cell) {
         Some(HeapCell::Object(object)) => Ok(object),
         _ => Err(ObjectError::NotObject),
     }
@@ -245,7 +245,7 @@ fn object_data(heap: &JsHeap, value: Value) -> Result<&ObjectData, ObjectError> 
 
 fn object_data_mut(heap: &mut JsHeap, value: Value) -> Result<&mut ObjectData, ObjectError> {
     let cell = object_cell(value)?;
-    match heap.get_mut(cell).map(|cell| cell.data_mut()) {
+    match heap.data_mut(cell) {
         Some(HeapCell::Object(object)) => Ok(object),
         _ => Err(ObjectError::NotObject),
     }
@@ -276,7 +276,7 @@ pub fn object_get(
 /// Retorna `None` para objetos em modo dicionário (sem shape).
 pub fn object_shape_id(heap: &JsHeap, object: Value) -> Option<ShapeId> {
     let cell = object.as_cell()?;
-    match heap.get(cell)?.data() {
+    match heap.data(cell)? {
         HeapCell::Object(data) => (!data.is_dictionary()).then(|| data.shape()),
         HeapCell::Array(data) => {
             let props = data.props();
@@ -294,7 +294,7 @@ pub fn object_get_slot(
     slot: usize,
 ) -> Option<Value> {
     let cell = object.as_cell()?;
-    match heap.get(cell)?.data() {
+    match heap.data(cell)? {
         HeapCell::Object(data)
             if !data.is_dictionary() && data.shape() == expected_shape =>
         {
@@ -320,12 +320,9 @@ pub fn object_set_slot(
     let Some(cell) = object.as_cell() else {
         return false;
     };
-    let Some(cell) = heap.get_mut(cell) else {
-        return false;
-    };
-    let data = match cell.data_mut() {
-        HeapCell::Object(data) => data,
-        HeapCell::Array(data) => data.props_mut(),
+    let data = match heap.data_mut(cell) {
+        Some(HeapCell::Object(data)) => data,
+        Some(HeapCell::Array(data)) => data.props_mut(),
         _ => return false,
     };
     if data.is_dictionary() || data.shape() != expected_shape {

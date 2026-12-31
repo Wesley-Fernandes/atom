@@ -356,6 +356,22 @@ impl<P: CellData> Heap<P> {
         self.slots.get_mut(id.get() as usize)?.as_mut()
     }
 
+    /// Acessa direto o payload de uma célula viva (API única para o caminho
+    /// quente de objetos, arrays e strings).
+    #[inline]
+    pub fn data(&self, id: CellId) -> Option<&P> {
+        self.slots.get(id.get() as usize)?.as_ref().map(Cell::data)
+    }
+
+    /// Acessa direto o payload de uma célula viva para escrita.
+    #[inline]
+    pub fn data_mut(&mut self, id: CellId) -> Option<&mut P> {
+        self.slots
+            .get_mut(id.get() as usize)?
+            .as_mut()
+            .map(Cell::data_mut)
+    }
+
     /// Retorna `true` se o índice aponta para uma célula viva.
     pub fn is_alive(&self, id: CellId) -> bool {
         self.get(id).is_some()
