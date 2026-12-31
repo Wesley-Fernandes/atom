@@ -32,7 +32,7 @@ impl Interpreter {
     /// Cria um objeto função a partir de uma função compilada.
     pub(crate) fn create_closure(&mut self, info: Rc<FunctionInfo>) -> Result<Value, RuntimeError> {
         let (frame_env, frame_this, frame_new_target, frame_callee) = {
-            let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+            let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
             (
                 frame
                     .env()
@@ -285,7 +285,7 @@ impl Interpreter {
                 }
             }
             let result = func(self, this, args).map_err(crate::host_impl::host_error_to_runtime)?;
-            let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+            let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_accumulator(result);
             return Ok(());
         }
@@ -305,7 +305,7 @@ impl Interpreter {
                 }
             }
             let result = builtins::call_native(self, native, this, args, construct, function)?;
-            let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+            let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_accumulator(result);
             return Ok(());
         }
@@ -343,11 +343,11 @@ impl Interpreter {
             }
         } else if info.is_async {
             let promise = self.start_async_function(function, info, this, args)?;
-            let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+            let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_accumulator(promise);
         } else if info.is_generator {
             let generator = self.create_generator(function, info, this, args)?;
-            let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+            let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_accumulator(generator);
         } else {
             self.push_js_call(function, info, this, args, false, Value::UNDEFINED, None)?;
@@ -602,14 +602,14 @@ impl Interpreter {
 
     /// Lê o argumento `index` passado ao frame atual.
     pub(crate) fn load_argument(&self, index: u32) -> Result<Value, RuntimeError> {
-        let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+        let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
         Ok(frame.arg(index))
     }
 
     /// Cria um array com os argumentos a partir de `start`.
     pub(crate) fn rest_arguments(&mut self, start: u32) -> Result<Value, RuntimeError> {
         let values = {
-            let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+            let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.args_from(start)
         };
         let rt = &mut self.runtime;

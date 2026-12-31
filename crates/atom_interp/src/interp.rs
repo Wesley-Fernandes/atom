@@ -171,7 +171,7 @@ impl Interpreter {
     pub(crate) fn run_loop(&mut self) -> Result<Value, RuntimeError> {
         loop {
             let fetched = {
-                let frame = self.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+                let frame = self.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
                 let pc = frame.pc();
                 if pc >= frame.function().code.len() {
                     None
@@ -253,7 +253,7 @@ impl Interpreter {
                 // Empréstimo disjunto: a constante vem do frame (`stack`) e o
                 // internamento aloca no `runtime`. Sem clonar o `Rc<FunctionInfo>`.
                 let value = {
-                    let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                    let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
                     let constants = &frame.function().constants;
                     match constants.get(index as usize) {
                         Some(Constant::Number(number)) => Value::from_f64(*number),
@@ -269,15 +269,15 @@ impl Interpreter {
             }
             Op::LoadReg => {
                 let register = args[0] as u16;
-                let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
                 let value = frame
                     .register(register)
-                    .ok_or(RuntimeError::InvalidRegister { pc, register })?;
+                    .ok_or_else(|| RuntimeError::InvalidRegister { pc, register })?;
                 frame.set_accumulator(value);
             }
             Op::StoreReg => {
                 let register = args[0] as u16;
-                let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
                 let value = frame.accumulator();
                 if !frame.set_register(register, value) {
                     return Err(RuntimeError::InvalidRegister { pc, register });
@@ -307,7 +307,7 @@ impl Interpreter {
                 return Err(RuntimeError::TypeError(String::from_utf16_lossy(units)));
             }
             Op::LoadThis => {
-                let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
                 let this = frame.this();
                 if this.is_empty() {
                     return Err(RuntimeError::ReferenceError(
@@ -317,7 +317,7 @@ impl Interpreter {
                 frame.set_accumulator(this);
             }
             Op::LoadNewTarget => {
-                let frame = self.stack.top().ok_or(RuntimeError::MissingFrame)?;
+                let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
                 let value = frame.new_target();
                 frame.set_accumulator(value);
             }
@@ -458,11 +458,16 @@ impl Interpreter {
                 let index = args[0] as usize;
                 let info = {
                     let frame = self.frame()?;
-                    frame.function().functions.get(index).cloned().ok_or(
-                        RuntimeError::InvalidBytecode(format!(
-                            "função {index} fora da faixa em pc {pc}"
-                        )),
-                    )?
+                    frame
+                        .function()
+                        .functions
+                        .get(index)
+                        .cloned()
+                        .ok_or_else(|| {
+                            RuntimeError::InvalidBytecode(format!(
+                                "função {index} fora da faixa em pc {pc}"
+                            ))
+                        })?
                 };
                 let function = self.create_closure(info)?;
                 self.set_acc(function)?;
@@ -616,7 +621,7 @@ impl Interpreter {
                     }
                     depth -= 1;
                 }
-                let frame = self.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+                let frame = self.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
                 frame.set_env(env_cell);
                 frame.scope_depth = depth;
                 frame.set_accumulator(value);
@@ -693,12 +698,12 @@ impl Interpreter {
 
     #[inline]
     fn frame(&self) -> Result<&Frame, RuntimeError> {
-        self.stack.top().ok_or(RuntimeError::MissingFrame)
+        self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)
     }
 
     #[inline]
     fn frame_mut(&mut self) -> Result<&mut Frame, RuntimeError> {
-        self.stack.top_mut().ok_or(RuntimeError::MissingFrame)
+        self.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)
     }
 
     #[inline]
@@ -717,7 +722,7 @@ impl Interpreter {
         let register = raw as u16;
         self.frame()?
             .register(register)
-            .ok_or(RuntimeError::InvalidRegister { pc, register })
+            .ok_or_else(|| RuntimeError::InvalidRegister { pc, register })
     }
 
     #[inline]
@@ -727,7 +732,7 @@ impl Interpreter {
             let frame = self.frame()?;
             let left = frame
                 .register(register)
-                .ok_or(RuntimeError::InvalidRegister { pc, register })?;
+                .ok_or_else(|| RuntimeError::InvalidRegister { pc, register })?;
             (left, frame.accumulator())
         };
         // OPT-03: Caminho rápido para inteiros de 32 bits sem coerção/boxing.

@@ -1028,7 +1028,7 @@ impl Interpreter {
                     .ok_or_else(|| {
                         RuntimeError::TypeError("metadados de deopt ausentes para JIT".to_string())
                     })?;
-                let frame = self.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+                let frame = self.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
                 for &(slot, kind) in &metadata.stack_map.live_slots {
                     let raw = if slot == u16::MAX {
                         regs[compiled.acc_slot]
@@ -1064,7 +1064,7 @@ impl Interpreter {
                     Value::from_bits(regs[compiled.acc_slot] as u64).map_err(|error| {
                         RuntimeError::TypeError(format!("retorno JIT inválido: {error}"))
                     })?;
-                let frame = self.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+                let frame = self.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
                 for &(slot, kind) in &metadata.stack_map.live_slots {
                     if slot == u16::MAX {
                         continue;

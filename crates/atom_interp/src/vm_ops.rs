@@ -32,16 +32,16 @@ pub(crate) fn register(interp: &Interpreter, pc: usize, raw: u32) -> Result<Valu
     interp
         .stack
         .top()
-        .ok_or(RuntimeError::MissingFrame)?
+        .ok_or_else(|| RuntimeError::MissingFrame)?
         .register(register)
-        .ok_or(RuntimeError::InvalidRegister { pc, register })
+        .ok_or_else(|| RuntimeError::InvalidRegister { pc, register })
 }
 
 pub(crate) fn set_acc(interp: &Interpreter, value: Value) -> Result<(), RuntimeError> {
     interp
         .stack
         .top()
-        .ok_or(RuntimeError::MissingFrame)?
+        .ok_or_else(|| RuntimeError::MissingFrame)?
         .set_accumulator(value);
     Ok(())
 }
@@ -50,7 +50,7 @@ pub(crate) fn acc(interp: &Interpreter) -> Result<Value, RuntimeError> {
     Ok(interp
         .stack
         .top()
-        .ok_or(RuntimeError::MissingFrame)?
+        .ok_or_else(|| RuntimeError::MissingFrame)?
         .accumulator())
 }
 
@@ -58,7 +58,7 @@ pub(crate) fn current_env(interp: &Interpreter) -> Result<CellId, RuntimeError> 
     interp
         .stack
         .top()
-        .ok_or(RuntimeError::MissingFrame)?
+        .ok_or_else(|| RuntimeError::MissingFrame)?
         .env()
         .ok_or_else(|| RuntimeError::TypeError("frame sem ambiente léxico".to_string()))
 }
@@ -185,7 +185,7 @@ pub(crate) fn set_property_value(
         object::SetOutcome::Setter(setter) => {
             if object::function_info(&interp.runtime, setter).is_some() {
                 {
-                    let frame = interp.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+                    let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
                     frame.pending_setter = true;
                     frame.set_internal(INTERNAL_PENDING, value);
                     frame.set_accumulator(value);
@@ -377,7 +377,7 @@ pub(crate) fn execute(
         Op::PushScope => {
             let parent = current_env(interp)?;
             let new_env = env::create_env(&mut interp.runtime, Some(parent), false, None)?;
-            let frame = interp.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_env(Some(new_env));
             frame.scope_depth = frame.scope_depth.saturating_add(1);
             Ok(())
@@ -388,7 +388,7 @@ pub(crate) fn execute(
             let count = args[1] as usize;
             let new_env =
                 env::create_env_slots(&mut interp.runtime, Some(parent), false, None, key, count)?;
-            let frame = interp.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_env(Some(new_env));
             frame.scope_depth = frame.scope_depth.saturating_add(1);
             Ok(())
@@ -467,7 +467,7 @@ pub(crate) fn execute(
             set_acc(interp, value)
         }
         Op::PopScope | Op::PopWith => {
-            let frame = interp.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
             let current = frame.env();
             let parent = current.and_then(|cell| env::parent_of(&interp.runtime, cell));
             frame.set_env(parent);
@@ -482,7 +482,7 @@ pub(crate) fn execute(
             let parent = current_env(interp)?;
             let new_env =
                 env::create_env(&mut interp.runtime, Some(parent), false, Some(object_value))?;
-            let frame = interp.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_env(Some(new_env));
             frame.scope_depth = frame.scope_depth.saturating_add(1);
             Ok(())
@@ -615,7 +615,7 @@ pub(crate) fn collect_array(
 
 fn super_call(interp: &mut Interpreter, values: &[Value]) -> Result<(), RuntimeError> {
     let (callee, new_target, current_this) = {
-        let frame = interp.stack.top().ok_or(RuntimeError::MissingFrame)?;
+        let frame = interp.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
         (frame.callee(), frame.new_target(), frame.this())
     };
     if !current_this.is_empty() && callee.is_undefined() {
@@ -638,7 +638,7 @@ fn super_call(interp: &mut Interpreter, values: &[Value]) -> Result<(), RuntimeE
             || object::host_native_id(&interp.runtime, super_ctor).is_some()
         {
             let value = interp.invoke_callable(super_ctor, Value::UNDEFINED, values, true)?;
-            let frame = interp.stack.top().ok_or(RuntimeError::MissingFrame)?;
+            let frame = interp.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.set_this(value);
             set_acc(interp, value)?;
             return Ok(());
@@ -658,7 +658,7 @@ fn super_call(interp: &mut Interpreter, values: &[Value]) -> Result<(), RuntimeE
         let this_object = alloc_object_with_proto(&mut interp.runtime, proto)?;
         let this_guard = interp.runtime.roots.pin(this_object);
         {
-            let frame = interp.stack.top_mut().ok_or(RuntimeError::MissingFrame)?;
+            let frame = interp.stack.top_mut().ok_or_else(|| RuntimeError::MissingFrame)?;
             frame.pending_super = true;
             frame.set_internal(INTERNAL_RESERVED, this_object);
         }

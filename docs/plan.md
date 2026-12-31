@@ -101,7 +101,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: no benchmark, as conexões recebem quantidades parecidas e o p99 cai.
   - Teste: integração com um socket que envia sem parar e outro que envia uma mensagem; o segundo precisa ser atendido.
 
-- [ ] **T1.5: erros só no caminho de erro**
+- [x] **T1.5: erros só no caminho de erro**
   - Problema: `ok_or(RuntimeError::...)` cria o erro mesmo quando não há erro; o descarte apareceu com 16% no laço vazio.
   - Fazer: trocar por `ok_or_else` ou `let ... else` nos arquivos do caminho de execução (`interp.rs`, `vm_ops.rs`, `jit.rs`, `function.rs`).
   - Pronto quando: `drop_in_place<RuntimeError>` some do perfil do laço vazio.
