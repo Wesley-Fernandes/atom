@@ -383,7 +383,7 @@ impl BuiltinHost for TestHost {
     }
 
     fn get_own_property_descriptor(
-        &self,
+        &mut self,
         object: Value,
         k: &PropertyKey,
     ) -> Option<PropertyDescriptor> {

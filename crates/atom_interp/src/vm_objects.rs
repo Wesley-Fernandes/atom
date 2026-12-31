@@ -127,7 +127,7 @@ pub(crate) fn execute(
                 ));
             }
             if is_object_like(&interp.runtime, source) || interp.runtime.is_string(source) {
-                let keys = own_keys(&interp.runtime, source)?;
+                let keys = own_keys(&mut interp.runtime, source)?;
                 let is_string = interp.runtime.is_string(source);
                 for key in keys {
                     if is_string
@@ -158,7 +158,7 @@ pub(crate) fn execute(
             let result = alloc_object_value(&mut interp.runtime)?;
             let guard = interp.runtime.roots.pin(result);
             if is_object_like(&interp.runtime, source) || interp.runtime.is_string(source) {
-                let keys = own_keys(&interp.runtime, source)?;
+                let keys = own_keys(&mut interp.runtime, source)?;
                 let is_string = interp.runtime.is_string(source);
                 for key in keys {
                     let units = key.as_utf16().to_vec();
@@ -528,7 +528,7 @@ fn enumerable_keys(
         if !is_object_like(&interp.runtime, current) && !interp.runtime.is_string(current) {
             break;
         }
-        let keys = own_keys(&interp.runtime, current)?;
+        let keys = own_keys(&mut interp.runtime, current)?;
         for key in keys {
             if interp.runtime.is_string(current)
                 && key.as_utf16() == "length".encode_utf16().collect::<Vec<u16>>().as_slice()

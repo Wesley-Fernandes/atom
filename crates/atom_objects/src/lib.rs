@@ -35,7 +35,7 @@ pub use array::{
 pub use bigint::BigIntData;
 pub use cell::{HeapCell, JsHeap};
 pub use error::ObjectError;
-pub use function::FunctionData;
+pub use function::{FunctionData, LAZY_LENGTH, LAZY_NAME, LAZY_PROTOTYPE};
 pub use host::{
     BuiltinHost, BuiltinIntrinsics, BuiltinIterable, BuiltinPayload, HostError, IndexedWrite,
     NativeFn, PrimitiveHint, PropertyDescriptor,

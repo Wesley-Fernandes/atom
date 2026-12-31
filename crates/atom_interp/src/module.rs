@@ -224,7 +224,7 @@ pub(crate) fn execute(
             let exports = register(interp, pc, args[0])?;
             let namespace = register(interp, pc, args[1])?;
             if is_object_like(&interp.runtime, namespace) || interp.runtime.is_function(namespace) {
-                let keys = own_keys(&interp.runtime, namespace)?;
+                let keys = own_keys(&mut interp.runtime, namespace)?;
                 let namespace_guard = interp.runtime.roots.pin(namespace);
                 for key in keys {
                     if key.as_utf16() == "default".encode_utf16().collect::<Vec<u16>>().as_slice() {

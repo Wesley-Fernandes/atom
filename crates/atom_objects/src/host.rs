@@ -246,7 +246,7 @@ pub trait BuiltinHost {
         desc: PropertyDescriptor,
     ) -> Result<bool, HostError>;
     fn get_own_property_descriptor(
-        &self,
+        &mut self,
         object: Value,
         key: &PropertyKey,
     ) -> Option<PropertyDescriptor>;

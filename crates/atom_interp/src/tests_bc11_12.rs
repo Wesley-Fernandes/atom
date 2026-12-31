@@ -276,3 +276,60 @@ fn global_load_name_cache_is_invalidated_by_lexical_shadowing() {
     let value = eval_expr_result(&mut interpreter, "readTarget()").unwrap();
     assert_eq!(number_of(&mut interpreter, value), 42.0);
 }
+
+#[test]
+fn function_lazy_properties_materialize_on_access() {
+    let mut interpreter = Interpreter::new();
+    atom_builtins::install(&mut interpreter).expect("biblioteca padrão");
+    run_script_source(
+        &mut interpreter,
+        r#"
+        function f(a, b) { return a + b; }
+        var arrow = (x) => x;
+        var before = Object.getOwnPropertyNames(f).join(",");
+        var descName = Object.getOwnPropertyDescriptor(f, "name");
+        var descLength = Object.getOwnPropertyDescriptor(f, "length");
+        var proto = f.prototype;
+        var protoOk = proto.constructor === f;
+        var protoStable = f.prototype === proto;
+        delete f.length;
+        var afterDelete = f.length;
+        var stillOwn = Object.prototype.hasOwnProperty.call(f, "length");
+        f.name = "outro";
+        var reassigned = f.name;
+        var keys = Object.getOwnPropertyNames(f).join(",");
+        var out = [before, descName.value, descName.writable, descName.enumerable,
+         descName.configurable, descLength.value, protoOk, protoStable,
+         afterDelete, stillOwn, reassigned, keys,
+         Object.getOwnPropertyNames(arrow).join(","), typeof arrow.prototype].join("|");
+        "#,
+    )
+    .unwrap();
+    let value = eval_expr_result(&mut interpreter, "out").unwrap();
+    assert_eq!(
+        text_of(&mut interpreter, value),
+        "name,length,prototype|f|true|true|true|2|true|true||false|outro|name,prototype|name,length|undefined"
+    );
+
+    run_script_source(
+        &mut interpreter,
+        r#"
+        function g() {}
+        var deleted = delete g.length;
+        var hasOwnAfter = Object.prototype.hasOwnProperty.call(g, "length");
+        var namesAfter = Object.getOwnPropertyNames(g).join(",");
+        function h() {}
+        h.x = 1;
+        function C(a) { this.a = a; }
+        var c = new C(5);
+        var out = [deleted, g.length, hasOwnAfter, namesAfter,
+         Object.getOwnPropertyNames(h).join(","), c.a, c instanceof C].join("|");
+        "#,
+    )
+    .unwrap();
+    let value = eval_expr_result(&mut interpreter, "out").unwrap();
+    assert_eq!(
+        text_of(&mut interpreter, value),
+        "true||false|name,prototype|name,length,prototype,x|5|true"
+    );
+}

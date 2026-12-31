@@ -164,7 +164,7 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - Pronto quando: chamar uma função não faz busca de propriedade.
   - Teste: arrow, método com `super`, bound, construtor, nativa e propriedades adicionadas na função.
 
-- [ ] **T2.6: propriedades sob demanda**
+- [x] **T2.6: propriedades sob demanda**
   - Fazer: `name`, `length` e `prototype` só são criados quando lidos, listados ou alterados.
   - Pronto quando: criar closure fica várias vezes mais barato.
   - Teste: descritores, `Object.getOwnPropertyNames`, `delete` e reatribuição.

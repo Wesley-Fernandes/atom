@@ -14,5 +14,8 @@ atom_objects = { path = "../atom_objects" }
 atom_value = { path = "../atom_value" }
 num-bigint = "0.4.8"
 
+[dev-dependencies]
+atom_builtins = { path = "../atom_builtins" }
+
 [lints]
 workspace = true

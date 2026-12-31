@@ -63,6 +63,7 @@ dependencies = [
 name = "atom_interp"
 version = "0.1.16"
 dependencies = [
+ "atom_builtins",
  "atom_bytecode",
  "atom_compiler",
  "atom_gc",

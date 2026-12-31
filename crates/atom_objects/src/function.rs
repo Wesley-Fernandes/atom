@@ -5,6 +5,11 @@ use atom_value::Value;
 
 use crate::ObjectData;
 
+/// Bits das propriedades criadas sob demanda em funções.
+pub const LAZY_NAME: u8 = 1;
+pub const LAZY_LENGTH: u8 = 2;
+pub const LAZY_PROTOTYPE: u8 = 4;
+
 /// Dados de uma função: campos diretos de chamada mais as propriedades
 /// comuns (shape, slots, modo dicionário) que toda função também aceita.
 #[derive(Debug)]
@@ -17,6 +22,7 @@ pub struct FunctionData {
     new_target: Value,
     native_id: Option<i32>,
     ctor: bool,
+    lazy: u8,
 }
 
 impl FunctionData {
@@ -40,7 +46,23 @@ impl FunctionData {
             new_target,
             native_id,
             ctor,
+            lazy: 0,
         }
+    }
+
+    /// Bits das propriedades `name`, `length` e `prototype` ainda não criadas.
+    pub fn lazy_props(&self) -> u8 {
+        self.lazy
+    }
+
+    /// Define os bits das propriedades pendentes.
+    pub fn set_lazy_props(&mut self, mask: u8) {
+        self.lazy = mask;
+    }
+
+    /// Marca uma propriedade pendente como já materializada ou removida.
+    pub fn clear_lazy_props(&mut self, bit: u8) {
+        self.lazy &= !bit;
     }
 
     /// Propriedades comuns da função.

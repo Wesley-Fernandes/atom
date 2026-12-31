@@ -246,7 +246,7 @@ impl BuiltinHost for Interpreter {
             .as_cell()
             .and_then(|cell| self.runtime.builtin_backing(cell))
             .unwrap_or(object);
-        own_keys(&self.runtime, target).map_err(runtime_error_to_host)
+        own_keys(&mut self.runtime, target).map_err(runtime_error_to_host)
     }
 
     fn define_own_property(
@@ -272,7 +272,7 @@ impl BuiltinHost for Interpreter {
     }
 
     fn get_own_property_descriptor(
-        &self,
+        &mut self,
         object: Value,
         key: &PropertyKey,
     ) -> Option<PropertyDescriptor> {
@@ -280,6 +280,9 @@ impl BuiltinHost for Interpreter {
             .as_cell()
             .and_then(|cell| self.runtime.builtin_backing(cell))
             .unwrap_or(object);
+        if object::ensure_function_props_for_key(&mut self.runtime, target, key).is_err() {
+            return None;
+        }
         if !object::has_own_property(&self.runtime, target, key) {
             return None;
         }

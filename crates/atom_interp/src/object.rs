@@ -79,6 +79,91 @@ pub(crate) fn is_hidden_key(key: &PropertyKey) -> bool {
     key.as_utf16().first() == Some(&0)
 }
 
+fn units_eq_ascii(units: &[u16], text: &str) -> bool {
+    units.len() == text.len()
+        && units
+            .iter()
+            .zip(text.bytes())
+            .all(|(&unit, byte)| unit == u16::from(byte))
+}
+
+/// Bit da propriedade preguiçosa de função que corresponde à chave (0 se não for).
+pub(crate) fn lazy_bit_for_key(key: &PropertyKey) -> u8 {
+    let units = key.as_utf16();
+    if units.first() == Some(&0) {
+        return 0;
+    }
+    if units_eq_ascii(units, "name") {
+        atom_objects::LAZY_NAME
+    } else if units_eq_ascii(units, "length") {
+        atom_objects::LAZY_LENGTH
+    } else if units_eq_ascii(units, "prototype") {
+        atom_objects::LAZY_PROTOTYPE
+    } else {
+        0
+    }
+}
+
+/// Bits das propriedades sob demanda ainda pendentes em uma função.
+pub(crate) fn function_lazy_mask(rt: &Runtime, value: Value) -> u8 {
+    atom_objects::function_data(&rt.heap, value)
+        .map(|function| function.lazy_props())
+        .unwrap_or(0)
+}
+
+/// Cria as propriedades `name`, `length` e `prototype` pendentes de uma função,
+/// na ordem original de criação.
+pub(crate) fn ensure_function_props(rt: &mut Runtime, value: Value) -> Result<(), RuntimeError> {
+    let mask = function_lazy_mask(rt, value);
+    if mask == 0 {
+        return Ok(());
+    }
+    let Some(data) = atom_objects::function_data_mut(&mut rt.heap, value) else {
+        return Ok(());
+    };
+    data.set_lazy_props(0);
+    let info = function_info(rt, value);
+    let guard = rt.roots.pin(value);
+    if mask & atom_objects::LAZY_NAME != 0 {
+        let name = info.as_ref().map(|info| info.name.as_str()).unwrap_or("");
+        let name_value = rt.intern_ascii(name)?;
+        let name_guard = rt.roots.pin(name_value);
+        define_own_data(rt, value, &PropertyKey::from_utf8("name"), name_value)?;
+        drop(name_guard);
+    }
+    if mask & atom_objects::LAZY_LENGTH != 0 {
+        let count = info.as_ref().map(|info| info.param_count).unwrap_or(0);
+        define_own_data(
+            rt,
+            value,
+            &PropertyKey::from_utf8("length"),
+            Value::from_f64(f64::from(count)),
+        )?;
+    }
+    if mask & atom_objects::LAZY_PROTOTYPE != 0 {
+        let proto = alloc_object_value(rt)?;
+        let proto_guard = rt.roots.pin(proto);
+        define_own_data(rt, value, &PropertyKey::from_utf8("prototype"), proto)?;
+        define_own_data(rt, proto, &PropertyKey::from_utf8("constructor"), value)?;
+        drop(proto_guard);
+    }
+    drop(guard);
+    Ok(())
+}
+
+/// Materializa as propriedades pendentes quando a chave é uma delas.
+pub(crate) fn ensure_function_props_for_key(
+    rt: &mut Runtime,
+    value: Value,
+    key: &PropertyKey,
+) -> Result<(), RuntimeError> {
+    let bit = lazy_bit_for_key(key);
+    if bit != 0 && function_lazy_mask(rt, value) & bit != 0 {
+        ensure_function_props(rt, value)?;
+    }
+    Ok(())
+}
+
 fn own_named_get(rt: &Runtime, object: Value, key: &PropertyKey) -> Option<Value> {
     if let Some(cell) = object.as_cell()
         && let Some(backing) = rt.builtin_backing(cell)
@@ -384,6 +469,7 @@ pub(crate) fn get_property(rt: &mut Runtime, object: Value, key: &PropertyKey) -
         return PropertyLookup::Data(value);
     }
     if is_object_like(rt, object) {
+        let _ = ensure_function_props_for_key(rt, object, key);
         return lookup_object_property(rt, object, key);
     }
     if object.is_number() {
@@ -471,6 +557,9 @@ pub(crate) fn define_own_data(
     value: Value,
 ) -> Result<(), RuntimeError> {
     let target = resolve_backing(rt, object);
+    if !is_hidden_key(key) && function_lazy_mask(rt, target) != 0 {
+        ensure_function_props(rt, target)?;
+    }
     if target == rt.global_object {
         let has_data = own_named_get(rt, target, key).is_some();
         let units = key.as_utf16();
@@ -525,6 +614,9 @@ pub(crate) fn set_property(
         }
         return Ok(SetOutcome::Done);
     }
+    if !is_hidden_key(key) && function_lazy_mask(rt, object) != 0 {
+        ensure_function_props(rt, object)?;
+    }
     if let Some(index) = key.array_index()
         && builtin_indexed_set(rt, object, index, value)?
     {
@@ -557,6 +649,13 @@ pub(crate) fn delete_property(
     object: Value,
     key: &PropertyKey,
 ) -> Result<bool, RuntimeError> {
+    let bit = lazy_bit_for_key(key);
+    if bit != 0 && function_lazy_mask(rt, object) & bit != 0 {
+        if let Some(data) = atom_objects::function_data_mut(&mut rt.heap, object) {
+            data.clear_lazy_props(bit);
+        }
+        return Ok(true);
+    }
     if object == rt.global_object || resolve_backing(rt, object) == rt.global_object {
         rt.bump_global_version();
     }
@@ -588,7 +687,9 @@ pub(crate) fn delete_property(
 pub(crate) fn has_own_property(rt: &Runtime, object: Value, key: &PropertyKey) -> bool {
     match heap_kind(rt, object) {
         Some(HeapKind::Object) => {
-            own_named_get(rt, object, key).is_some()
+            let bit = lazy_bit_for_key(key);
+            let lazy = bit != 0 && function_lazy_mask(rt, object) & bit != 0;
+            lazy || own_named_get(rt, object, key).is_some()
                 || own_named_get(rt, object, &accessor_key(b'g', key.as_utf16())).is_some()
         }
         Some(HeapKind::Array) => {
@@ -638,9 +739,12 @@ pub(crate) fn has_property(rt: &Runtime, object: Value, key: &PropertyKey) -> bo
 }
 
 /// Chaves próprias visíveis (exclui chaves ocultas e buracos de array).
-pub(crate) fn own_keys(rt: &Runtime, object: Value) -> Result<Vec<PropertyKey>, RuntimeError> {
+pub(crate) fn own_keys(rt: &mut Runtime, object: Value) -> Result<Vec<PropertyKey>, RuntimeError> {
     match heap_kind(rt, object) {
         Some(HeapKind::Object) => {
+            if function_lazy_mask(rt, object) != 0 {
+                ensure_function_props(rt, object)?;
+            }
             let keys = object_own_keys(&rt.heap, &rt.shapes, object)?;
             Ok(keys.into_iter().filter(|key| !is_hidden_key(key)).collect())
         }
@@ -739,6 +843,9 @@ pub(crate) fn define_accessor(
 ) -> Result<(), RuntimeError> {
     if !is_object_like(rt, object) {
         return Err(RuntimeError::TypeError("acessor exige objeto".to_string()));
+    }
+    if !is_hidden_key(key) && function_lazy_mask(rt, object) != 0 {
+        ensure_function_props(rt, object)?;
     }
     if object == rt.global_object || resolve_backing(rt, object) == rt.global_object {
         rt.bump_global_version();

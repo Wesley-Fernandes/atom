@@ -10,8 +10,8 @@ use crate::builtins::{self, NativeId};
 use crate::env;
 use crate::interp::Interpreter;
 use crate::object::{
-    self, PropertyLookup, alloc_array_value, alloc_object_with_proto, define_own_data,
-    get_property, hidden_get, is_object_like,
+    self, PropertyLookup, alloc_array_value, alloc_object_with_proto, get_property, hidden_get,
+    is_object_like,
 };
 use crate::runtime::Runtime;
 use crate::stack::FrameState;
@@ -73,7 +73,7 @@ impl Interpreter {
             Value::UNDEFINED
         };
         let constructable = !info.is_arrow && !info.is_generator && !info.is_async;
-        let data = atom_objects::FunctionData::new(
+        let mut data = atom_objects::FunctionData::new(
             Some(info.clone()),
             frame_env,
             frame_this,
@@ -82,41 +82,12 @@ impl Interpreter {
             None,
             constructable,
         );
-        let function = crate::object::alloc_function_with_proto(rt, function_proto, data)?;
-        let guard = rt.roots.pin(function);
-        let name_value = rt.intern_ascii(&info.name)?;
-        let name_guard = rt.roots.pin(name_value);
-        define_own_data(
-            rt,
-            function,
-            &atom_objects::PropertyKey::from_utf8("name"),
-            name_value,
-        )?;
-        drop(name_guard);
-        define_own_data(
-            rt,
-            function,
-            &atom_objects::PropertyKey::from_utf8("length"),
-            Value::from_f64(f64::from(info.param_count)),
-        )?;
-        if !info.is_arrow && !info.is_generator && !info.is_async {
-            let proto = object::alloc_object_value(rt)?;
-            let proto_guard = rt.roots.pin(proto);
-            define_own_data(
-                rt,
-                function,
-                &atom_objects::PropertyKey::from_utf8("prototype"),
-                proto,
-            )?;
-            define_own_data(
-                rt,
-                proto,
-                &atom_objects::PropertyKey::from_utf8("constructor"),
-                function,
-            )?;
-            drop(proto_guard);
+        let mut lazy = atom_objects::LAZY_NAME | atom_objects::LAZY_LENGTH;
+        if constructable {
+            lazy |= atom_objects::LAZY_PROTOTYPE;
         }
-        drop(guard);
+        data.set_lazy_props(lazy);
+        let function = crate::object::alloc_function_with_proto(rt, function_proto, data)?;
         Ok(function)
     }
 
