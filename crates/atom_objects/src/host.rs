@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::fmt;
 
-use atom_gc::{RootSet, Tracer};
+use atom_gc::{Relocator, RootSet, Tracer};
 use atom_value::{CellId, Value};
 
 use crate::{JsHeap, ObjectError, PropertyKey, ShapeTable};
@@ -39,6 +39,9 @@ pub trait BuiltinPayload: fmt::Debug + Any {
     fn trace_ephemerons(&self, _out: &mut Vec<(CellId, Value)>) {}
 
     fn sweep_weak(&mut self, _alive: &dyn Fn(CellId) -> bool) {}
+
+    /// Reescreve referências guardadas no payload depois de uma coleta móvel.
+    fn update_refs(&mut self, _relocator: &Relocator) {}
 
     /// Itens iteráveis da coleção (`None` quando o payload não é iterável).
     fn iterable_snapshot(&self) -> Option<BuiltinIterable> {

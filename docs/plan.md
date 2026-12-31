@@ -194,7 +194,7 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - [x] **T2.10a: realocação em `atom_gc`**
     - Fazer: mapa de realocação, `CellData::update_refs`, reescrita das raízes e modo `ATOM_GC_MOVE=1` que move todas as células vivas a cada alocação.
     - Teste: handles, `RootArray`, `SlotArray`, `RootGuard` e referências de payload sobrevivem à realocação.
-  - [ ] **T2.10b: referências em `atom_objects`**
+  - [x] **T2.10b: referências em `atom_objects`**
     - Fazer: `update_refs` para objetos, arrays, funções, ropes, símbolos e payloads de builtin.
   - [ ] **T2.10c: interpretador e bibliotecas**
     - Fazer: estado persistente do runtime e `Value` temporários em handles; JIT antigo desligado no modo móvel; `atom_builtins`.

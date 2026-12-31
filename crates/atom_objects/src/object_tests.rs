@@ -557,3 +557,120 @@ fn function_cell_has_direct_fields_and_common_properties() {
     assert!(object_has_own(&heap, &shapes, function, &key("extra")));
     assert_eq!(keys(&heap, &shapes, function), vec![key_units("extra")]);
 }
+
+#[test]
+fn moving_heap_updates_references_in_all_object_payloads() {
+    use crate::{
+        FunctionData, SymbolData, alloc_array, array_get, array_set, concat_strings,
+        function_data, object_shape_id, string_units,
+    };
+
+    let mut heap = JsHeap::new();
+    heap.set_moving(true);
+    let roots = heap.roots();
+    let mut shapes = ShapeTable::new();
+
+    let leaf = alloc_object(&mut heap).expect("folha");
+    let leaf_guard = roots.pin(leaf);
+    let other = alloc_object(&mut heap).expect("outra folha");
+    let other_guard = roots.pin(other);
+
+    let object = alloc_object(&mut heap).expect("objeto");
+    let object_guard = roots.pin(object);
+    for index in 0..6 {
+        object_set(
+            &mut heap,
+            &mut shapes,
+            object,
+            PropertyKey::from_utf8(&format!("p{index}")),
+            if index % 2 == 0 {
+                leaf_guard.value()
+            } else {
+                other_guard.value()
+            },
+        )
+        .expect("prop");
+    }
+
+    let array = alloc_array(&mut heap).expect("array");
+    let array_guard = roots.pin(array);
+    array_set(&mut heap, array, 0, leaf_guard.value()).expect("elemento");
+    array_set(&mut heap, array, 2000, other_guard.value()).expect("esparso");
+
+    let left = alloc_string(&mut heap, &[b'a' as u16, b'b' as u16]).expect("left");
+    let left_guard = roots.pin(left);
+    let right = alloc_string(&mut heap, &[b'c' as u16, b'd' as u16]).expect("right");
+    let right_guard = roots.pin(right);
+    let rope = concat_strings(&mut heap, left_guard.value(), right_guard.value()).expect("rope");
+    let rope_guard = roots.pin(rope);
+
+    let symbol = heap
+        .alloc(HeapCell::Symbol(SymbolData::new(7, leaf_guard.value(), false)))
+        .expect("symbol");
+    let symbol_guard = roots.pin(symbol);
+
+    let function = crate::alloc_function(
+        &mut heap,
+        FunctionData::new(
+            None,
+            leaf_guard.value(),
+            other_guard.value(),
+            leaf_guard.value(),
+            other_guard.value(),
+            None,
+            false,
+        ),
+    )
+    .expect("função");
+    let function_guard = roots.pin(function);
+    object_set(
+        &mut heap,
+        &mut shapes,
+        function,
+        key("comum"),
+        leaf_guard.value(),
+    )
+    .expect("prop comum");
+
+    // Uma nova alocação realoca todas as células vivas e reescreve tudo.
+    let _force = alloc_array(&mut heap).expect("força realocação");
+    let _force_guard = roots.pin(_force);
+
+    let leaf_now = leaf_guard.value();
+    let other_now = other_guard.value();
+    let object_now = object_guard.value();
+    assert_eq!(
+        object_get(&heap, &shapes, object_now, &key("p0")),
+        Some(leaf_now)
+    );
+    assert_eq!(
+        object_get(&heap, &shapes, object_now, &key("p5")),
+        Some(other_now)
+    );
+    assert!(object_shape_id(&heap, object_now).is_some());
+
+    let array_now = array_guard.value();
+    assert_eq!(array_get(&heap, array_now, 0), Some(leaf_now));
+    assert_eq!(array_get(&heap, array_now, 2000), Some(other_now));
+
+    let rope_now = rope_guard.value();
+    assert_eq!(
+        string_units(&heap, rope_now).expect("unidades"),
+        "abcd".encode_utf16().collect::<Vec<u16>>()
+    );
+    let symbol_now = symbol_guard.value();
+    match heap.get(symbol_now.as_cell().unwrap()).expect("símbolo").data() {
+        HeapCell::Symbol(data) => assert_eq!(data.description, leaf_now),
+        other => panic!("símbolo esperado, veio {other:?}"),
+    }
+    let function_now = function_guard.value();
+    let data = function_data(&heap, function_now).expect("função");
+    assert_eq!(data.env(), leaf_now);
+    assert_eq!(data.this(), other_now);
+    assert_eq!(data.home(), leaf_now);
+    assert_eq!(data.new_target(), other_now);
+    assert_eq!(
+        object_get(&heap, &shapes, function_now, &key("comum")),
+        Some(leaf_now)
+    );
+}

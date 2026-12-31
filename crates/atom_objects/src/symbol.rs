@@ -1,4 +1,4 @@
-use atom_gc::Tracer;
+use atom_gc::{Relocator, Tracer};
 use atom_value::Value;
 
 /// Representação de `Symbol` no heap.
@@ -23,5 +23,9 @@ impl SymbolData {
 
     pub fn trace(&self, tracer: &mut Tracer) {
         tracer.mark_value(self.description);
+    }
+
+    pub(crate) fn update_refs(&mut self, relocator: &Relocator) {
+        self.description = relocator.resolve_value(self.description);
     }
 }

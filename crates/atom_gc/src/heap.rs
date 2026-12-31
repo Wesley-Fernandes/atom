@@ -226,9 +226,9 @@ impl<P: CellData> Heap<P> {
 
     /// Realoca todas as células vivas para novos índices e reescreve raízes e
     /// referências internas com o mapa de realocação.
-    fn relocate_all(&mut self) {
+    fn relocate_all(&mut self, origin: CellId) -> CellId {
         if self.live == 0 {
-            return;
+            return origin;
         }
         let old_slots = std::mem::take(&mut self.slots);
         let old_len = old_slots.len();
@@ -241,7 +241,7 @@ impl<P: CellData> Heap<P> {
         let count = cells.len();
         if count == 0 {
             self.slots = vec![None];
-            return;
+            return origin;
         }
         let new_len = count + 2;
         let mut used = vec![false; new_len];
@@ -280,6 +280,7 @@ impl<P: CellData> Heap<P> {
             .filter(|&index| !used[index as usize])
             .collect();
         self.slots = new_slots;
+        relocator.resolve(origin)
     }
 
     /// Liga ou desliga a coleta automática por crescimento do heap.
@@ -311,9 +312,6 @@ impl<P: CellData> Heap<P> {
         if self.stress || (self.auto_collect && self.live >= self.next_collect) {
             self.collect();
         }
-        if self.moving {
-            self.relocate_all();
-        }
         if let Some(limit) = self.limit {
             if self.live >= limit {
                 return Err(GcError::OutOfMemory);
@@ -333,6 +331,10 @@ impl<P: CellData> Heap<P> {
         self.live += 1;
         self.allocations += 1;
         let id = CellId::new(index).expect("índice de célula é sempre maior que zero");
+        if self.moving {
+            let moved = self.relocate_all(id);
+            return Ok(Value::from_cell(moved));
+        }
         Ok(Value::from_cell(id))
     }
 

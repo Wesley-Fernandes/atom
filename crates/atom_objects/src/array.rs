@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use atom_gc::{GcError, Tracer, write_ref};
+use atom_gc::{GcError, Relocator, Tracer, write_ref};
 use atom_value::{CellId, Value};
 
 use crate::{HeapCell, JsHeap, ObjectData, ObjectError, PropertyKey, ShapeTable};
@@ -130,6 +130,22 @@ impl ArrayData {
             }
         }
         self.props.trace(tracer);
+    }
+
+    pub(crate) fn update_refs(&mut self, relocator: &Relocator) {
+        if let Some(sparse) = &mut self.sparse {
+            for value in sparse.values_mut() {
+                *value = relocator.resolve_value(*value);
+            }
+        }
+        if let ArrayElements::Generic(slots) = &mut self.elements {
+            for value in slots {
+                if !value.is_empty() {
+                    *value = relocator.resolve_value(*value);
+                }
+            }
+        }
+        self.props.update_refs(relocator);
     }
 
     pub(crate) fn props(&self) -> &ObjectData {

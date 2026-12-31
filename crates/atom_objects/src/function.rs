@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use atom_bytecode::FunctionInfo;
+use atom_gc::{Relocator, Tracer};
 use atom_value::Value;
 
 use crate::ObjectData;
@@ -113,5 +114,24 @@ impl FunctionData {
     /// `true` se a função pode ser usada com `new`.
     pub fn is_constructable(&self) -> bool {
         self.ctor
+    }
+
+    pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        self.props.trace(tracer);
+        for value in [self.env, self.this, self.home, self.new_target] {
+            tracer.mark_value(value);
+        }
+    }
+
+    pub(crate) fn update_refs(&mut self, relocator: &Relocator) {
+        self.props.update_refs(relocator);
+        for value in [
+            &mut self.env,
+            &mut self.this,
+            &mut self.home,
+            &mut self.new_target,
+        ] {
+            *value = relocator.resolve_value(*value);
+        }
     }
 }

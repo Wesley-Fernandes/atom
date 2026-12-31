@@ -1,4 +1,4 @@
-use atom_gc::{CellData, CellKind, Heap, Tracer};
+use atom_gc::{CellData, CellKind, Heap, Relocator, Tracer};
 use atom_value::{CellId, Value};
 
 use crate::{
@@ -36,7 +36,7 @@ impl CellData for HeapCell {
             Self::Symbol(symbol) => symbol.trace(tracer),
             Self::BigInt(_) => {}
             Self::Object(object) => object.trace(tracer),
-            Self::Function(function) => function.props().trace(tracer),
+            Self::Function(function) => function.trace(tracer),
             Self::Array(array) => array.trace(tracer),
             Self::Builtin(builtin) => builtin.trace(tracer),
         }
@@ -51,6 +51,18 @@ impl CellData for HeapCell {
     fn sweep_weak(&mut self, alive: &dyn Fn(CellId) -> bool) {
         if let Self::Builtin(builtin) = self {
             builtin.sweep_weak(alive);
+        }
+    }
+
+    fn update_refs(&mut self, relocator: &Relocator) {
+        match self {
+            Self::String(string) => string.update_refs(relocator),
+            Self::Symbol(symbol) => symbol.update_refs(relocator),
+            Self::BigInt(_) => {}
+            Self::Object(object) => object.update_refs(relocator),
+            Self::Function(function) => function.update_refs(relocator),
+            Self::Array(array) => array.update_refs(relocator),
+            Self::Builtin(builtin) => builtin.update_refs(relocator),
         }
     }
 }

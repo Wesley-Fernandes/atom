@@ -1,4 +1,4 @@
-use atom_gc::{GcError, Tracer, write_ref};
+use atom_gc::{GcError, Relocator, Tracer, write_ref};
 use atom_value::{CellId, Value};
 
 use crate::{FunctionData, HeapCell, JsHeap, ObjectError, PropertyKey, ShapeId, ShapeTable};
@@ -227,6 +227,21 @@ impl ObjectData {
         }
         for value in &self.overflow {
             tracer.mark_value(*value);
+        }
+    }
+
+    pub(crate) fn update_refs(&mut self, relocator: &Relocator) {
+        if let Some(entries) = self.dictionary.as_mut() {
+            for (_, value) in entries {
+                *value = relocator.resolve_value(*value);
+            }
+            return;
+        }
+        for value in &mut self.inline[..usize::from(self.inline_len)] {
+            *value = relocator.resolve_value(*value);
+        }
+        for value in &mut self.overflow {
+            *value = relocator.resolve_value(*value);
         }
     }
 }

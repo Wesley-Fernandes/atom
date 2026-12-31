@@ -1,4 +1,4 @@
-use atom_gc::{GcError, Tracer};
+use atom_gc::{GcError, Relocator, Tracer};
 use atom_value::{CellId, Value};
 
 use crate::{HeapCell, JsHeap, ObjectError};
@@ -109,6 +109,13 @@ impl StringData {
         if let Self::Rope { left, right, .. } = self {
             tracer.mark(*left);
             tracer.mark(*right);
+        }
+    }
+
+    pub(crate) fn update_refs(&mut self, relocator: &Relocator) {
+        if let Self::Rope { left, right, .. } = self {
+            *left = relocator.resolve(*left);
+            *right = relocator.resolve(*right);
         }
     }
 }
