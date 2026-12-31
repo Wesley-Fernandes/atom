@@ -1,7 +1,9 @@
 use atom_gc::{CellData, CellKind, Heap, Tracer};
 use atom_value::{CellId, Value};
 
-use crate::{ArrayData, BigIntData, BuiltinPayload, ObjectData, StringData, SymbolData};
+use crate::{
+    ArrayData, BigIntData, BuiltinPayload, FunctionData, ObjectData, StringData, SymbolData,
+};
 
 /// Payload de célula usado pelas estruturas de `atom_objects`.
 #[derive(Debug)]
@@ -10,6 +12,7 @@ pub enum HeapCell {
     Symbol(SymbolData),
     BigInt(BigIntData),
     Object(ObjectData),
+    Function(FunctionData),
     Array(ArrayData),
     Builtin(Box<dyn BuiltinPayload>),
 }
@@ -21,6 +24,7 @@ impl CellData for HeapCell {
             Self::Symbol(_) => CellKind::Symbol,
             Self::BigInt(_) => CellKind::BigInt,
             Self::Object(_) => CellKind::Object,
+            Self::Function(_) => CellKind::Function,
             Self::Array(_) => CellKind::Array,
             Self::Builtin(_) => CellKind::Host,
         }
@@ -32,6 +36,7 @@ impl CellData for HeapCell {
             Self::Symbol(symbol) => symbol.trace(tracer),
             Self::BigInt(_) => {}
             Self::Object(object) => object.trace(tracer),
+            Self::Function(function) => function.props().trace(tracer),
             Self::Array(array) => array.trace(tracer),
             Self::Builtin(builtin) => builtin.trace(tracer),
         }

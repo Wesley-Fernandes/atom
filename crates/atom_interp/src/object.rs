@@ -30,7 +30,9 @@ pub(crate) enum HeapKind {
 pub(crate) fn heap_kind(rt: &Runtime, value: Value) -> Option<HeapKind> {
     let cell = value.as_cell()?;
     match rt.heap.get(cell).map(|cell| cell.data()) {
-        Some(HeapCell::Object(_)) | Some(HeapCell::Builtin(_)) => Some(HeapKind::Object),
+        Some(HeapCell::Object(_)) | Some(HeapCell::Function(_)) | Some(HeapCell::Builtin(_)) => {
+            Some(HeapKind::Object)
+        }
         Some(HeapCell::Array(_)) => Some(HeapKind::Array),
         Some(HeapCell::String(_)) => Some(HeapKind::String),
         _ => None,
@@ -161,6 +163,18 @@ pub(crate) fn alloc_object_with_proto(
     Ok(value)
 }
 
+pub(crate) fn alloc_function_with_proto(
+    rt: &mut Runtime,
+    proto: Value,
+    data: atom_objects::FunctionData,
+) -> Result<Value, RuntimeError> {
+    let value = atom_objects::alloc_function(&mut rt.heap, data)?;
+    let guard = rt.roots.pin(proto);
+    hidden_set_key(rt, value, rt.hidden_keys.proto.clone(), proto)?;
+    drop(guard);
+    Ok(value)
+}
+
 pub(crate) fn alloc_array_value(rt: &mut Runtime) -> Result<Value, RuntimeError> {
     let proto = rt.intrinsics.array_proto;
     alloc_array_with_proto(rt, proto)
@@ -191,16 +205,19 @@ pub(crate) fn set_proto(rt: &mut Runtime, object: Value, proto: Value) -> Result
 }
 
 pub(crate) fn function_info(rt: &Runtime, value: Value) -> Option<Rc<FunctionInfo>> {
-    let cell = value.as_cell()?;
-    if own_named_get(rt, value, &rt.hidden_keys.fun)? != Value::TRUE {
-        return None;
-    }
-    rt.functions.get(&cell).cloned()
+    atom_objects::function_data(&rt.heap, value).and_then(|function| function.code().cloned())
 }
 
 pub(crate) fn native_id(rt: &Runtime, value: Value) -> Option<i32> {
-    value.as_cell()?;
-    own_named_get(rt, value, &rt.hidden_keys.native)?.as_int32()
+    atom_objects::function_data(&rt.heap, value).and_then(|function| function.native_id())
+}
+
+pub(crate) fn is_constructable(rt: &Runtime, value: Value) -> bool {
+    if let Some(function) = atom_objects::function_data(&rt.heap, value) {
+        return function.is_constructable();
+    }
+    atom_objects::function_data(&rt.heap, value).is_none()
+        && hidden_get(rt, value, "ctor") == Some(Value::TRUE)
 }
 
 pub(crate) fn host_native_id(rt: &Runtime, value: Value) -> Option<usize> {

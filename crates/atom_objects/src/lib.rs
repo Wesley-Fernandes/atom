@@ -9,6 +9,7 @@ mod array;
 mod bigint;
 mod cell;
 mod error;
+mod function;
 mod host;
 mod interner;
 mod key;
@@ -34,6 +35,7 @@ pub use array::{
 pub use bigint::BigIntData;
 pub use cell::{HeapCell, JsHeap};
 pub use error::ObjectError;
+pub use function::FunctionData;
 pub use host::{
     BuiltinHost, BuiltinIntrinsics, BuiltinIterable, BuiltinPayload, HostError, IndexedWrite,
     NativeFn, PrimitiveHint, PropertyDescriptor,
@@ -41,8 +43,9 @@ pub use host::{
 pub use interner::StringInterner;
 pub use key::PropertyKey;
 pub use object::{
-    ObjectData, alloc_object, object_delete, object_get, object_get_slot, object_has_own,
-    object_own_keys, object_set, object_set_slot, object_shape_id,
+    ObjectData, alloc_function, alloc_object, function_data, function_data_mut, object_delete,
+    object_get, object_get_slot, object_has_own, object_own_keys, object_set, object_set_slot,
+    object_shape_id,
 };
 pub use shape::{ShapeId, ShapeTable};
 pub use string::{

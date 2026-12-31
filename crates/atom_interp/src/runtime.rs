@@ -22,10 +22,7 @@ use crate::convert::{
 /// Chaves internas ("hidden", prefixo U+0000) pré-internadas para o caminho
 /// de chamada e de objetos, evitando alocar `PropertyKey` a cada consulta.
 pub(crate) struct HiddenKeys {
-    pub(crate) fun: PropertyKey,
-    pub(crate) native: PropertyKey,
     pub(crate) host_native: PropertyKey,
-    pub(crate) env: PropertyKey,
     pub(crate) proto: PropertyKey,
 }
 
@@ -148,10 +145,7 @@ impl Runtime {
             host_natives: Vec::new(),
             builtin_props: HashMap::new(),
             hidden_keys: HiddenKeys {
-                fun: crate::object::hidden_key("fun"),
-                native: crate::object::hidden_key("native"),
                 host_native: crate::object::hidden_key("host_native"),
-                env: crate::object::hidden_key("env"),
                 proto: crate::object::hidden_key("proto"),
             },
             next_symbol_id: 1,
@@ -285,7 +279,7 @@ impl Runtime {
         };
         matches!(
             self.heap.get(cell).map(|cell| cell.data()),
-            Some(HeapCell::Object(_))
+            Some(HeapCell::Object(_) | HeapCell::Function(_))
         )
     }
 
@@ -305,7 +299,12 @@ impl Runtime {
         if let Some(cell) = value.as_cell() {
             return matches!(
                 self.heap.get(cell).map(|cell| cell.data()),
-                Some(HeapCell::Object(_) | HeapCell::Array(_) | HeapCell::Builtin(_))
+                Some(
+                    HeapCell::Object(_)
+                        | HeapCell::Function(_)
+                        | HeapCell::Array(_)
+                        | HeapCell::Builtin(_)
+                )
             );
         }
         false

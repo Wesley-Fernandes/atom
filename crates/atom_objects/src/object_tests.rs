@@ -508,3 +508,52 @@ fn layout_uses_inline_slots_overflow_and_dictionary() {
     };
     assert!(data.is_dictionary());
 }
+
+#[test]
+fn function_cell_has_direct_fields_and_common_properties() {
+    use crate::{FunctionData, function_data, function_data_mut};
+    let mut heap = JsHeap::new();
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+    let mut shapes = ShapeTable::new();
+    let env = atom_value::Value::from_i32(7);
+    let function = crate::alloc_function(
+        &mut heap,
+        FunctionData::new(
+            None,
+            env,
+            atom_value::Value::UNDEFINED,
+            atom_value::Value::UNDEFINED,
+            atom_value::Value::UNDEFINED,
+            Some(42),
+            true,
+        ),
+    )
+    .expect("função");
+    let _handle = scope.handle(function);
+    let data = function_data(&heap, function).expect("dados diretos");
+    assert_eq!(data.env(), env);
+    assert_eq!(data.native_id(), Some(42));
+    assert!(data.is_constructable());
+    function_data_mut(&mut heap, function)
+        .unwrap()
+        .set_home(atom_value::Value::from_i32(9));
+    assert_eq!(
+        function_data(&heap, function).unwrap().home(),
+        atom_value::Value::from_i32(9)
+    );
+    object_set(
+        &mut heap,
+        &mut shapes,
+        function,
+        key("extra"),
+        atom_value::Value::from_i32(3),
+    )
+    .expect("propriedade comum");
+    assert_eq!(
+        object_get(&heap, &shapes, function, &key("extra")),
+        Some(atom_value::Value::from_i32(3))
+    );
+    assert!(object_has_own(&heap, &shapes, function, &key("extra")));
+    assert_eq!(keys(&heap, &shapes, function), vec![key_units("extra")]);
+}

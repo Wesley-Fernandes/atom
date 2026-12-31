@@ -1,7 +1,7 @@
 use atom_gc::{GcError, Tracer, write_ref};
 use atom_value::{CellId, Value};
 
-use crate::{HeapCell, JsHeap, ObjectError, PropertyKey, ShapeId, ShapeTable};
+use crate::{FunctionData, HeapCell, JsHeap, ObjectError, PropertyKey, ShapeId, ShapeTable};
 
 /// Quantidade de slots guardados dentro do próprio objeto.
 const INLINE_SLOTS: usize = 4;
@@ -235,19 +235,57 @@ fn object_cell(value: Value) -> Result<CellId, ObjectError> {
     value.as_cell().ok_or(ObjectError::NotObject)
 }
 
+fn cell_object_data(cell: &HeapCell) -> Option<&ObjectData> {
+    match cell {
+        HeapCell::Object(object) => Some(object),
+        HeapCell::Function(function) => Some(function.props()),
+        _ => None,
+    }
+}
+
+fn cell_object_data_mut(cell: &mut HeapCell) -> Option<&mut ObjectData> {
+    match cell {
+        HeapCell::Object(object) => Some(object),
+        HeapCell::Function(function) => Some(function.props_mut()),
+        _ => None,
+    }
+}
+
 fn object_data(heap: &JsHeap, value: Value) -> Result<&ObjectData, ObjectError> {
     let cell = object_cell(value)?;
-    match heap.data(cell) {
-        Some(HeapCell::Object(object)) => Ok(object),
-        _ => Err(ObjectError::NotObject),
-    }
+    heap.data(cell)
+        .and_then(cell_object_data)
+        .ok_or(ObjectError::NotObject)
 }
 
 fn object_data_mut(heap: &mut JsHeap, value: Value) -> Result<&mut ObjectData, ObjectError> {
     let cell = object_cell(value)?;
-    match heap.data_mut(cell) {
-        Some(HeapCell::Object(object)) => Ok(object),
-        _ => Err(ObjectError::NotObject),
+    heap.data_mut(cell)
+        .and_then(cell_object_data_mut)
+        .ok_or(ObjectError::NotObject)
+}
+
+/// Aloca uma função com seus campos diretos (código, ambiente, `this`, home,
+/// `new.target` e id nativo).
+pub fn alloc_function(heap: &mut JsHeap, data: FunctionData) -> Result<Value, GcError> {
+    heap.alloc(HeapCell::Function(data))
+}
+
+/// Dados diretos da função, se `value` for uma função.
+pub fn function_data(heap: &JsHeap, value: Value) -> Option<&FunctionData> {
+    let cell = value.as_cell()?;
+    match heap.data(cell)? {
+        HeapCell::Function(function) => Some(function),
+        _ => None,
+    }
+}
+
+/// Dados diretos da função para escrita.
+pub fn function_data_mut(heap: &mut JsHeap, value: Value) -> Option<&mut FunctionData> {
+    let cell = value.as_cell()?;
+    match heap.data_mut(cell)? {
+        HeapCell::Function(function) => Some(function),
+        _ => None,
     }
 }
 
@@ -278,6 +316,7 @@ pub fn object_shape_id(heap: &JsHeap, object: Value) -> Option<ShapeId> {
     let cell = object.as_cell()?;
     match heap.data(cell)? {
         HeapCell::Object(data) => (!data.is_dictionary()).then(|| data.shape()),
+        HeapCell::Function(data) => (!data.props().is_dictionary()).then(|| data.props().shape()),
         HeapCell::Array(data) => {
             let props = data.props();
             (!props.is_dictionary()).then(|| props.shape())
@@ -300,6 +339,11 @@ pub fn object_get_slot(
         {
             data.slot_get(slot)
         }
+        HeapCell::Function(data)
+            if !data.props().is_dictionary() && data.props().shape() == expected_shape =>
+        {
+            data.props().slot_get(slot)
+        }
         HeapCell::Array(data)
             if !data.props().is_dictionary() && data.props().shape() == expected_shape =>
         {
@@ -321,9 +365,17 @@ pub fn object_set_slot(
         return false;
     };
     let data = match heap.data_mut(cell) {
-        Some(HeapCell::Object(data)) => data,
-        Some(HeapCell::Array(data)) => data.props_mut(),
-        _ => return false,
+        Some(cell_data) => match cell_object_data_mut(cell_data) {
+            Some(data) => data,
+            None => {
+                if let HeapCell::Array(data) = cell_data {
+                    data.props_mut()
+                } else {
+                    return false;
+                }
+            }
+        },
+        None => return false,
     };
     if data.is_dictionary() || data.shape() != expected_shape {
         return false;

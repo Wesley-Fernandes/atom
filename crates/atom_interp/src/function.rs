@@ -11,7 +11,7 @@ use crate::env;
 use crate::interp::Interpreter;
 use crate::object::{
     self, PropertyLookup, alloc_array_value, alloc_object_with_proto, define_own_data,
-    get_property, hidden_get, hidden_set, is_object_like,
+    get_property, hidden_get, is_object_like,
 };
 use crate::runtime::Runtime;
 use crate::stack::FrameState;
@@ -43,8 +43,9 @@ impl Interpreter {
                 frame.callee(),
             )
         };
-        let frame_home =
-            hidden_get(&self.runtime, frame_callee, "home").unwrap_or(Value::UNDEFINED);
+        let frame_home = atom_objects::function_data(&self.runtime.heap, frame_callee)
+            .map(|function| function.home())
+            .unwrap_or(Value::UNDEFINED);
         self.create_closure_in(info, frame_env, frame_this, frame_new_target, frame_home)
     }
 
@@ -66,28 +67,23 @@ impl Interpreter {
         } else {
             rt.intrinsics.function_proto
         };
-        let function = alloc_object_with_proto(rt, function_proto)?;
+        let home = if info.is_arrow {
+            frame_home
+        } else {
+            Value::UNDEFINED
+        };
+        let constructable = !info.is_arrow && !info.is_generator && !info.is_async;
+        let data = atom_objects::FunctionData::new(
+            Some(info.clone()),
+            frame_env,
+            frame_this,
+            home,
+            frame_new_target,
+            None,
+            constructable,
+        );
+        let function = crate::object::alloc_function_with_proto(rt, function_proto, data)?;
         let guard = rt.roots.pin(function);
-        hidden_set(rt, function, "fun", Value::TRUE)?;
-        let cell = function
-            .as_cell()
-            .ok_or_else(|| RuntimeError::TypeError("função inválida".to_string()))?;
-        rt.functions.insert(cell, info.clone());
-        hidden_set(rt, function, "env", frame_env)?;
-        hidden_set(
-            rt,
-            function,
-            "home",
-            if info.is_arrow {
-                frame_home
-            } else {
-                Value::UNDEFINED
-            },
-        )?;
-        if info.is_arrow {
-            hidden_set(rt, function, "this", frame_this)?;
-            hidden_set(rt, function, "newtarget", frame_new_target)?;
-        }
         let name_value = rt.intern_ascii(&info.name)?;
         let name_guard = rt.roots.pin(name_value);
         define_own_data(
@@ -125,7 +121,8 @@ impl Interpreter {
     }
 
     pub(crate) fn read_closure_env(&self, function: Value) -> Option<atom_value::CellId> {
-        crate::object::hidden_get_key(&self.runtime, function, &self.runtime.hidden_keys.env)
+        atom_objects::function_data(&self.runtime.heap, function)
+            .map(|data| data.env())
             .and_then(|value| value.as_cell())
             .or(self.runtime.global_env)
     }
@@ -166,9 +163,10 @@ impl Interpreter {
         let derived = info.is_derived_constructor && construct;
         let (mut this_value, mut new_target_value) = (this, new_target);
         if is_arrow {
-            let rt = &self.runtime;
-            this_value = hidden_get(rt, function, "this").unwrap_or(Value::UNDEFINED);
-            new_target_value = hidden_get(rt, function, "newtarget").unwrap_or(Value::UNDEFINED);
+            if let Some(data) = atom_objects::function_data(&self.runtime.heap, function) {
+                this_value = data.this();
+                new_target_value = data.new_target();
+            }
         } else if !strict && !construct && (this_value.is_undefined() || this_value.is_null()) {
             this_value = self.runtime.global_object;
         }
@@ -267,18 +265,14 @@ impl Interpreter {
         args: &[Value],
         construct: bool,
     ) -> Result<(), RuntimeError> {
-        // Caminho rápido: função JavaScript está no mapa `functions`.
-        if let Some(cell) = function.as_cell()
-            && let Some(info) = self.runtime.functions.get(&cell).cloned()
-        {
+        // Caminho rápido: função JavaScript está no campo direto `code`.
+        if let Some(info) = object::function_info(&self.runtime, function) {
             return self.call_js_value(function, info, this, args, construct);
         }
         if let Some(host_idx) = object::host_native_id(&self.runtime, function) {
             let func = self.runtime.host_natives[host_idx];
             if construct {
-                let constructable =
-                    hidden_get(&self.runtime, function, "ctor") == Some(Value::TRUE);
-                if !constructable {
+                if !object::is_constructable(&self.runtime, function) {
                     return Err(RuntimeError::TypeError(
                         "função não é um construtor".to_string(),
                     ));
@@ -295,14 +289,10 @@ impl Interpreter {
                     "função nativa desconhecida".to_string(),
                 ));
             };
-            if construct {
-                let constructable =
-                    hidden_get(&self.runtime, function, "ctor") == Some(Value::TRUE);
-                if !constructable {
-                    return Err(RuntimeError::TypeError(
-                        "função não é um construtor".to_string(),
-                    ));
-                }
+            if construct && !object::is_constructable(&self.runtime, function) {
+                return Err(RuntimeError::TypeError(
+                    "função não é um construtor".to_string(),
+                ));
             }
             let result = builtins::call_native(self, native, this, args, construct, function)?;
             let frame = self.stack.top().ok_or_else(|| RuntimeError::MissingFrame)?;
@@ -414,19 +404,14 @@ impl Interpreter {
         construct: bool,
         limit_depth: bool,
     ) -> Result<Value, RuntimeError> {
-        // Caminho rápido: função JavaScript está no mapa `functions`. Evita
-        // três buscas de propriedade oculta (host/native/fun) por chamada.
-        if let Some(cell) = function.as_cell()
-            && let Some(info) = self.runtime.functions.get(&cell).cloned()
-        {
+        // Caminho rápido: função JavaScript está no campo direto `code`.
+        if let Some(info) = object::function_info(&self.runtime, function) {
             return self.invoke_js_function(function, info, this, args, construct, limit_depth);
         }
         if let Some(host_idx) = object::host_native_id(&self.runtime, function) {
             let func = self.runtime.host_natives[host_idx];
             if construct {
-                let constructable =
-                    hidden_get(&self.runtime, function, "ctor") == Some(Value::TRUE);
-                if !constructable {
+                if !object::is_constructable(&self.runtime, function) {
                     return Err(RuntimeError::TypeError(
                         "função não é um construtor".to_string(),
                     ));
@@ -441,7 +426,7 @@ impl Interpreter {
                     "função nativa desconhecida".to_string(),
                 ));
             };
-            if construct && hidden_get(&self.runtime, function, "ctor") != Some(Value::TRUE) {
+            if construct && !object::is_constructable(&self.runtime, function) {
                 return Err(RuntimeError::TypeError(
                     "função não é um construtor".to_string(),
                 ));
@@ -533,9 +518,10 @@ impl Interpreter {
         let derived = info.is_derived_constructor && construct;
         let (mut this_value, mut new_target_value) = (this, new_target);
         if is_arrow {
-            this_value = hidden_get(&self.runtime, function, "this").unwrap_or(Value::UNDEFINED);
-            new_target_value =
-                hidden_get(&self.runtime, function, "newtarget").unwrap_or(Value::UNDEFINED);
+            if let Some(data) = atom_objects::function_data(&self.runtime.heap, function) {
+                this_value = data.this();
+                new_target_value = data.new_target();
+            }
         } else if !strict && !construct && (this_value.is_undefined() || this_value.is_null()) {
             this_value = self.runtime.global_object;
         }

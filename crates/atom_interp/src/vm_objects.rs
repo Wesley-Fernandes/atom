@@ -370,7 +370,11 @@ pub(crate) fn execute(
         Op::SetHome => {
             let function = register(interp, pc, args[0])?;
             let home = register(interp, pc, args[1])?;
-            object::hidden_set(&mut interp.runtime, function, "home", home)?;
+            if let Some(data) = atom_objects::function_data_mut(&mut interp.runtime.heap, function) {
+                data.set_home(home);
+            } else {
+                object::hidden_set(&mut interp.runtime, function, "home", home)?;
+            }
             Ok(())
         }
         Op::GetSuperProp => {
@@ -456,8 +460,13 @@ fn home_object(interp: &Interpreter) -> Result<Value, RuntimeError> {
         .top()
         .ok_or(RuntimeError::MissingFrame)?
         .callee();
-    object::hidden_get(&interp.runtime, callee, "home")
+    atom_objects::function_data(&interp.runtime.heap, callee)
+        .map(|data| data.home())
         .filter(|value| !value.is_undefined())
+        .or_else(|| {
+            object::hidden_get(&interp.runtime, callee, "home")
+                .filter(|value| !value.is_undefined())
+        })
         .ok_or_else(|| RuntimeError::TypeError("super fora de método".to_string()))
 }
 

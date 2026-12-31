@@ -108,9 +108,17 @@ pub(crate) fn create_native_function(
     constructable: bool,
 ) -> Result<Value, RuntimeError> {
     let proto = rt.intrinsics.function_proto;
-    let function = alloc_object_with_proto(rt, proto)?;
+    let data = atom_objects::FunctionData::new(
+        None,
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+        Some(id.to_i32()),
+        constructable,
+    );
+    let function = crate::object::alloc_function_with_proto(rt, proto, data)?;
     let guard = rt.roots.pin(function);
-    hidden_set(rt, function, "native", Value::from_i32(id.to_i32()))?;
     let name_value = rt.intern_ascii(name)?;
     let name_guard = rt.roots.pin(name_value);
     define_own_data(rt, function, &PropertyKey::from_utf8("name"), name_value)?;
@@ -121,9 +129,6 @@ pub(crate) fn create_native_function(
         &PropertyKey::from_utf8("length"),
         Value::from_f64(f64::from(length)),
     )?;
-    if constructable {
-        hidden_set(rt, function, "ctor", Value::TRUE)?;
-    }
     drop(guard);
     Ok(function)
 }

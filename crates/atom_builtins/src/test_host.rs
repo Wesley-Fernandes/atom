@@ -220,7 +220,7 @@ impl BuiltinHost for TestHost {
                         object_get(&self.heap, &self.shapes, proto, k).unwrap_or(Value::UNDEFINED)
                     );
                 }
-                Some(HeapCell::Object(_)) => {
+                Some(HeapCell::Object(_) | HeapCell::Function(_)) => {
                     let mut cur = object;
                     let mut depth = 0;
                     while depth < 64 {
@@ -282,7 +282,7 @@ impl BuiltinHost for TestHost {
                     }
                     return Ok(true);
                 }
-                Some(HeapCell::Object(_)) => {
+                Some(HeapCell::Object(_) | HeapCell::Function(_)) => {
                     object_set(&mut self.heap, &mut self.shapes, object, k.clone(), value)?;
                     return Ok(true);
                 }
@@ -313,7 +313,7 @@ impl BuiltinHost for TestHost {
             return false;
         };
         match self.heap.get(cell).map(|c| c.data()) {
-            Some(HeapCell::Object(_)) => object_has_own(&self.heap, &self.shapes, object, k),
+            Some(HeapCell::Object(_) | HeapCell::Function(_)) => object_has_own(&self.heap, &self.shapes, object, k),
             Some(HeapCell::Array(_)) => {
                 if let Some(idx) = k.array_index() {
                     array_get(&self.heap, object, idx).is_some()
@@ -342,7 +342,7 @@ impl BuiltinHost for TestHost {
                     )?)
                 }
             }
-            Some(HeapCell::Object(_)) => {
+            Some(HeapCell::Object(_) | HeapCell::Function(_)) => {
                 Ok(object_delete(&mut self.heap, &mut self.shapes, object, k)?)
             }
             _ => Ok(true),
@@ -354,7 +354,7 @@ impl BuiltinHost for TestHost {
             return Ok(Vec::new());
         };
         match self.heap.get(cell).map(|c| c.data()) {
-            Some(HeapCell::Object(_)) => Ok(object_own_keys(&self.heap, &self.shapes, object)?),
+            Some(HeapCell::Object(_) | HeapCell::Function(_)) => Ok(object_own_keys(&self.heap, &self.shapes, object)?),
             Some(HeapCell::Array(_)) => {
                 let len = array_length(&self.heap, object).unwrap_or(0);
                 let mut keys = Vec::new();
@@ -462,7 +462,12 @@ impl BuiltinHost for TestHost {
         value.as_cell().is_some_and(|c| {
             matches!(
                 self.heap.get(c).map(|cell| cell.data()),
-                Some(HeapCell::Object(_) | HeapCell::Array(_) | HeapCell::Builtin(_))
+                Some(
+                    HeapCell::Object(_)
+                        | HeapCell::Function(_)
+                        | HeapCell::Array(_)
+                        | HeapCell::Builtin(_)
+                )
             )
         })
     }

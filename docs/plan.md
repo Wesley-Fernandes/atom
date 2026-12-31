@@ -157,7 +157,7 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - Pronto quando: o tempo de ler propriedade cai no microbenchmark.
   - Teste: testes de `atom_gc` e de objetos.
 
-- [ ] **T2.5: tipo função**
+- [x] **T2.5: tipo função**
   - Problema: função é um objeto comum com propriedades ocultas (`fun`, `env`, `home`, `this`), e cada acesso a uma delas aloca uma chave.
   - Onde: `atom_interp/src/function.rs` e `object.rs`.
   - Fazer: célula `Function` com campos diretos: código, ambiente, `this`, home e id nativo. Ela continua aceitando propriedades comuns.
