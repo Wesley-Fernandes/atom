@@ -1,8 +1,8 @@
 //! Testes de heap, handles e GC mark-sweep.
 
-use atom_value::Value;
+use atom_value::{CellId, Value};
 
-use crate::{CellData, CellKind, GcError, Heap, RootSet, Tracer, write_ref};
+use crate::{CellData, CellKind, GcError, Heap, Relocator, RootSet, Tracer, write_ref};
 
 #[derive(Debug)]
 enum TestCell {
@@ -27,6 +27,20 @@ impl CellData for TestCell {
                 }
             }
             Self::ValueRef(value) => tracer.mark_value(*value),
+        }
+    }
+
+    fn update_refs(&mut self, relocator: &Relocator) {
+        match self {
+            Self::Leaf => {}
+            Self::Refs(ids) => {
+                for id in ids {
+                    if let Some(cell) = CellId::new(*id) {
+                        *id = relocator.resolve(cell).get();
+                    }
+                }
+            }
+            Self::ValueRef(value) => *value = relocator.resolve_value(*value),
         }
     }
 }
@@ -322,6 +336,57 @@ fn with_roots_shares_an_existing_root_set() {
     let stats = heap.collect();
     assert_eq!(stats.live, 0);
     assert_eq!(stats.freed, 1);
+}
+
+#[test]
+fn moving_mode_relocates_on_every_allocation_and_updates_roots() {
+    let mut heap: Heap<TestCell> = Heap::with_stress(false);
+    heap.set_auto_collect(false);
+    heap.set_moving(true);
+    assert!(heap.moving());
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+    let slots = roots.slot_array(1, Value::UNDEFINED);
+    let array = roots.rooted_array(1, Value::UNDEFINED);
+
+    let target = heap.alloc(TestCell::Leaf).expect("alvo");
+    let target_handle = scope.handle(target);
+    let holder = heap.alloc(TestCell::ValueRef(Value::UNDEFINED)).expect("portador");
+    let holder_guard = roots.pin(holder);
+    let live_target = target_handle.get();
+    assert!(slots.set(0, live_target));
+    assert!(array.set(0, live_target));
+    if let TestCell::ValueRef(value) = heap
+        .get_mut(cell_of(holder_guard.value()))
+        .expect("portador vivo")
+        .data_mut()
+    {
+        write_ref(value, live_target);
+    }
+    let target_before = slots.get(0).expect("slot antes");
+    let holder_before = holder_guard.value();
+
+    let next = heap.alloc(TestCell::Leaf).expect("força realocação");
+    let _next_guard = roots.pin(next);
+
+    let moved_holder = holder_guard.value();
+    let moved_target = slots.get(0).expect("slot");
+    assert_ne!(moved_holder, holder_before, "realocação deve trocar o id");
+    assert_ne!(moved_target, target_before, "realocação deve trocar o id do alvo");
+    assert_eq!(target_handle.get(), moved_target);
+    assert_eq!(array.get(0), Some(moved_target));
+    assert_eq!(heap.live_count(), 3);
+    assert!(heap.is_alive(cell_of(moved_holder)));
+    assert!(heap.is_alive(cell_of(moved_target)));
+
+    let cell = heap.get(cell_of(moved_holder)).expect("portador vivo");
+    match cell.data() {
+        TestCell::ValueRef(value) => assert_eq!(*value, moved_target),
+        other => panic!("esperado ValueRef, veio {other:?}"),
+    }
+    let stats = heap.collect();
+    assert_eq!(stats.live, 3);
+    assert_eq!(stats.freed, 0);
 }
 
 #[test]

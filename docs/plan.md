@@ -191,6 +191,15 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - Onde: `atom_gc/src/roots.rs` e quem usa `Value` solto, inclusive builtins e N-API.
   - Pronto quando: um modo de teste que move tudo a cada alocação passa.
   - Atenção: é a tarefa mais delicada. Dividir por crate.
+  - [x] **T2.10a: realocação em `atom_gc`**
+    - Fazer: mapa de realocação, `CellData::update_refs`, reescrita das raízes e modo `ATOM_GC_MOVE=1` que move todas as células vivas a cada alocação.
+    - Teste: handles, `RootArray`, `SlotArray`, `RootGuard` e referências de payload sobrevivem à realocação.
+  - [ ] **T2.10b: referências em `atom_objects`**
+    - Fazer: `update_refs` para objetos, arrays, funções, ropes, símbolos e payloads de builtin.
+  - [ ] **T2.10c: interpretador e bibliotecas**
+    - Fazer: estado persistente do runtime e `Value` temporários em handles; JIT antigo desligado no modo móvel; `atom_builtins`.
+  - [ ] **T2.10d: camadas Node e N-API**
+    - Fazer: `atom_node` e `atom_napi`; suíte focada passa com `ATOM_GC_MOVE=1`.
 
 - [ ] **T2.11: barreira de escrita**
   - Fazer: toda escrita de referência passa por um único caminho que registra referências de objeto antigo para novo.

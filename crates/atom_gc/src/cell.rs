@@ -30,6 +30,44 @@ pub trait CellData {
 
     /// Atualiza referências fracas após a marcação, antes da varredura.
     fn sweep_weak(&mut self, _alive: &dyn Fn(CellId) -> bool) {}
+
+    /// Reescreve referências diretas depois que a coleta móvel realoca células.
+    fn update_refs(&mut self, _relocator: &Relocator) {}
+}
+
+/// Mapa de realocação de uma coleta móvel: id antigo para id novo.
+pub struct Relocator {
+    map: Vec<u32>,
+}
+
+impl Relocator {
+    pub(crate) fn new(map: Vec<u32>) -> Self {
+        Self { map }
+    }
+
+    /// Novo id de uma célula; ids sem entrada permanecem iguais.
+    #[inline]
+    pub fn resolve(&self, id: CellId) -> CellId {
+        let index = id.get() as usize;
+        match self.map.get(index) {
+            Some(&moved) if moved != 0 => CellId::new(moved).unwrap_or(id),
+            _ => id,
+        }
+    }
+
+    /// Novo valor de um `Value` que aponta para célula.
+    #[inline]
+    pub fn resolve_value(&self, value: Value) -> Value {
+        match value.as_cell() {
+            Some(cell) => Value::from_cell(self.resolve(cell)),
+            None => value,
+        }
+    }
+
+    /// Retorna `true` se algum id foi realocado.
+    pub fn is_empty(&self) -> bool {
+        self.map.iter().all(|&moved| moved == 0)
+    }
 }
 
 /// Marcador de referências usado pelo GC durante a fase de marcação.

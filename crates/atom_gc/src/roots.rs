@@ -4,6 +4,8 @@ use std::rc::{Rc, Weak};
 
 use atom_value::Value;
 
+use crate::cell::Relocator;
+
 /// Conjunto explícito de raízes do GC.
 ///
 /// Guarda raízes permanentes (`pin`) e os frames de `HandleScope` ativos. O
@@ -145,6 +147,38 @@ impl RootSet {
             values.extend_from_slice(slots);
         }
         values
+    }
+
+    /// Reescreve todos os slots de raiz com o mapa de realocação.
+    pub(crate) fn rewrite_values(&self, relocator: &Relocator) {
+        let mut inner = self.inner.borrow_mut();
+        for root in inner.roots.iter_mut().flatten() {
+            *root = relocator.resolve_value(*root);
+        }
+        for (_, scope) in &inner.scopes {
+            if let Some(frame) = scope.upgrade() {
+                let mut frame = frame.borrow_mut();
+                for slot in frame.iter_mut() {
+                    *slot = relocator.resolve_value(*slot);
+                }
+            }
+        }
+        for (_, array) in &inner.arrays {
+            if let Some(slots) = array.upgrade() {
+                let mut slots = slots.borrow_mut();
+                for slot in slots.iter_mut() {
+                    *slot = relocator.resolve_value(*slot);
+                }
+            }
+        }
+        for &mut (_, ptr, len) in inner.buffers.iter_mut() {
+            // SAFETY: mesmo contrato de `values()`: o buffer pertence ao
+            // `SlotArray` vivo e a realocação acontece entre escritas.
+            let slots = unsafe { std::slice::from_raw_parts_mut(ptr as *mut Value, len) };
+            for slot in slots.iter_mut() {
+                *slot = relocator.resolve_value(*slot);
+            }
+        }
     }
 
     fn release_root(&self, index: usize) {

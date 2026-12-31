@@ -2,7 +2,7 @@ use std::fmt;
 
 use atom_value::{CellId, Value};
 
-use crate::cell::{Cell, CellData, FLAG_OLD, FLAG_REMEMBERED, Tracer};
+use crate::cell::{Cell, CellData, FLAG_OLD, FLAG_REMEMBERED, Relocator, Tracer};
 use crate::roots::RootSet;
 
 /// Piso de células vivas para a coleta automática (amortiza o custo do mark-sweep).
@@ -45,6 +45,7 @@ pub struct Heap<P: CellData> {
     remembered: Vec<CellId>,
     roots: RootSet,
     stress: bool,
+    moving: bool,
     auto_collect: bool,
     next_collect: usize,
     limit: Option<usize>,
@@ -87,6 +88,9 @@ impl<P: CellData> Heap<P> {
             remembered: Vec::new(),
             roots,
             stress,
+            moving: std::env::var("ATOM_GC_MOVE")
+                .map(|value| value == "1")
+                .unwrap_or(false),
             auto_collect: true,
             next_collect: MIN_AUTO_COLLECT_LIVE,
             limit: None,
@@ -209,6 +213,75 @@ impl<P: CellData> Heap<P> {
         self.stress
     }
 
+    /// Liga ou desliga a realocação de todas as células vivas a cada alocação
+    /// (modo de teste de raízes precisas, `ATOM_GC_MOVE=1`).
+    pub fn set_moving(&mut self, enabled: bool) {
+        self.moving = enabled;
+    }
+
+    /// Retorna `true` se o modo de realocação está ligado.
+    pub fn moving(&self) -> bool {
+        self.moving
+    }
+
+    /// Realoca todas as células vivas para novos índices e reescreve raízes e
+    /// referências internas com o mapa de realocação.
+    fn relocate_all(&mut self) {
+        if self.live == 0 {
+            return;
+        }
+        let old_slots = std::mem::take(&mut self.slots);
+        let old_len = old_slots.len();
+        let mut cells: Vec<(u32, Cell<P>)> = Vec::with_capacity(self.live);
+        for (index, slot) in old_slots.into_iter().enumerate().skip(1) {
+            if let Some(cell) = slot {
+                cells.push((index as u32, cell));
+            }
+        }
+        let count = cells.len();
+        if count == 0 {
+            self.slots = vec![None];
+            return;
+        }
+        let new_len = count + 2;
+        let mut used = vec![false; new_len];
+        let mut map = vec![0u32; old_len];
+        let mut new_ids = Vec::with_capacity(count);
+        for (old_id, _) in &cells {
+            let mut chosen = None;
+            for candidate in 1..new_len as u32 {
+                if !used[candidate as usize] && candidate != *old_id {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let new_id = chosen.expect("índice livre para realocar");
+            used[new_id as usize] = true;
+            new_ids.push(new_id);
+            let old_index = *old_id as usize;
+            if old_index >= map.len() {
+                map.resize(old_index + 1, 0);
+            }
+            map[old_index] = new_id;
+        }
+        let relocator = Relocator::new(map);
+        let mut new_slots: Vec<Option<Cell<P>>> = (0..new_len).map(|_| None).collect();
+        for ((_, mut cell), new_id) in cells.into_iter().zip(new_ids.iter().copied()) {
+            cell.data_mut().update_refs(&relocator);
+            new_slots[new_id as usize] = Some(cell);
+        }
+        self.roots.rewrite_values(&relocator);
+        let remembered = std::mem::take(&mut self.remembered);
+        self.remembered = remembered
+            .into_iter()
+            .map(|id| relocator.resolve(id))
+            .collect();
+        self.free = (1..new_len as u32)
+            .filter(|&index| !used[index as usize])
+            .collect();
+        self.slots = new_slots;
+    }
+
     /// Liga ou desliga a coleta automática por crescimento do heap.
     pub fn set_auto_collect(&mut self, enabled: bool) {
         self.auto_collect = enabled;
@@ -237,6 +310,9 @@ impl<P: CellData> Heap<P> {
     pub fn alloc(&mut self, data: P) -> Result<Value, GcError> {
         if self.stress || (self.auto_collect && self.live >= self.next_collect) {
             self.collect();
+        }
+        if self.moving {
+            self.relocate_all();
         }
         if let Some(limit) = self.limit {
             if self.live >= limit {

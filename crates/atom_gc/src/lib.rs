@@ -11,6 +11,6 @@ mod roots;
 #[cfg(test)]
 mod tests;
 
-pub use cell::{Cell, CellData, CellKind, Tracer, write_ref};
+pub use cell::{Cell, CellData, CellKind, Relocator, Tracer, write_ref};
 pub use heap::{CollectionStats, GcError, Heap};
 pub use roots::{Handle, HandleScope, RootArray, RootGuard, RootSet, SlotArray};
