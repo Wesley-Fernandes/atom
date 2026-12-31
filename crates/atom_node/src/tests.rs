@@ -489,6 +489,103 @@ fn http_server_emits_upgrade_and_preserves_websocket_bytes() {
 }
 
 #[test]
+fn net_pump_fairness_services_quiet_socket_during_flood() {
+    let mut ctx = VmContext::new().unwrap();
+    install_node_compat(&mut ctx).unwrap();
+    ctx.eval_script(
+        r#"
+        const net = require("node:net");
+        globalThis.__fairGotQuiet = false;
+        globalThis.__fairMessage = "";
+        globalThis.__fairFloodChunks = 0;
+        let connectionIndex = 0;
+        const server = net.createServer((socket) => {
+            const isFlood = connectionIndex++ === 0;
+            if (isFlood) globalThis.__fairFloodSocket = socket;
+            else globalThis.__fairQuietSocket = socket;
+            socket.on("data", (chunk) => {
+                if (isFlood) {
+                    globalThis.__fairFloodChunks++;
+                    let spin = 0;
+                    for (let i = 0; i < 20000; i++) spin = (spin + i) | 0;
+                    globalThis.__fairSpin = spin;
+                } else {
+                    globalThis.__fairMessage += chunk.toString("utf8");
+                    if (globalThis.__fairMessage.includes("quiet-message")) {
+                        globalThis.__fairGotQuiet = true;
+                    }
+                }
+            });
+        });
+        server.listen(0, "127.0.0.1");
+        globalThis.__fairServer = server;
+        globalThis.__fairPort = server.address().port;
+        "#,
+    )
+    .unwrap();
+    let port = ctx.get_global("__fairPort").unwrap().as_f64().unwrap() as u16;
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flood_stop = stop.clone();
+    let (connected_tx, connected_rx) = std::sync::mpsc::channel();
+    let flood = thread::spawn(move || {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+            return;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+        let _ = connected_tx.send(());
+        let block = vec![b'f'; 64 * 1024];
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        while !flood_stop.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+            let _ = stream.write(&block);
+        }
+    });
+    connected_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("conexão de flood");
+    let quiet = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.write_all(b"quiet-message");
+        }
+    });
+
+    let started = Instant::now();
+    ctx.eval_script(
+        r#"
+        for (let i = 0; i < 1000 && !globalThis.__fairGotQuiet; i++) {
+            __atom_poll_io(5);
+        }
+        "#,
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flood.join().unwrap();
+    quiet.join().unwrap();
+
+    let got_quiet = ctx.get_global("__fairGotQuiet").unwrap().as_bool();
+    let message = ctx.get_global("__fairMessage").unwrap();
+    assert_eq!(got_quiet, Some(true), "socket quieto não foi atendido");
+    assert_eq!(
+        ctx.format_value(message).unwrap(),
+        "quiet-message",
+        "mensagem do socket quieto truncada"
+    );
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "socket quieto demorou {elapsed:?} enquanto outro socket inundava"
+    );
+    let _ = ctx.eval_script(
+        r#"
+        try { globalThis.__fairFloodSocket && globalThis.__fairFloodSocket._forceClose(); } catch (e) {}
+        try { globalThis.__fairQuietSocket && globalThis.__fairQuietSocket._forceClose(); } catch (e) {}
+        try { globalThis.__fairServer.close(); } catch (e) {}
+        "#,
+    );
+}
+
+#[test]
 fn mio_poll_wakes_for_tcp_activity_and_closes_handles() {
     let mut ctx = VmContext::new().unwrap();
     install_node_compat(&mut ctx).unwrap();

@@ -79,19 +79,6 @@ impl NetTables {
         }
     }
 
-    fn clear_ready_queues(&mut self) {
-        while let Some(id) = self.ready_listeners.pop_front() {
-            if let Some(flag) = self.listener_ready.get_mut(id) {
-                *flag = false;
-            }
-        }
-        while let Some(id) = self.ready_streams.pop_front() {
-            if let Some(flag) = self.stream_ready.get_mut(id) {
-                *flag = false;
-            }
-        }
-    }
-
     fn next_ready_listener(&mut self) -> Option<usize> {
         while let Some(id) = self.ready_listeners.pop_front() {
             if let Some(flag) = self.listener_ready.get_mut(id) {
@@ -117,10 +104,16 @@ impl NetTables {
     }
 
     fn poll_ready(&mut self, timeout_ms: u64) -> Result<(), std::io::Error> {
-        self.clear_ready_queues();
         if self.poll.is_none() {
             return Ok(());
         }
+        // Sockets recolocados na fila precisam ser atendidos sem esperar um
+        // novo evento de borda do `mio`.
+        let timeout_ms = if self.ready_streams.is_empty() && self.ready_listeners.is_empty() {
+            timeout_ms
+        } else {
+            0
+        };
         let NetTables {
             poll,
             events,
@@ -753,6 +746,19 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         Ok(Value::from_i32(id.map_or(-1, |id| id as i32)))
     })?;
 
+    ctx.register_global_fn("__atom_tcp_ready_stream_count", 0, |_host, _this, _args| {
+        let count = NET.with(|n| n.borrow().ready_streams.len());
+        Ok(Value::from_f64(count as f64))
+    })?;
+
+    ctx.register_global_fn("__atom_tcp_requeue_stream", 1, |_host, _this, args| {
+        let id = args.first().and_then(|v| v.as_f64().ok()).unwrap_or(-1.0);
+        if id >= 0.0 {
+            NET.with(|n| n.borrow_mut().mark_stream_ready(id as usize));
+        }
+        Ok(Value::UNDEFINED)
+    })?;
+
     ctx.register_global_fn("__atom_tcp_has_active", 0, |_host, _this, _args| {
         let active = NET.with(|n| n.borrow().has_active());
         Ok(Value::from_bool(active))
@@ -1371,6 +1377,7 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
         globalThis.__atom_listener_registry = globalThis.__atom_listener_registry || [];
 
         // ND-10: net
+        const MAX_READS_PER_PUMP = 8;
         function socketBytes(data) {
             return Buffer.isBuffer(data) ? data : Buffer.from(String(data), "utf8");
         }
@@ -1423,11 +1430,17 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 return txt;
             }
             _pump() {
+                let reads = 0;
                 while (!this._closed && !this._paused) {
+                    if (reads >= MAX_READS_PER_PUMP) {
+                        __atom_tcp_requeue_stream(this._id);
+                        break;
+                    }
                     let chunk;
                     try { chunk = __atom_tcp_try_read_buf(this._id); }
                     catch (e) { this._forceClose(); return; }
                     if (chunk === null) break;
+                    reads++;
                     if (chunk === "") {
                         this.readable = false;
                         try { this.emit("end"); }
@@ -1562,8 +1575,9 @@ pub fn install_nd10_13(ctx: &mut VmContext) -> Result<(), VmError> {
                 }
             }
             const socks = globalThis.__atom_active_sockets;
+            let streamTurns = __atom_tcp_ready_stream_count();
             let sid;
-            while ((sid = __atom_tcp_next_ready_stream()) >= 0) {
+            while (streamTurns-- > 0 && (sid = __atom_tcp_next_ready_stream()) >= 0) {
                 const sock = socks[sid];
                 if (sock && !sock._closed) {
                     try { sock._pump(); }

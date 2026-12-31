@@ -93,7 +93,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: o teste T1.1 mostra no máximo 3 compilações.
   - Teste: T1.1, mais um que confirma o resultado correto com os tipos alternados.
 
-- [ ] **T1.4: justiça entre conexões**
+- [x] **T1.4: justiça entre conexões**
   - Problema: `_pump` lê o mesmo socket até `WouldBlock`; com 10 conexões algumas quase não são atendidas.
   - Onde: `atom_node/src/nd10_13_net_http.rs`.
   - Fazer: limitar leituras por socket em cada volta e recolocar o socket no fim da fila de prontos.
