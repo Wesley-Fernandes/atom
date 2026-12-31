@@ -333,3 +333,39 @@ fn function_lazy_properties_materialize_on_access() {
         "true||false|name,prototype|name,length,prototype,x|5|true"
     );
 }
+
+#[test]
+fn strings_rope_indexing_comparison_and_property_keys() {
+    let mut interpreter = Interpreter::new();
+    atom_builtins::install(&mut interpreter).expect("biblioteca padrão");
+    run_script_source(
+        &mut interpreter,
+        r#"
+        var parts = "ab" + "çd" + "Āe";
+        var first = parts[0];
+        var third = parts[2];
+        var nonLatin = parts[4];
+        var length = parts.length;
+        var equal = parts === "abçdĀe";
+        var order = parts < "abçdĀf" ? "lt" : "ge";
+        var key = "k" + parts;
+        var obj = {};
+        obj[key] = 42;
+        var hashed = obj["kabçdĀe"];
+        var deep = "";
+        for (var i = 0; i < 4000; i++) deep = deep + "x";
+        var deepLen = deep.length;
+        var deepEdge = deep[0] + deep[3999];
+        var iter = "";
+        for (var ch of "aç") iter = iter + ch;
+        var out = [first, third, nonLatin, length, equal, order, hashed,
+         deepLen, deepEdge, iter === "aç"].join("|");
+        "#,
+    )
+    .unwrap();
+    let value = eval_expr_result(&mut interpreter, "out").unwrap();
+    assert_eq!(
+        text_of(&mut interpreter, value),
+        "a|ç|Ā|6|true|lt|42|4000|xx|true"
+    );
+}

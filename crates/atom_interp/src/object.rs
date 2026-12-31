@@ -371,9 +371,9 @@ fn lookup_object_property(rt: &Runtime, object: Value, key: &PropertyKey) -> Pro
     PropertyLookup::Missing
 }
 
-fn string_index(units: &[u16], key: &PropertyKey) -> Option<usize> {
+fn string_index(length: usize, key: &PropertyKey) -> Option<usize> {
     let index = key.array_index()? as usize;
-    (index < units.len()).then_some(index)
+    (index < length).then_some(index)
 }
 
 /// Leitura indexada direta em payload exótico (`TypedArray`).
@@ -481,14 +481,15 @@ pub(crate) fn get_property(rt: &mut Runtime, object: Value, key: &PropertyKey) -
         return lookup_object_property(rt, proto, key);
     }
     if rt.is_string(object) {
-        let units = rt.units(object).unwrap_or_default();
+        let length = rt.string_len(object).unwrap_or(0);
         if is_length_key(key) {
-            return PropertyLookup::Data(Value::from_f64(units.len() as f64));
+            return PropertyLookup::Data(Value::from_f64(length as f64));
         }
-        if let Some(index) = string_index(&units, key) {
-            if let Ok(value) = rt.alloc_units(&[units[index]]) {
-                return PropertyLookup::Data(value);
-            }
+        if let Some(index) = string_index(length, key)
+            && let Some(unit) = rt.string_unit_at(object, index)
+            && let Ok(value) = rt.alloc_units(&[unit])
+        {
+            return PropertyLookup::Data(value);
         }
         let proto = rt.intrinsics.string_proto;
         return lookup_object_property(rt, proto, key);
@@ -703,8 +704,8 @@ pub(crate) fn has_own_property(rt: &Runtime, object: Value, key: &PropertyKey) -
             }
         }
         Some(HeapKind::String) => {
-            let units = rt.units(object).unwrap_or_default();
-            is_length_key(key) || string_index(&units, key).is_some()
+            let length = rt.string_len(object).unwrap_or(0);
+            is_length_key(key) || string_index(length, key).is_some()
         }
         None => false,
     }
@@ -765,7 +766,7 @@ pub(crate) fn own_keys(rt: &mut Runtime, object: Value) -> Result<Vec<PropertyKe
             Ok(keys)
         }
         Some(HeapKind::String) => {
-            let len = rt.units(object).unwrap_or_default().len();
+            let len = rt.string_len(object).unwrap_or(0);
             let mut keys = Vec::with_capacity(len + 1);
             for index in 0..len {
                 let units: Vec<u16> = index.to_string().encode_utf16().collect();

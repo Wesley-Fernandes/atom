@@ -2,7 +2,7 @@
 
 use crate::{
     HeapCell, JsHeap, LinearStorage, LinearString, ObjectError, StringData, StringInterner,
-    alloc_string, concat_strings, string_len, string_units,
+    alloc_string, concat_strings, string_len, string_unit_at, string_units,
 };
 
 fn cell_of(value: atom_value::Value) -> atom_value::CellId {
@@ -170,6 +170,51 @@ fn deep_rope_flattens_without_native_stack_overflow() {
     assert_eq!(units[0], 0x61);
     assert!(units[1..].iter().all(|&unit| unit == 0x62));
     assert_eq!(string_len(&heap, current), Some(depth + 1));
+}
+
+#[test]
+fn rope_indexing_reads_units_without_flattening() {
+    let mut heap = JsHeap::new();
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+    let latin = alloc_string(&mut heap, &[0x61, 0xE9]).expect("latin1");
+    let _latin = scope.handle(latin);
+    let utf16 = alloc_string(&mut heap, &[0x0100, 0xD800]).expect("utf16");
+    let _utf16 = scope.handle(utf16);
+    let rope = concat_strings(&mut heap, latin, utf16).expect("rope");
+    let deep = concat_strings(&mut heap, rope, latin).expect("rope fundo");
+    let _deep = scope.handle(deep);
+
+    let units = [0x61, 0xE9, 0x0100, 0xD800, 0x61, 0xE9];
+    for (index, &expected) in units.iter().enumerate() {
+        assert_eq!(string_unit_at(&heap, deep, index), Some(expected));
+    }
+    assert_eq!(string_unit_at(&heap, deep, units.len()), None);
+    assert_eq!(string_unit_at(&heap, atom_value::Value::UNDEFINED, 0), None);
+}
+
+#[test]
+fn rope_is_not_interned_until_requested_and_hashes_by_content() {
+    let mut heap = JsHeap::new();
+    let roots = heap.roots();
+    let mut interner = StringInterner::new(&roots);
+    let a = interner.intern_units(&mut heap, &[0x61]).expect("a");
+    let b = interner.intern_units(&mut heap, &[0x62]).expect("b");
+    let rope = concat_strings(&mut heap, a, b).expect("rope");
+    let rope_guard = roots.pin(rope);
+    assert_eq!(interner.len(), 2);
+    assert!(string_data(&heap, rope).is_rope());
+    assert!(!string_data(&heap, rope).is_latin1());
+
+    let joined = interner.intern_string(&mut heap, rope).expect("internar rope");
+    assert_eq!(interner.len(), 3);
+    let direct = interner.intern_units(&mut heap, &[0x61, 0x62]).expect("direto");
+    assert_eq!(joined, direct);
+    assert!(interner.contains(&[0x61, 0x62]));
+    let _joined_guard = roots.pin(joined);
+    drop(rope_guard);
+    let stats = heap.collect();
+    assert_eq!(stats.freed, 1, "o rope temporario some, o internado fica");
 }
 
 #[test]

@@ -174,7 +174,7 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - Pronto quando: ler e escrever por índice não passa por chave de texto.
   - Teste: transições entre tipos, buracos, `length`, índice muito alto, getter no protótipo.
 
-- [ ] **T2.8: strings**
+- [x] **T2.8: strings**
   - Fazer: representação de um byte para texto Latin-1 e ropes na concatenação, achatadas só quando lidas. Internar apenas nomes e literais, não todo resultado.
   - Por quê: hoje concatenar e converter Buffer em texto custa caro.
   - Pronto quando: montar uma resposta HTTP por concatenação deixa de ser quadrático.

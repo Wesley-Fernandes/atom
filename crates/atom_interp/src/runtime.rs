@@ -9,7 +9,7 @@ use atom_bytecode::FunctionInfo;
 use atom_gc::{RootGuard, RootSet};
 use atom_objects::{
     HeapCell, JsHeap, PropertyKey, ShapeTable, StringData, StringInterner, alloc_string,
-    concat_strings, string_units,
+    concat_strings, string_unit_at, string_units,
 };
 use atom_value::{CellId, Value};
 
@@ -247,6 +247,11 @@ impl Runtime {
     /// Unidades UTF-16 da string (achata ropes com pilha explícita).
     pub(crate) fn units(&self, value: Value) -> Result<Vec<u16>, RuntimeError> {
         string_units(&self.heap, value).map_err(RuntimeError::from)
+    }
+
+    /// Unidade UTF-16 em uma posição de string, sem achatar ropes.
+    pub(crate) fn string_unit_at(&self, value: Value, index: usize) -> Option<u16> {
+        string_unit_at(&self.heap, value, index)
     }
 
     /// Comprimento em unidades UTF-16 de uma string.

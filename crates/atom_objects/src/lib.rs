@@ -49,6 +49,7 @@ pub use object::{
 };
 pub use shape::{ShapeId, ShapeTable};
 pub use string::{
-    LinearStorage, LinearString, StringData, alloc_string, concat_strings, string_len, string_units,
+    LinearStorage, LinearString, StringData, alloc_string, concat_strings, string_len,
+    string_unit_at, string_units,
 };
 pub use symbol::SymbolData;

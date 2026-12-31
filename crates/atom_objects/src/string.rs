@@ -65,6 +65,15 @@ impl LinearString {
             LinearStorage::Utf16(units) => out.extend_from_slice(units),
         }
     }
+
+    /// Unidade UTF-16 em uma posição, sem achatar nem copiar.
+    #[inline]
+    pub fn unit_at(&self, index: usize) -> Option<u16> {
+        match &self.storage {
+            LinearStorage::Latin1(bytes) => bytes.get(index).map(|&byte| u16::from(byte)),
+            LinearStorage::Utf16(units) => units.get(index).copied(),
+        }
+    }
 }
 
 impl StringData {
@@ -148,6 +157,34 @@ pub fn concat_strings(heap: &mut JsHeap, left: Value, right: Value) -> Result<Va
     };
     heap.alloc(HeapCell::String(data))
         .map_err(ObjectError::from)
+}
+
+/// Lê uma unidade UTF-16 sem achatar: desce no rope comparando o comprimento
+/// da ponta esquerda, com laço iterativo (sem recursão).
+pub fn string_unit_at(heap: &JsHeap, value: Value, index: usize) -> Option<u16> {
+    let mut cell = value.as_cell()?;
+    let mut position = index;
+    loop {
+        match heap.get(cell)?.data() {
+            HeapCell::String(StringData::Linear(linear)) => return linear.unit_at(position),
+            HeapCell::String(StringData::Rope { left, right, length }) => {
+                if position >= *length {
+                    return None;
+                }
+                let left_len = match heap.get(*left)?.data() {
+                    HeapCell::String(data) => data.len(),
+                    _ => return None,
+                };
+                if position < left_len {
+                    cell = *left;
+                } else {
+                    position -= left_len;
+                    cell = *right;
+                }
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Achata a string e devolve suas unidades UTF-16 na ordem correta.

@@ -155,13 +155,15 @@ impl Interpreter {
             KIND_STRING => {
                 let source = hidden_get(&self.runtime, iterator, "iter_src")
                     .ok_or_else(|| RuntimeError::TypeError("iterador inválido".to_string()))?;
-                let units = self.runtime.units(source).unwrap_or_default();
+                let length = self.runtime.string_len(source).unwrap_or(0);
                 let position = index as usize;
-                if position >= units.len() {
+                if position >= length {
                     return Ok(None);
                 }
-                let code_unit = units[position];
-                let value = self.runtime.intern_units(&[code_unit])?;
+                let Some(code_unit) = self.runtime.string_unit_at(source, position) else {
+                    return Ok(None);
+                };
+                let value = self.runtime.alloc_units(&[code_unit])?;
                 hidden_set(
                     &mut self.runtime,
                     iterator,
