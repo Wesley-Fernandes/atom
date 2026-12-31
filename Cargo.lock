@@ -106,6 +106,7 @@ dependencies = [
 name = "atom_objects"
 version = "0.1.16"
 dependencies = [
+ "atom_bytecode",
  "atom_gc",
  "atom_value",
 ]
