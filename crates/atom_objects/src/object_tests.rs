@@ -436,3 +436,75 @@ fn object_values_keep_cell_references_alive_through_gc() {
     assert_eq!(stats.live, 0);
     assert_eq!(stats.freed, 2);
 }
+
+#[test]
+fn layout_uses_inline_slots_overflow_and_dictionary() {
+    let mut heap = JsHeap::new();
+    let roots = heap.roots();
+    let scope = roots.handle_scope();
+    let mut shapes = ShapeTable::new();
+    let object = alloc_object(&mut heap).expect("objeto");
+    let _handle = scope.handle(object);
+    for index in 0..7 {
+        object_set(
+            &mut heap,
+            &mut shapes,
+            object,
+            key(&format!("p{index}")),
+            atom_value::Value::from_i32(index),
+        )
+        .expect("set");
+    }
+    let data = match heap.get(object.as_cell().unwrap()).unwrap().data() {
+        HeapCell::Object(data) => data,
+        _ => panic!("objeto"),
+    };
+    assert_eq!(data.slot_len(), 7);
+    assert!(!data.is_dictionary());
+    assert_eq!(data.slot_get(6), Some(atom_value::Value::from_i32(6)));
+    assert_eq!(
+        object_get(&heap, &shapes, object, &key("p5")),
+        Some(atom_value::Value::from_i32(5))
+    );
+
+    // Apagar e recriar a mesma propriedade muitas vezes leva a modo
+    // dicionário e para de criar shapes.
+    for _ in 0..8 {
+        assert!(object_delete(&mut heap, &mut shapes, object, &key("p0")).unwrap());
+        object_set(
+            &mut heap,
+            &mut shapes,
+            object,
+            key("p0"),
+            atom_value::Value::from_i32(99),
+        )
+        .unwrap();
+    }
+    let shapes_after_switch = shapes.shape_count();
+    for _ in 0..40 {
+        assert!(object_delete(&mut heap, &mut shapes, object, &key("p0")).unwrap());
+        object_set(
+            &mut heap,
+            &mut shapes,
+            object,
+            key("p0"),
+            atom_value::Value::from_i32(100),
+        )
+        .unwrap();
+    }
+    assert_eq!(shapes.shape_count(), shapes_after_switch);
+    assert_eq!(
+        object_get(&heap, &shapes, object, &key("p0")),
+        Some(atom_value::Value::from_i32(100))
+    );
+    assert_eq!(object_get(&heap, &shapes, object, &key("p6")), Some(atom_value::Value::from_i32(6)));
+    let keys_now = keys(&heap, &shapes, object);
+    assert_eq!(keys_now.len(), 7);
+    assert_eq!(keys_now[0], key_units("p1"));
+    assert_eq!(keys_now[6], key_units("p0"));
+    let data = match heap.get(object.as_cell().unwrap()).unwrap().data() {
+        HeapCell::Object(data) => data,
+        _ => panic!("objeto"),
+    };
+    assert!(data.is_dictionary());
+}

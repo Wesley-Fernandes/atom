@@ -146,7 +146,7 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - Pronto quando: nenhuma busca quente aloca chave.
   - Teste: mesma string dá mesmo id; surrogates isolados; índices de array.
 
-- [ ] **T2.3: layout de objeto**
+- [x] **T2.3: layout de objeto**
   - Fazer: cabeçalho, ponteiro da shape, alguns slots dentro do objeto e vetor externo para o excedente. Muitas remoções passam o objeto para modo dicionário.
   - Por quê: ler um campo vira uma comparação e uma leitura.
   - Pronto quando: a shape não cresce sem limite ao apagar e recriar propriedades.

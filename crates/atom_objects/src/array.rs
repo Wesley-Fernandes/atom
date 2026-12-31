@@ -352,8 +352,12 @@ pub fn array_get_named(
     key: &PropertyKey,
 ) -> Option<Value> {
     let data = array_data(heap, array).ok()?;
-    let slot = shapes.find(data.props().shape(), key)?;
-    data.props().values().get(slot).copied()
+    let props = data.props();
+    if props.is_dictionary() {
+        return props.dictionary_get(key);
+    }
+    let slot = shapes.find(props.shape(), key)?;
+    props.slot_get(slot)
 }
 
 /// Define uma propriedade nomeada (não indexada) do array.
@@ -364,6 +368,14 @@ pub fn array_set_named(
     key: PropertyKey,
     value: Value,
 ) -> Result<(), ObjectError> {
+    {
+        let data = array_data(heap, array)?;
+        if data.props().is_dictionary() {
+            let data = array_data_mut(heap, array)?;
+            data.props_mut().dictionary_set(key, value);
+            return Ok(());
+        }
+    }
     let current_shape = {
         let data = array_data(heap, array)?;
         data.props().shape()
@@ -377,14 +389,12 @@ pub fn array_set_named(
     let data = array_data_mut(heap, array)?;
     data.props_mut().set_shape(new_shape);
     if added {
-        data.props_mut().values_mut().push(Value::UNDEFINED);
+        let pushed = data.props_mut().slot_push(Value::UNDEFINED);
+        debug_assert_eq!(pushed, slot);
     }
-    let slot_ref = data
-        .props_mut()
-        .values_mut()
-        .get_mut(slot)
-        .ok_or(ObjectError::InvalidShape)?;
-    write_ref(slot_ref, value);
+    if !data.props_mut().slot_set(slot, value) {
+        return Err(ObjectError::InvalidShape);
+    }
     Ok(())
 }
 
@@ -395,6 +405,10 @@ pub fn array_delete_named(
     array: Value,
     key: &PropertyKey,
 ) -> Result<bool, ObjectError> {
+    if array_data(heap, array)?.props().is_dictionary() {
+        let data = array_data_mut(heap, array)?;
+        return Ok(data.props_mut().dictionary_delete(key));
+    }
     let current_shape = {
         let data = array_data(heap, array)?;
         data.props().shape()
@@ -407,8 +421,11 @@ pub fn array_delete_named(
     };
     let data = array_data_mut(heap, array)?;
     data.props_mut().set_shape(new_shape);
-    if removed_slot < data.props().values().len() {
-        data.props_mut().values_mut().remove(removed_slot);
+    data.props_mut().slot_remove(removed_slot);
+    let deletes = data.props().deletes().saturating_add(1);
+    data.props_mut().set_deletes(deletes);
+    if deletes >= 8 {
+        data.props_mut().convert_to_dictionary(shapes);
     }
     Ok(true)
 }
@@ -420,6 +437,9 @@ pub fn array_named_keys(
     array: Value,
 ) -> Result<Vec<PropertyKey>, ObjectError> {
     let data = array_data(heap, array)?;
+    if let Some(entries) = data.props().dictionary_entries() {
+        return Ok(entries.iter().map(|(key, _)| *key).collect());
+    }
     let keys = shapes
         .keys(data.props().shape())
         .ok_or(ObjectError::InvalidShape)?;

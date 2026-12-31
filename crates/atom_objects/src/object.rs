@@ -3,18 +3,37 @@ use atom_value::{CellId, Value};
 
 use crate::{HeapCell, JsHeap, ObjectError, PropertyKey, ShapeId, ShapeTable};
 
-/// Dados de um objeto comum: shape atual e valores dos slots.
+/// Quantidade de slots guardados dentro do próprio objeto.
+const INLINE_SLOTS: usize = 4;
+/// Remoções seguidas antes de o objeto virar dicionário.
+const DICT_DELETE_THRESHOLD: u16 = 8;
+
+/// Dados de um objeto comum.
+///
+/// O layout segue o documento da fase 2: cabeçalho da célula, shape, alguns
+/// slots dentro do objeto (`inline`) e um vetor externo para o excedente.
+/// Depois de muitas remoções o objeto passa para modo dicionário (lista de
+/// pares chave/valor na ordem de inserção), para que apagar e recriar
+/// propriedades não crie shapes sem limite.
 #[derive(Debug)]
 pub struct ObjectData {
     shape: ShapeId,
-    properties: Vec<Value>,
+    inline: [Value; INLINE_SLOTS],
+    inline_len: u8,
+    overflow: Vec<Value>,
+    dictionary: Option<Vec<(PropertyKey, Value)>>,
+    deletes: u16,
 }
 
 impl ObjectData {
     pub(crate) fn new() -> Self {
         Self {
             shape: ShapeId::ROOT,
-            properties: Vec::new(),
+            inline: [Value::UNDEFINED; INLINE_SLOTS],
+            inline_len: 0,
+            overflow: Vec::new(),
+            dictionary: None,
+            deletes: 0,
         }
     }
 
@@ -23,27 +42,191 @@ impl ObjectData {
         Self::new()
     }
 
-    /// Shape atual do objeto.
+    /// Shape atual do objeto (ou `ShapeId::ROOT` em modo dicionário).
+    #[inline]
     pub fn shape(&self) -> ShapeId {
         self.shape
     }
 
-    /// Valores das propriedades na ordem dos slots da shape.
-    pub fn values(&self) -> &[Value] {
-        &self.properties
+    /// Retorna `true` se o objeto está em modo dicionário.
+    #[inline]
+    pub fn is_dictionary(&self) -> bool {
+        self.dictionary.is_some()
     }
 
-    pub(crate) fn values_mut(&mut self) -> &mut Vec<Value> {
-        &mut self.properties
+    /// Número de propriedades guardadas em slots (fora do modo dicionário).
+    pub fn slot_len(&self) -> usize {
+        usize::from(self.inline_len) + self.overflow.len()
+    }
+
+    /// Valores das propriedades na ordem dos slots (cópia; para testes e
+    /// inspeção).
+    pub fn values(&self) -> Vec<Value> {
+        if let Some(dict) = &self.dictionary {
+            return dict.iter().map(|(_, value)| *value).collect();
+        }
+        let mut out = Vec::with_capacity(self.slot_len());
+        out.extend_from_slice(&self.inline[..usize::from(self.inline_len)]);
+        out.extend_from_slice(&self.overflow);
+        out
+    }
+
+    /// Lê o valor de um slot pelo índice da shape.
+    #[inline]
+    pub fn slot_get(&self, slot: usize) -> Option<Value> {
+        let inline_len = usize::from(self.inline_len);
+        if slot < inline_len {
+            Some(self.inline[slot])
+        } else {
+            self.overflow.get(slot - inline_len).copied()
+        }
+    }
+
+    /// Escreve um valor em um slot existente, aplicando a barreira do GC.
+    #[inline]
+    pub(crate) fn slot_set(&mut self, slot: usize, value: Value) -> bool {
+        let inline_len = usize::from(self.inline_len);
+        let target = if slot < inline_len {
+            &mut self.inline[slot]
+        } else {
+            match self.overflow.get_mut(slot - inline_len) {
+                Some(target) => target,
+                None => return false,
+            }
+        };
+        write_ref(target, value);
+        true
+    }
+
+    /// Acrescenta um slot novo (na ordem de inserção) com `undefined`.
+    pub(crate) fn slot_push(&mut self, value: Value) -> usize {
+        let inline_len = usize::from(self.inline_len);
+        if inline_len < INLINE_SLOTS {
+            let slot = inline_len;
+            write_ref(&mut self.inline[slot], value);
+            self.inline_len += 1;
+            slot
+        } else {
+            self.overflow.push(value);
+            INLINE_SLOTS + self.overflow.len() - 1
+        }
+    }
+
+    /// Remove um slot, deslocando os seguintes.
+    pub(crate) fn slot_remove(&mut self, slot: usize) -> Option<Value> {
+        let inline_len = usize::from(self.inline_len);
+        if slot < inline_len {
+            let removed = std::mem::replace(&mut self.inline[slot], Value::UNDEFINED);
+            for index in slot + 1..inline_len {
+                self.inline[index - 1] = self.inline[index];
+            }
+            self.inline[inline_len - 1] = Value::UNDEFINED;
+            self.inline_len -= 1;
+            // O último do overflow (se houver) passa a ocupar o slot inline
+            // que ficou livre no fim.
+            if !self.overflow.is_empty() && usize::from(self.inline_len) < INLINE_SLOTS {
+                let moved = self.overflow.remove(0);
+                let at = usize::from(self.inline_len);
+                write_ref(&mut self.inline[at], moved);
+                self.inline_len += 1;
+            }
+            Some(removed)
+        } else {
+            let index = slot - inline_len;
+            (index < self.overflow.len()).then(|| self.overflow.remove(index))
+        }
     }
 
     pub(crate) fn set_shape(&mut self, shape: ShapeId) {
         self.shape = shape;
     }
 
+    pub(crate) fn set_deletes(&mut self, deletes: u16) {
+        self.deletes = deletes;
+    }
+
+    pub(crate) fn deletes(&self) -> u16 {
+        self.deletes
+    }
+
+    pub(crate) fn dictionary_entries(&self) -> Option<&[(PropertyKey, Value)]> {
+        self.dictionary.as_deref()
+    }
+
+    pub(crate) fn dictionary_get(&self, key: &PropertyKey) -> Option<Value> {
+        let entries = self.dictionary.as_deref()?;
+        entries
+            .iter()
+            .find(|(candidate, _)| candidate.id() == key.id())
+            .map(|(_, value)| *value)
+    }
+
+    pub(crate) fn dictionary_set(&mut self, key: PropertyKey, value: Value) {
+        if let Some(entries) = self.dictionary.as_mut() {
+            if let Some((_, slot)) = entries
+                .iter_mut()
+                .find(|(candidate, _)| candidate.id() == key.id())
+            {
+                write_ref(slot, value);
+            } else {
+                entries.push((key, value));
+            }
+        }
+    }
+
+    pub(crate) fn dictionary_delete(&mut self, key: &PropertyKey) -> bool {
+        let Some(entries) = self.dictionary.as_mut() else {
+            return false;
+        };
+        let Some(position) = entries
+            .iter()
+            .position(|(candidate, _)| candidate.id() == key.id())
+        else {
+            return false;
+        };
+        entries.remove(position);
+        true
+    }
+
+    pub(crate) fn dictionary_has(&self, key: &PropertyKey) -> bool {
+        self.dictionary.as_deref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|(candidate, _)| candidate.id() == key.id())
+        })
+    }
+
+    /// Converte o objeto para modo dicionário (usado após muitas remoções).
+    pub(crate) fn convert_to_dictionary(&mut self, shapes: &ShapeTable) {
+        if self.dictionary.is_some() {
+            return;
+        }
+        let keys = shapes.keys(self.shape).unwrap_or_default();
+        let mut entries = Vec::with_capacity(self.slot_len());
+        for (slot, key) in keys.into_iter().enumerate() {
+            if let Some(value) = self.slot_get(slot) {
+                entries.push((key, value));
+            }
+        }
+        self.dictionary = Some(entries);
+        self.shape = ShapeId::ROOT;
+        self.inline = [Value::UNDEFINED; INLINE_SLOTS];
+        self.inline_len = 0;
+        self.overflow.clear();
+    }
+
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
-        for &value in &self.properties {
-            tracer.mark_value(value);
+        if let Some(entries) = &self.dictionary {
+            for (_, value) in entries {
+                tracer.mark_value(*value);
+            }
+            return;
+        }
+        for value in &self.inline[..usize::from(self.inline_len)] {
+            tracer.mark_value(*value);
+        }
+        for value in &self.overflow {
+            tracer.mark_value(*value);
         }
     }
 }
@@ -81,16 +264,24 @@ pub fn object_get(
     key: &PropertyKey,
 ) -> Option<Value> {
     let data = object_data(heap, object).ok()?;
+    if data.is_dictionary() {
+        return data.dictionary_get(key);
+    }
     let slot = shapes.find(data.shape(), key)?;
-    data.values().get(slot).copied()
+    data.slot_get(slot)
 }
 
 /// Shape atual de um objeto ou dos named properties de um array.
+///
+/// Retorna `None` para objetos em modo dicionário (sem shape).
 pub fn object_shape_id(heap: &JsHeap, object: Value) -> Option<ShapeId> {
     let cell = object.as_cell()?;
     match heap.get(cell)?.data() {
-        HeapCell::Object(data) => Some(data.shape()),
-        HeapCell::Array(data) => Some(data.props().shape()),
+        HeapCell::Object(data) => (!data.is_dictionary()).then(|| data.shape()),
+        HeapCell::Array(data) => {
+            let props = data.props();
+            (!props.is_dictionary()).then(|| props.shape())
+        }
         _ => None,
     }
 }
@@ -104,11 +295,15 @@ pub fn object_get_slot(
 ) -> Option<Value> {
     let cell = object.as_cell()?;
     match heap.get(cell)?.data() {
-        HeapCell::Object(data) if data.shape() == expected_shape => {
-            data.values().get(slot).copied()
+        HeapCell::Object(data)
+            if !data.is_dictionary() && data.shape() == expected_shape =>
+        {
+            data.slot_get(slot)
         }
-        HeapCell::Array(data) if data.props().shape() == expected_shape => {
-            data.props().values().get(slot).copied()
+        HeapCell::Array(data)
+            if !data.props().is_dictionary() && data.props().shape() == expected_shape =>
+        {
+            data.props().slot_get(slot)
         }
         _ => None,
     }
@@ -133,14 +328,10 @@ pub fn object_set_slot(
         HeapCell::Array(data) => data.props_mut(),
         _ => return false,
     };
-    if data.shape() != expected_shape {
+    if data.is_dictionary() || data.shape() != expected_shape {
         return false;
     }
-    let Some(target) = data.values_mut().get_mut(slot) else {
-        return false;
-    };
-    write_ref(target, value);
-    true
+    data.slot_set(slot, value)
 }
 
 /// Retorna `true` se o objeto tem a propriedade própria.
@@ -150,10 +341,13 @@ pub fn object_has_own(
     object: Value,
     key: &PropertyKey,
 ) -> bool {
-    object_data(heap, object)
-        .ok()
-        .and_then(|data| shapes.find(data.shape(), key))
-        .is_some()
+    let Ok(data) = object_data(heap, object) else {
+        return false;
+    };
+    if data.is_dictionary() {
+        return data.dictionary_has(key);
+    }
+    shapes.find(data.shape(), key).is_some()
 }
 
 /// Define uma propriedade própria, criando ou reutilizando shapes e slots.
@@ -166,6 +360,14 @@ pub fn object_set(
     key: PropertyKey,
     value: Value,
 ) -> Result<(), ObjectError> {
+    {
+        let data = object_data(heap, object)?;
+        if data.is_dictionary() {
+            let data = object_data_mut(heap, object)?;
+            data.dictionary_set(key, value);
+            return Ok(());
+        }
+    }
     let current_shape = {
         let data = object_data(heap, object)?;
         data.shape()
@@ -179,13 +381,12 @@ pub fn object_set(
     let data = object_data_mut(heap, object)?;
     data.set_shape(new_shape);
     if added {
-        data.values_mut().push(Value::UNDEFINED);
+        let pushed = data.slot_push(Value::UNDEFINED);
+        debug_assert_eq!(pushed, slot);
     }
-    let slot_ref = data
-        .values_mut()
-        .get_mut(slot)
-        .ok_or(ObjectError::InvalidShape)?;
-    write_ref(slot_ref, value);
+    if !data.slot_set(slot, value) {
+        return Err(ObjectError::InvalidShape);
+    }
     Ok(())
 }
 
@@ -196,8 +397,12 @@ pub fn object_delete(
     object: Value,
     key: &PropertyKey,
 ) -> Result<bool, ObjectError> {
-    let data = object_data(heap, object)?;
-    let current_shape = data.shape();
+    let dictionary = object_data(heap, object)?.is_dictionary();
+    if dictionary {
+        let data = object_data_mut(heap, object)?;
+        return Ok(data.dictionary_delete(key));
+    }
+    let current_shape = object_data(heap, object)?.shape();
     if !shapes.contains(current_shape) {
         return Err(ObjectError::InvalidShape);
     }
@@ -206,8 +411,11 @@ pub fn object_delete(
     };
     let data = object_data_mut(heap, object)?;
     data.set_shape(new_shape);
-    if removed_slot < data.values().len() {
-        data.values_mut().remove(removed_slot);
+    data.slot_remove(removed_slot);
+    let deletes = data.deletes().saturating_add(1);
+    data.set_deletes(deletes);
+    if deletes >= DICT_DELETE_THRESHOLD {
+        data.convert_to_dictionary(shapes);
     }
     Ok(true)
 }
@@ -221,14 +429,18 @@ pub fn object_own_keys(
     object: Value,
 ) -> Result<Vec<PropertyKey>, ObjectError> {
     let data = object_data(heap, object)?;
-    let keys = shapes.keys(data.shape()).ok_or(ObjectError::InvalidShape)?;
+    let keys: Vec<PropertyKey> = if let Some(entries) = data.dictionary_entries() {
+        entries.iter().map(|(key, _)| *key).collect()
+    } else {
+        shapes.keys(data.shape()).ok_or(ObjectError::InvalidShape)?
+    };
     let mut indexed: Vec<(u32, PropertyKey)> = Vec::new();
     let mut named: Vec<PropertyKey> = Vec::new();
-    for key in &keys {
+    for key in keys {
         if let Some(index) = key.array_index() {
-            indexed.push((index, key.clone()));
+            indexed.push((index, key));
         } else {
-            named.push(key.clone());
+            named.push(key);
         }
     }
     indexed.sort_by_key(|(index, _)| *index);
