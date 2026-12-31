@@ -107,7 +107,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: `drop_in_place<RuntimeError>` some do perfil do laço vazio.
   - Teste: testes já existentes de erros do interpretador, filtrados pelo nome.
 
-- [ ] **T1.6: índice em shapes grandes**
+- [x] **T1.6: índice em shapes grandes**
   - Problema: `ShapeTable::find` compara chave por chave.
   - Onde: `atom_objects/src/shape.rs`.
   - Fazer: acima de um número de chaves (medir; começar em 8), montar um mapa chave para posição sob demanda, sem copiar o mapa a cada transição.

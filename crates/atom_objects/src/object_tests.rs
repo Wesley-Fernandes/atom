@@ -241,6 +241,111 @@ fn shapes_are_shared_and_transitions_are_cached() {
 }
 
 #[test]
+fn large_shapes_index_lookup_and_keep_enumeration_order_on_removal() {
+    let mut shapes = ShapeTable::new();
+    let mut shape = shapes.root();
+    let names: Vec<String> = (0..500).map(|index| format!("prop_{index:04}")).collect();
+    let keys: Vec<PropertyKey> = names.iter().map(|name| key(name)).collect();
+
+    for (slot, (name, property)) in names.iter().zip(keys.iter()).enumerate() {
+        let (next, inserted_slot, added) = shapes
+            .insert_key(shape, property)
+            .expect("transição de inserção");
+        assert!(added);
+        assert_eq!(inserted_slot, slot);
+        shape = next;
+        assert_eq!(shapes.find(shape, &keys[0]), Some(0));
+        assert_eq!(shapes.find(shape, property), Some(slot));
+        assert_eq!(
+            shapes.find_units(shape, &key_units(name)),
+            Some(slot),
+            "find_units divergiu para {name}"
+        );
+    }
+
+    // A shape final é compartilhada: reinserir não cria transição.
+    let shape_count = shapes.shape_count();
+    let (same, slot, added) = shapes
+        .insert_key(shape, &keys[499])
+        .expect("reinserção de chave existente");
+    assert!(!added);
+    assert_eq!(same, shape);
+    assert_eq!(slot, 499);
+    assert_eq!(shapes.shape_count(), shape_count);
+    assert_eq!(shapes.find(shape, &keys[250]), Some(250));
+    assert_eq!(shapes.find(shape, &key("ausente")), None);
+    assert_eq!(shapes.find_units(shape, &key_units("ausente")), None);
+    assert_eq!(shapes.keys(shape).expect("chaves"), keys);
+
+    // Remoção da primeira chave cria uma shape base com ordem preservada.
+    let (without_first, removed_slot) = shapes
+        .delete_key(shape, &keys[0])
+        .expect("remoção da primeira chave");
+    assert_eq!(removed_slot, 0);
+    let expected_after_first: Vec<PropertyKey> = keys[1..].to_vec();
+    assert_eq!(
+        shapes.keys(without_first).expect("chaves após remoção"),
+        expected_after_first
+    );
+    assert_eq!(shapes.find(without_first, &keys[0]), None);
+    assert_eq!(
+        shapes.find_units(without_first, &key_units("prop_0000")),
+        None
+    );
+    assert_eq!(shapes.find(without_first, &keys[1]), Some(0));
+    assert_eq!(shapes.find(without_first, &keys[499]), Some(498));
+    assert_eq!(
+        shapes.find_units(without_first, &key_units("prop_0499")),
+        Some(498)
+    );
+
+    // Remoção no meio de uma base grande também mantém os índices corretos.
+    let (without_middle, middle_slot) = shapes
+        .delete_key(without_first, &keys[250])
+        .expect("remoção no meio");
+    assert_eq!(middle_slot, 249);
+    let mut expected_after_middle = expected_after_first;
+    expected_after_middle.remove(249);
+    assert_eq!(
+        shapes
+            .keys(without_middle)
+            .expect("chaves após remoção no meio"),
+        expected_after_middle
+    );
+    assert_eq!(shapes.find(without_middle, &keys[250]), None);
+    assert_eq!(
+        shapes.find_units(without_middle, &key_units("prop_0250")),
+        None
+    );
+    assert_eq!(shapes.find(without_middle, &keys[249]), Some(248));
+    assert_eq!(shapes.find(without_middle, &keys[499]), Some(497));
+
+    // A transição de remoção fica em cache.
+    let (cached_shape, cached_slot) = shapes
+        .delete_key(without_first, &keys[250])
+        .expect("remoção cacheada");
+    assert_eq!(cached_shape, without_middle);
+    assert_eq!(cached_slot, 249);
+
+    // Inserção após remoção anexa ao fim e continua encontrável.
+    let extra = key("extra");
+    let (extended, extra_slot, added) = shapes
+        .insert_key(without_middle, &extra)
+        .expect("inserção após remoção");
+    assert!(added);
+    assert_eq!(extra_slot, 498);
+    assert_eq!(shapes.find(extended, &extra), Some(498));
+    assert_eq!(shapes.find_units(extended, &key_units("extra")), Some(498));
+    assert_eq!(shapes.find(extended, &keys[499]), Some(497));
+    let mut expected_extended = expected_after_middle;
+    expected_extended.push(extra);
+    assert_eq!(
+        shapes.keys(extended).expect("chaves finais"),
+        expected_extended
+    );
+}
+
+#[test]
 fn object_keys_preserve_lone_surrogates_and_operations_reject_non_objects() {
     let mut heap = JsHeap::new();
     let roots = heap.roots();

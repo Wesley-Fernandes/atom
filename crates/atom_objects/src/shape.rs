@@ -1,7 +1,17 @@
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use crate::PropertyKey;
+
+/// Acima deste número de chaves as shapes passam a usar um índice
+/// `chave -> slot` em vez de comparar chave por chave.
+const INDEX_THRESHOLD: usize = 8;
+
+/// Número máximo de nós de cadeia percorridos antes de materializar um índice
+/// para a shape consultada. Como os índices são ligados a formas ancestrais
+/// compartilhadas, transições novas não copiam o mapa; só a cada bloco de
+/// consultas é que um novo ponto de índice é criado sob demanda.
+const INDEX_DELTA: usize = 8;
 
 /// Identificador de uma shape (hidden class) dentro de uma [`ShapeTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,8 +48,9 @@ struct Shape {
     has_accessors: bool,
     add_transitions: HashMap<PropertyKey, ShapeId>,
     delete_transitions: HashMap<PropertyKey, ShapeId>,
-    /// Índice `chave -> slot` construído sob demanda para shapes base.
-    index: RefCell<Option<HashMap<PropertyKey, u32>>>,
+    /// Índice `chave -> slot` construído sob demanda para shapes base e para
+    /// pontos de índice de cadeias grandes.
+    index: OnceCell<HashMap<PropertyKey, u32>>,
 }
 
 impl Shape {
@@ -54,7 +65,7 @@ impl Shape {
             has_accessors,
             add_transitions: HashMap::new(),
             delete_transitions: HashMap::new(),
-            index: RefCell::new(None),
+            index: OnceCell::new(),
         }
     }
 
@@ -130,11 +141,14 @@ impl ShapeTable {
 
     fn base_find(&self, shape: ShapeId, key: &PropertyKey) -> Option<usize> {
         let shape_ref = self.shapes.get(shape.0 as usize)?;
-        {
-            let index = shape_ref.index.borrow();
-            if let Some(map) = index.as_ref() {
-                return map.get(key).map(|slot| *slot as usize);
-            }
+        if shape_ref.base_keys.len() <= INDEX_THRESHOLD {
+            return shape_ref
+                .base_keys
+                .iter()
+                .position(|candidate| candidate == key);
+        }
+        if let Some(map) = shape_ref.index.get() {
+            return map.get(key).map(|slot| *slot as usize);
         }
         let map: HashMap<PropertyKey, u32> = shape_ref
             .base_keys
@@ -143,22 +157,134 @@ impl ShapeTable {
             .map(|(slot, candidate)| (candidate.clone(), slot as u32))
             .collect();
         let found = map.get(key).map(|slot| *slot as usize);
-        *shape_ref.index.borrow_mut() = Some(map);
+        let _ = shape_ref.index.set(map);
         found
+    }
+
+    fn base_find_units(&self, shape: ShapeId, units: &[u16]) -> Option<usize> {
+        let shape_ref = self.shapes.get(shape.0 as usize)?;
+        if shape_ref.base_keys.len() <= INDEX_THRESHOLD {
+            return shape_ref
+                .base_keys
+                .iter()
+                .position(|candidate| candidate.as_utf16() == units);
+        }
+        if let Some(map) = shape_ref.index.get() {
+            return map.get(units).map(|slot| *slot as usize);
+        }
+        let map: HashMap<PropertyKey, u32> = shape_ref
+            .base_keys
+            .iter()
+            .enumerate()
+            .map(|(slot, candidate)| (candidate.clone(), slot as u32))
+            .collect();
+        let found = map.get(units).map(|slot| *slot as usize);
+        let _ = shape_ref.index.set(map);
+        found
+    }
+
+    /// Materializa sob demanda o índice completo de uma shape de cadeia.
+    fn ensure_chain_index(&self, shape: ShapeId) -> bool {
+        let Some(shape_ref) = self.shapes.get(shape.0 as usize) else {
+            return false;
+        };
+        if shape_ref.base {
+            return false;
+        }
+        if shape_ref.index.get().is_some() {
+            return true;
+        }
+        let Some(keys) = self.keys(shape) else {
+            return false;
+        };
+        let map = keys
+            .into_iter()
+            .enumerate()
+            .map(|(slot, candidate)| (candidate, slot as u32))
+            .collect();
+        let _ = shape_ref.index.set(map);
+        true
+    }
+
+    fn chain_delta_find(&self, shape: ShapeId, stop: ShapeId, key: &PropertyKey) -> Option<usize> {
+        let mut current = shape;
+        while current != stop {
+            let shape_ref = self.shapes.get(current.0 as usize)?;
+            if shape_ref.base {
+                break;
+            }
+            if shape_ref.key.as_ref() == Some(key) {
+                return Some((shape_ref.len as usize) - 1);
+            }
+            current = shape_ref.parent?;
+        }
+        None
+    }
+
+    fn chain_delta_find_units(
+        &self,
+        shape: ShapeId,
+        stop: ShapeId,
+        units: &[u16],
+    ) -> Option<usize> {
+        let mut current = shape;
+        while current != stop {
+            let shape_ref = self.shapes.get(current.0 as usize)?;
+            if shape_ref.base {
+                break;
+            }
+            if shape_ref
+                .key
+                .as_ref()
+                .is_some_and(|key| key.as_utf16() == units)
+            {
+                return Some((shape_ref.len as usize) - 1);
+            }
+            current = shape_ref.parent?;
+        }
+        None
     }
 
     /// Procura o slot de uma chave na shape.
     #[inline]
     pub fn find(&self, shape: ShapeId, key: &PropertyKey) -> Option<usize> {
+        let requested_len = self.shapes.get(shape.0 as usize)?.len as usize;
+        if requested_len <= INDEX_THRESHOLD {
+            let mut current = shape;
+            loop {
+                let shape_ref = self.shapes.get(current.0 as usize)?;
+                if shape_ref.base {
+                    return self.base_find(current, key);
+                }
+                if shape_ref.key.as_ref() == Some(key) {
+                    return Some((shape_ref.len as usize) - 1);
+                }
+                current = shape_ref.parent?;
+            }
+        }
         let mut current = shape;
+        let mut walked = 0usize;
         loop {
             let shape_ref = self.shapes.get(current.0 as usize)?;
             if shape_ref.base {
-                return self.base_find(current, key);
+                if let Some(slot) = self.base_find(current, key) {
+                    return Some(slot);
+                }
+                return self.chain_delta_find(shape, current, key);
             }
-            if shape_ref.key.as_ref() == Some(key) {
-                return Some((shape_ref.len as usize) - 1);
+            if let Some(map) = shape_ref.index.get() {
+                if let Some(slot) = map.get(key) {
+                    return Some(*slot as usize);
+                }
+                return self.chain_delta_find(shape, current, key);
             }
+            if walked >= INDEX_DELTA {
+                if self.ensure_chain_index(shape) {
+                    let shape_ref = self.shapes.get(shape.0 as usize)?;
+                    return shape_ref.index.get()?.get(key).map(|slot| *slot as usize);
+                }
+            }
+            walked += 1;
             current = shape_ref.parent?;
         }
     }
@@ -169,20 +295,47 @@ impl ShapeTable {
     /// estáticas.
     #[inline]
     pub fn find_units(&self, shape: ShapeId, units: &[u16]) -> Option<usize> {
+        let requested_len = self.shapes.get(shape.0 as usize)?.len as usize;
+        if requested_len <= INDEX_THRESHOLD {
+            let mut current = shape;
+            loop {
+                let shape_ref = self.shapes.get(current.0 as usize)?;
+                if shape_ref.base {
+                    return self.base_find_units(current, units);
+                }
+                if shape_ref
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| key.as_utf16() == units)
+                {
+                    return Some((shape_ref.len as usize) - 1);
+                }
+                current = shape_ref.parent?;
+            }
+        }
         let mut current = shape;
+        let mut walked = 0usize;
         loop {
             let shape_ref = self.shapes.get(current.0 as usize)?;
             if shape_ref.base {
-                return shape_ref
-                    .base_keys
-                    .iter()
-                    .position(|candidate| candidate.as_utf16() == units);
+                if let Some(slot) = self.base_find_units(current, units) {
+                    return Some(slot);
+                }
+                return self.chain_delta_find_units(shape, current, units);
             }
-            if let Some(key) = &shape_ref.key {
-                if key.as_utf16() == units {
-                    return Some((shape_ref.len as usize) - 1);
+            if let Some(map) = shape_ref.index.get() {
+                if let Some(slot) = map.get(units) {
+                    return Some(*slot as usize);
+                }
+                return self.chain_delta_find_units(shape, current, units);
+            }
+            if walked >= INDEX_DELTA {
+                if self.ensure_chain_index(shape) {
+                    let shape_ref = self.shapes.get(shape.0 as usize)?;
+                    return shape_ref.index.get()?.get(units).map(|slot| *slot as usize);
                 }
             }
+            walked += 1;
             current = shape_ref.parent?;
         }
     }
@@ -245,7 +398,7 @@ impl ShapeTable {
             has_accessors: has_accessors || is_accessor_key(key),
             add_transitions: HashMap::new(),
             delete_transitions: HashMap::new(),
-            index: RefCell::new(None),
+            index: OnceCell::new(),
         });
         self.shapes[index].add_transitions.insert(key.clone(), next);
         Some((next, (new_len as usize) - 1, true))

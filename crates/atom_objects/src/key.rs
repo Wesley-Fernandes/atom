@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::rc::Rc;
 
 /// Chave de propriedade de objeto ou array, em unidades UTF-16.
@@ -7,6 +8,12 @@ use std::rc::Rc;
 /// atrás de `Rc<[u16]>` para que clonar uma chave seja barato (sem alocar).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PropertyKey(Rc<[u16]>);
+
+impl Borrow<[u16]> for PropertyKey {
+    fn borrow(&self) -> &[u16] {
+        &self.0
+    }
+}
 
 impl PropertyKey {
     /// Cria uma chave a partir de unidades UTF-16.
