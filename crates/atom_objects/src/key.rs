@@ -1,34 +1,95 @@
-use std::borrow::Borrow;
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
-/// Chave de propriedade de objeto ou array, em unidades UTF-16.
+/// Chave de propriedade de objeto ou array, identificada por um `u32` único.
 ///
-/// A chave permanece em UTF-16 para preservar surrogates isolados e evitar
-/// conversão para `String` do Rust dentro do motor (ADR 0001). O conteúdo fica
-/// atrás de `Rc<[u16]>` para que clonar uma chave seja barato (sem alocar).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PropertyKey(Rc<[u16]>);
+/// O texto (em unidades UTF-16, para preservar surrogates isolados) fica em
+/// uma tabela global por thread; comparar, copiar e usar chaves como chave de
+/// `HashMap` vira comparação de inteiros. A API de texto continua existindo
+/// para enumeração, `Reflect` e conversões.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PropertyKey(u32);
 
-impl Borrow<[u16]> for PropertyKey {
-    fn borrow(&self) -> &[u16] {
-        &self.0
+struct KeyTable {
+    ids: HashMap<Box<[u16]>, u32>,
+    units: Vec<Box<[u16]>>,
+}
+
+impl KeyTable {
+    fn new() -> Self {
+        Self {
+            ids: HashMap::new(),
+            units: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, units: &[u16]) -> u32 {
+        if let Some(id) = self.ids.get(units) {
+            return *id;
+        }
+        let id = u32::try_from(self.units.len()).expect("tabela de chaves esgotada");
+        let boxed: Box<[u16]> = Box::from(units);
+        self.ids.insert(boxed.clone(), id);
+        self.units.push(boxed);
+        id
     }
 }
 
+thread_local! {
+    static KEYS: RefCell<KeyTable> = RefCell::new(KeyTable::new());
+}
+
 impl PropertyKey {
-    /// Cria uma chave a partir de unidades UTF-16.
+    /// Cria (ou reutiliza) a chave de uma sequência de unidades UTF-16.
     pub fn from_utf16(units: &[u16]) -> Self {
-        Self(Rc::from(units))
+        Self(KEYS.with(|table| table.borrow_mut().intern(units)))
     }
 
-    /// Cria uma chave a partir de texto UTF-8 (útil em testes e bordas).
+    /// Cria (ou reutiliza) a chave a partir de texto UTF-8.
     pub fn from_utf8(value: &str) -> Self {
-        Self(value.encode_utf16().collect::<Vec<u16>>().into())
+        if value.is_ascii() {
+            let units: Vec<u16> = value.bytes().map(u16::from).collect();
+            return Self::from_utf16(&units);
+        }
+        let units: Vec<u16> = value.encode_utf16().collect();
+        Self::from_utf16(&units)
+    }
+
+    /// Procura a chave sem criá-la; retorna `None` se o texto nunca foi visto.
+    pub fn lookup_utf16(units: &[u16]) -> Option<Self> {
+        KEYS.with(|table| table.borrow().ids.get(units).copied().map(Self))
+    }
+
+    /// Identificador numérico único da chave.
+    #[inline]
+    pub fn id(self) -> u32 {
+        self.0
+    }
+
+    /// Chave a partir de um identificador já existente (para testes e
+    /// reconstrução a partir de `id`).
+    #[inline]
+    pub fn from_id(id: u32) -> Option<Self> {
+        KEYS.with(|table| {
+            let table = table.borrow();
+            if (id as usize) < table.units.len() {
+                Some(Self(id))
+            } else {
+                None
+            }
+        })
     }
 
     /// Retorna as unidades UTF-16 da chave.
     pub fn as_utf16(&self) -> &[u16] {
-        &self.0
+        let (ptr, len) = KEYS.with(|table| {
+            let table = table.borrow();
+            let units = &table.units[self.0 as usize];
+            (units.as_ptr(), units.len())
+        });
+        // O buffer fica em uma `Box<[u16]>` que nunca é removida nem movida;
+        // `KEYS` só cresce e vive até o fim da thread.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
     }
 
     /// Retorna o índice de array se a chave for uma string de índice canônica.
@@ -37,7 +98,7 @@ impl PropertyKey {
     /// entre `0` e `2^32 - 2` (`"0"` é válido; `"01"`, `"-0"` e `"4294967295"`
     /// não são índices de array).
     pub fn array_index(&self) -> Option<u32> {
-        let units: &[u16] = &self.0;
+        let units = self.as_utf16();
         if units.is_empty() {
             return None;
         }

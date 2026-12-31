@@ -140,7 +140,7 @@ O interpretador atual precisa continuar funcionando durante esta fase. Antes de 
   - Fazer: `docs/v2/modelo.md` descrevendo como um valor é codificado, o cabeçalho e o layout de cada célula, como o GC acha referências e como migrar do `CellId`.
   - Pronto quando: você revisou e aprovou. Não seguir sem isso.
 
-- [ ] **T2.2: chaves internadas**
+- [x] **T2.2: chaves internadas**
   - Fazer: cada nome de propriedade vira um `u32` único; shapes e ICs comparam inteiros. Manter a conversão para UTF-16 e suporte a símbolos.
   - Onde: `atom_objects` (`key.rs`, `interner.rs`, `shape.rs`).
   - Pronto quando: nenhuma busca quente aloca chave.

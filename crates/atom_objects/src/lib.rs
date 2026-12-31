@@ -20,6 +20,8 @@ mod symbol;
 #[cfg(test)]
 mod array_tests;
 #[cfg(test)]
+mod key_tests;
+#[cfg(test)]
 mod object_tests;
 #[cfg(test)]
 mod string_tests;
