@@ -8,6 +8,9 @@ incluído automaticamente quando existir em `target/release/` ou em `ATOM_BIN`).
 
 ## Arquivos
 
+- `micro.js` — microbenchmarks de operações básicas em ns/op (mesmo arquivo em Node e ATOM).
+- `tcp.js`, `http.js`, `express.js` — servidores de benchmark (rodam em Node e ATOM; Express usa `tests/compat/node_modules`, instalável com `npm ci` em `tests/compat`).
+- `load.js` — gerador de carga para os servidores; mede req/s, p50, p95, p99 e respostas por conexão com 1 e 10 conexões e acusa resposta inválida. Ex.: `node bench/load.js all --duration 500 --runs 1`.
 - `startup.js` — mede o custo de inicialização do processo (tempo externo de parede).
 - `richards.js` — escalonador de tarefas (adaptado do Octane).
 - `deltablue.js` — propagação incremental de restrições lineares (implementação compacta).

@@ -55,7 +55,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: os dois motores imprimem a mesma lista.
   - Teste: executar o arquivo nos dois.
 
-- [ ] **T0.3: benchmarks de servidor**
+- [x] **T0.3: benchmarks de servidor**
   - Fazer: `bench/tcp.js`, `bench/http.js`, `bench/express.js` e `bench/load.js`.
   - Como: o gerador mede req/s, p50, p95, p99 e respostas por conexão, com 1 e 10 conexões, e acusa resposta inválida.
   - Pronto quando: os três rodam nos dois motores sem erro.
