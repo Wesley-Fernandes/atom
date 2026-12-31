@@ -49,7 +49,7 @@ Medições e contexto: `ATOM_diagnostico_desempenho.md`. Caminhos abaixo são re
   - Pronto quando: `git branch -vv` mostra a `v2` rastreando `origin/v2`.
   - Teste: nenhum.
 
-- [ ] **T0.2: microbenchmarks**
+- [x] **T0.2: microbenchmarks**
   - Fazer: criar `bench/micro.js` que imprime ns por operação para: laço vazio, chamada, método, closure, objeto literal, `new`, propriedade própria e herdada, global, `Math.floor`, concatenação, `toLowerCase`, `Buffer.from`.
   - Como: cada caso dentro de função, com aquecimento, e o mesmo arquivo rodando em Node e ATOM.
   - Pronto quando: os dois motores imprimem a mesma lista.
